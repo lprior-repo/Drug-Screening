@@ -89,6 +89,8 @@ Luna implemented the source attribution, filing accession, and HTML extraction f
 | Rejection audit | Once there are research-backed rejections, run the seeded audit, have the independent sessions answer the blind deep packs, ingest their answers and rerun. Evaluate disagreements before tuning thresholds. |
 | Owner judgment | The owner supplies company-specific answers, including circle of competence and variant perception, and the run-level cycle assessment. A finalist also needs the owner’s recorded decision. |
 
+The [blank reference-review worksheet](../evidence/reference-review/worksheet.csv) and [private completion instructions](../evidence/reference-review/README.md) provide a hand-completion path for the ten roles. Its proposals and source bindings were checked offline; its 60 expected amounts, reviewer identities, role confirmations, and field-level citations remain blank. The absent same-period FMP annual records are an independent comparison blocker even after human filing values are supplied.
+
 ## Tooling and scope
 
 The project forbids unsafe code in its own crates. Transitive dependencies include unsafe code. Cargo Geiger produced a dependency inventory with warnings. Cargo Deny passed its source, ban and advisory checks on the earlier dependency set and returned license-policy failures. The project has no configured license allowlist or Cargo Vet audit store. These checks provide no third-party license or supply-chain certification. The verification scope does not include a full mutation campaign, real-market calibration or a live time-and-memory benchmark.

@@ -22,6 +22,8 @@ The SPY sponsor workbook is available directly from State Street. Its first shee
 
 Use the commands in the [README](../README.md) for fixture runs, acquisition, research packs and owner decisions. For live validation, `qualify --snapshot ID --references FILE --output FILE` produces the per-member and per-field evidence. Keep paid payloads, credentials, personal contact details and private owner research in the run's local store.
 
+The blank offline-derived reviewer packet is in [the worksheet](../evidence/reference-review/worksheet.csv) and its [review instructions](../evidence/reference-review/README.md). It binds ten proposed role candidates to indexed originals and captured Company Facts hashes, but contains no human values or confirmations. Copy the CSV outside the checkout before entering any names or amounts. It is intentionally non-importable until the reviewer fills and verifies the required fields. The frozen December 2 snapshot has no FMP annual statement rows, so a complete `--references` comparison also needs a future comparably entitled snapshot.
+
 ## Credential setup
 
 Open **Edit Environment** for the new chat. Select the existing `FMP_API_KEY` and `FRED_API_KEY` entries from the personal vault, save, and apply to that chat. For domain-scoped network secrets use `financialmodelingprep.com` and `api.stlouisfed.org` respectively. Set `SEC_USER_AGENT` to the owner's declared organization and monitored contact. Verify availability by name and run a minimal provider probe. Saving an entry to the vault and binding it to a running environment are separate steps.

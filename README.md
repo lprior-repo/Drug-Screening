@@ -82,6 +82,10 @@ The operating-company calculations use GAAP operating income, checked decimal ar
 
 The included XNYS session calendar covers 1990 through 2035. Its list was generated using `exchange_calendars 4.13.4` and ships with the binary. Price age counts exchange sessions strictly after the close through the supplied as-of date. Future extraordinary closures require a calendar update. This calendar is used for US listings. [Session calendar](data-sources/xnys-sessions.txt) · [Calendar source](https://github.com/gerrymanoim/exchange_calendars)
 
+## Qualification references
+
+`qualify --snapshot ID --references FILE --output REPORT.json` compares ten human-attested filing references, six fields each, against the exact SEC Company Facts payload and a same-period financial statement. The offline-derived [blank reviewer worksheet](evidence/reference-review/worksheet.csv) and [completion guide](evidence/reference-review/README.md) propose candidates and filing bindings but contain no human values and are intentionally non-importable. Copy the worksheet outside the Git checkout before adding reviewer information. The frozen December 2 snapshot has no FMP annual statement records, so it cannot complete the six-field comparison even after the SEC filing values are reviewed.
+
 ## Verification
 
 The source and acceptance results for this delivery are in [VERIFICATION.md](docs/VERIFICATION.md). The documents under `evidence/` and [the slice-one verification report](docs/SLICE_01_VERIFICATION.md) came with the original archive. Live feed entitlements, ten hand-reconciled real issuers, the live filing extraction rate and actual Claude session usage require operational evidence.
