@@ -18,6 +18,8 @@ pub const REGISTRY_VERSION: &str = "owner-framework-2026-12-03-v1";
 pub const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_QUESTIONS: usize = 512;
 pub const MAX_REGISTRY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_STRUCTURAL_HEADING_SCANS: usize = 256;
+const MAX_STRUCTURAL_HEADING_LOOKAHEAD: usize = 8 * 1024;
 pub const MAX_ANSWER_WORDS: usize = 60;
 pub const MAX_EXCERPT_BYTES: usize = 256 * 1024;
 
@@ -335,6 +337,9 @@ pub fn extract_sections(
         let mut content = String::new();
         let mut included_lines = 0usize;
         let mut has_body = false;
+        let structural_heading = lines
+            .get(*start)
+            .is_some_and(|line| line.trim_start().starts_with("#@"));
         let remaining = max_bytes.saturating_sub(total_bytes);
         if remaining == 0 {
             break;
@@ -344,12 +349,30 @@ pub fn extract_sections(
             if content.len().saturating_add(needed) > remaining {
                 break;
             }
-            content.push_str(line);
+            if line_index == 0 && structural_heading {
+                let normalized = line
+                    .trim_start()
+                    .strip_prefix("#@")
+                    .unwrap_or(line)
+                    .trim_start();
+                content.push_str("# ");
+                content.push_str(normalized);
+            } else {
+                content.push_str(line);
+            }
             content.push('\n');
             included_lines = included_lines.saturating_add(1);
             has_body |= line_index > 0 && !line.trim().is_empty();
         }
-        if has_body && !content.trim().is_empty() {
+        let substantive_words = content
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().count())
+            .fold(0usize, usize::saturating_add);
+        if has_body
+            && !content.trim().is_empty()
+            && (!structural_heading || substantive_words >= 40)
+        {
             total_bytes = total_bytes.saturating_add(content.len());
             out.push(EvidenceSection {
                 title: title.clone(),
@@ -385,7 +408,16 @@ pub fn extract_html_sections(
     let mut i = 0usize;
     let mut hidden: Option<&str> = None;
     let mut skip_link = false;
+    let mut table_depth = 0usize;
+    let mut anchor_depth = 0usize;
+    let mut structural_scans = 0usize;
+    let mut structural_section_end: Option<usize> = None;
     while i < bytes.len() {
+        if structural_section_end == Some(i) {
+            out.push('\n');
+            out.push_str("#@END\n");
+            structural_section_end = None;
+        }
         if bytes.get(i).copied() == Some(b'<') {
             let tail = html.get(i..).unwrap_or("");
             let lower_prefix = tail
@@ -412,15 +444,37 @@ pub fn extract_html_sections(
                 return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
             }
             let lower = tail.get(..tag_end).unwrap_or("").to_ascii_lowercase();
+            let structural_block = if html_tag_is(&lower, "div", false) {
+                Some("div")
+            } else if html_tag_is(&lower, "p", false) {
+                Some("p")
+            } else {
+                None
+            };
+            if hidden.is_none() {
+                if html_tag_is(&lower, "table", true) {
+                    table_depth = table_depth.saturating_sub(1);
+                } else if html_tag_is(&lower, "table", false) {
+                    table_depth = table_depth.saturating_add(1);
+                }
+                if html_tag_is(&lower, "a", true) {
+                    anchor_depth = anchor_depth.saturating_sub(1);
+                } else if html_tag_is(&lower, "a", false) {
+                    anchor_depth = anchor_depth.saturating_add(1);
+                }
+            }
             if let Some(tag) = hidden {
-                if lower.starts_with(&format!("</{tag}")) {
+                if html_tag_is(&lower, tag, true) {
                     hidden = None;
                 }
             } else if skip_link {
-                if lower.starts_with("</a") {
+                if html_tag_is(&lower, "a", true) {
                     skip_link = false;
                 }
-            } else if lower.starts_with("<a") && lower.contains("href") && lower.contains('#') {
+            } else if html_tag_is(&lower, "a", false)
+                && lower.contains("href")
+                && lower.contains('#')
+            {
                 // SEC tables of contents link to a later in-document target;
                 // their link labels are not filing body evidence.
                 skip_link = true;
@@ -432,6 +486,21 @@ pub fn extract_html_sections(
                 out.push('\n');
                 out.push('#');
                 out.push(' ');
+            } else if let Some(block) = structural_block
+                && table_depth == 0
+                && anchor_depth == 0
+                && structural_scans < MAX_STRUCTURAL_HEADING_SCANS
+                && filter6_structural_terms(terms)
+                && bold_block_candidate(html, i, end, block, terms)
+            {
+                structural_scans = structural_scans.saturating_add(1);
+                if let Some(body_end) = structural_block_heading(html, i, end, block, terms) {
+                    out.push('\n');
+                    out.push_str("#@ ");
+                    structural_section_end = Some(body_end);
+                } else {
+                    out.push('\n');
+                }
             } else if lower.starts_with("</h")
                 || lower.starts_with("<p")
                 || lower.starts_with("</p")
@@ -477,6 +546,13 @@ pub fn extract_html_sections(
             return Err(Error::Limit("HTML extraction text exceeds bound".into()));
         }
     }
+    if structural_section_end == Some(bytes.len()) {
+        out.push('\n');
+        out.push_str("#@END\n");
+        if out.len() > MAX_EXCERPT_BYTES.saturating_mul(16) {
+            return Err(Error::Limit("HTML extraction text exceeds bound".into()));
+        }
+    }
     let sections = extract_sections(&out, terms, max_bytes)?;
     if sections.is_empty() {
         return Err(Error::NotFound(
@@ -484,6 +560,10 @@ pub fn extract_html_sections(
         ));
     }
     Ok(sections)
+}
+
+fn filter6_structural_terms(terms: &[&str]) -> bool {
+    terms.contains(&"employee") && terms.contains(&"development")
 }
 
 fn html_entity(entity: &str) -> Option<(char, usize)> {
@@ -529,8 +609,512 @@ fn html_entity(entity: &str) -> Option<(char, usize)> {
     Some((decoded, prefix_len.saturating_add(end).saturating_add(1)))
 }
 
+fn html_tag_is(tag: &str, name: &str, closing: bool) -> bool {
+    let prefix = if closing { "</" } else { "<" };
+    let Some(rest) = tag.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(after_name) = rest.strip_prefix(name) else {
+        return false;
+    };
+    after_name
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '/' || ch == '>')
+}
+
+fn find_html_tag(html: &str, name: &str, closing: bool) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(relative_start) = html.get(offset..)?.find('<') {
+        let start = offset.checked_add(relative_start)?;
+        let end = html
+            .get(start..)?
+            .as_bytes()
+            .iter()
+            .take(16_384)
+            .position(|byte| *byte == b'>')?
+            .checked_add(start)?
+            .checked_add(1)?;
+        let tag = html.get(start..end)?;
+        if html_tag_is(tag, name, closing) {
+            return Some(start);
+        }
+        offset = end;
+    }
+    None
+}
+
+fn tag_has_bold_weight(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    let Some(weight) = lower.find("font-weight") else {
+        return false;
+    };
+    let Some(value) = lower
+        .get(weight.saturating_add("font-weight".len())..)
+        .and_then(|tail| {
+            tail.find(':')
+                .and_then(|colon| tail.get(colon.saturating_add(1)..))
+        })
+    else {
+        return false;
+    };
+    let value =
+        value.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '"' || ch == '\'');
+    value.starts_with("bold")
+        || value.starts_with("700")
+        || value.starts_with("800")
+        || value.starts_with("900")
+}
+
+fn structural_block_title(
+    html: &str,
+    start: usize,
+    start_end: usize,
+    block: &str,
+) -> Option<String> {
+    let after_open = start_end.checked_add(1)?;
+    let open_tag = html.get(start..after_open)?;
+    let mut child_start = after_open;
+    while html
+        .get(child_start..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|ch| ch.is_ascii_whitespace())
+    {
+        child_start = html
+            .get(child_start..)
+            .and_then(|tail| tail.chars().next())
+            .map_or(child_start, |ch| child_start.saturating_add(ch.len_utf8()));
+    }
+    let bold_block = tag_has_bold_weight(open_tag);
+    let title = if bold_block {
+        let scan_end = child_start.checked_add(1024)?.min(html.len());
+        let mut bound = scan_end;
+        while bound > child_start && !html.is_char_boundary(bound) {
+            bound = bound.saturating_sub(1);
+        }
+        let content = html.get(child_start..bound)?;
+        let lower = content.to_ascii_lowercase();
+        let close = find_html_tag(&lower, block, true)?;
+        let content = content.get(..close)?;
+        if contains_html_tag(content, block)
+            || contains_html_tag(content, "table")
+            || contains_html_tag(content, "tr")
+            || contains_html_tag(content, "td")
+            || contains_html_tag(content, "a")
+        {
+            return None;
+        }
+        plain_html_text(content)
+    } else {
+        let tail = html.get(child_start..)?;
+        let span_tag_end = tail
+            .as_bytes()
+            .iter()
+            .take(16_384)
+            .position(|byte| *byte == b'>')?;
+        let span_tag = tail.get(..span_tag_end.saturating_add(1))?;
+        if !html_tag_is(&span_tag.to_ascii_lowercase(), "span", false) {
+            return None;
+        }
+        let span_content_start = child_start.saturating_add(span_tag_end).saturating_add(1);
+        let span_scan_end = span_content_start.checked_add(512)?.min(html.len());
+        let mut span_bound = span_scan_end;
+        while span_bound > span_content_start && !html.is_char_boundary(span_bound) {
+            span_bound = span_bound.saturating_sub(1);
+        }
+        let span_content = html.get(span_content_start..span_bound)?;
+        let span_end = matching_html_close(span_content, "span")?;
+        let content = span_content.get(..span_end)?;
+        let after_span = span_content.get(span_end..)?;
+        let close_span_end = after_span
+            .find('>')?
+            .saturating_add(span_end)
+            .saturating_add(1);
+        let after_span = span_content.get(close_span_end..)?;
+        let after_span_lower = after_span.to_ascii_lowercase();
+        let end_block = find_html_tag(&after_span_lower, block, true)?;
+        if !plain_html_text(after_span.get(..end_block)?)
+            .trim()
+            .is_empty()
+        {
+            return None;
+        }
+        if tag_has_bold_weight(span_tag) {
+            plain_html_text(content)
+        } else {
+            nested_bold_inline_title(content)?
+        }
+    };
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty() && title.len() <= 120).then_some(title)
+}
+
+fn nested_bold_inline_title(content: &str) -> Option<String> {
+    let mut start = 0usize;
+    while content
+        .get(start..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(char::is_whitespace)
+    {
+        start = start.saturating_add(content.get(start..)?.chars().next()?.len_utf8());
+    }
+    let tail = content.get(start..)?;
+    let open_end = tail
+        .as_bytes()
+        .iter()
+        .take(1024)
+        .position(|byte| *byte == b'>')?;
+    let open = tail.get(..open_end.saturating_add(1))?;
+    let lower_open = open.to_ascii_lowercase();
+    let closing_name = if html_tag_is(&lower_open, "span", false) && tag_has_bold_weight(open) {
+        "span"
+    } else if html_tag_is(&lower_open, "b", false) {
+        "b"
+    } else if html_tag_is(&lower_open, "strong", false) {
+        "strong"
+    } else {
+        return None;
+    };
+    let text_start = start.saturating_add(open_end).saturating_add(1);
+    let text_tail = content.get(text_start..)?;
+    let lower_tail = text_tail.to_ascii_lowercase();
+    let text_end = find_html_tag(&lower_tail, closing_name, true)?;
+    let text = text_tail.get(..text_end)?;
+    if contains_html_tag(text, "a")
+        || contains_html_tag(text, "span")
+        || contains_html_tag(text, "b")
+        || contains_html_tag(text, "strong")
+    {
+        return None;
+    }
+    let close_start = text_start.saturating_add(text_end);
+    let close_tail = content.get(close_start..)?;
+    let close_end = close_tail.find('>')?.saturating_add(1);
+    if !plain_html_text(content.get(close_start.saturating_add(close_end)..)?)
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    let title = plain_html_text(text);
+    (!title.trim().is_empty()).then_some(title)
+}
+
+fn matching_html_close(html: &str, name: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut offset = 0usize;
+    while let Some(relative_start) = html.get(offset..)?.find('<') {
+        let start = offset.checked_add(relative_start)?;
+        let relative_end = html
+            .get(start..)?
+            .as_bytes()
+            .iter()
+            .take(16_384)
+            .position(|byte| *byte == b'>')?;
+        let end = start.checked_add(relative_end)?.checked_add(1)?;
+        let tag = html.get(start..end)?.to_ascii_lowercase();
+        if html_tag_is(&tag, name, true) {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(start);
+            }
+        } else if html_tag_is(&tag, name, false) && !tag.ends_with("/>") {
+            depth = depth.checked_add(1)?;
+        }
+        offset = end;
+    }
+    None
+}
+
+fn structural_title_is_relevant(title: &str, terms: &[&str]) -> bool {
+    let lower = title.to_ascii_lowercase();
+    let proposal_or_compensation = [
+        "benefit",
+        "award",
+        "committee",
+        "compensation",
+        "director",
+        "election",
+        "proposal",
+        "shareholder",
+        "stock",
+        "vote",
+    ]
+    .iter()
+    .any(|term| lower.contains(term));
+    let matches_requested = terms
+        .iter()
+        .any(|term| lower.contains(&term.to_ascii_lowercase()));
+    let people_topic = [
+        "employee",
+        "employees",
+        "human capital",
+        "leadership",
+        "talent",
+        "workforce",
+        "labor",
+        "management succession",
+    ]
+    .iter()
+    .any(|topic| lower.starts_with(topic) || lower.starts_with(&format!("our {topic}")));
+    matches_requested && people_topic && !proposal_or_compensation
+}
+
+fn bold_block_candidate(html: &str, start: usize, end: usize, block: &str, terms: &[&str]) -> bool {
+    let Some(near_text_start) = end.checked_add(1) else {
+        return false;
+    };
+    let Some(near_text_end) = near_text_start.checked_add(256) else {
+        return false;
+    };
+    let mut near_bound = near_text_end.min(html.len());
+    while near_bound > near_text_start && !html.is_char_boundary(near_bound) {
+        near_bound = near_bound.saturating_sub(1);
+    }
+    let Some(near_text) = html.get(near_text_start..near_bound) else {
+        return false;
+    };
+    let near_lower = near_text.to_ascii_lowercase();
+    let has_people_topic = [
+        "employee",
+        "employees",
+        "human capital",
+        "leadership",
+        "talent",
+        "workforce",
+        "labor",
+        "management succession",
+    ]
+    .iter()
+    .any(|topic| near_lower.contains(topic));
+    if !has_people_topic {
+        return false;
+    }
+    structural_block_title(html, start, end, block)
+        .is_some_and(|title| structural_title_is_relevant(&title, terms))
+}
+
+fn structural_block_heading(
+    html: &str,
+    start: usize,
+    start_end: usize,
+    block: &str,
+    terms: &[&str],
+) -> Option<usize> {
+    let after_open = start_end.checked_add(1)?;
+    let scan_end = start.checked_add(MAX_STRUCTURAL_HEADING_LOOKAHEAD)?;
+    let mut bound = scan_end.min(html.len());
+    while bound > after_open && !html.is_char_boundary(bound) {
+        bound = bound.saturating_sub(1);
+    }
+    let inner = html.get(after_open..bound)?;
+    let lower_inner = inner.to_ascii_lowercase();
+    let relative_close = find_html_tag(&lower_inner, block, true)?;
+    let content = inner.get(..relative_close)?;
+    if [block, "table", "tr", "td", "a", "script", "style"]
+        .iter()
+        .any(|name| contains_html_tag(content, name))
+    {
+        return None;
+    }
+    let title = structural_block_title(html, start, start_end, block)?;
+    if !structural_title_is_relevant(&title, terms) {
+        return None;
+    }
+
+    let close_abs = after_open.checked_add(relative_close)?;
+    let close_tail = html.get(close_abs..)?;
+    let close_tag_len = close_tail.find('>')?;
+    let mut sibling_start = close_abs.saturating_add(close_tag_len).saturating_add(1);
+    while html
+        .get(sibling_start..)
+        .and_then(|tail| tail.chars().next())
+        .is_some_and(|ch| ch.is_ascii_whitespace())
+    {
+        sibling_start = html
+            .get(sibling_start..)
+            .and_then(|tail| tail.chars().next())
+            .map_or(sibling_start, |ch| {
+                sibling_start.saturating_add(ch.len_utf8())
+            });
+    }
+    let sibling_tail = html.get(sibling_start..)?;
+    let sibling_open_end = sibling_tail
+        .as_bytes()
+        .iter()
+        .take(16_384)
+        .position(|byte| *byte == b'>')?;
+    let sibling_tag = sibling_tail.get(..sibling_open_end.saturating_add(1))?;
+    if !html_tag_is(&sibling_tag.to_ascii_lowercase(), block, false) {
+        return None;
+    }
+    let body_start = sibling_start
+        .saturating_add(sibling_open_end)
+        .saturating_add(1);
+    let body_scan_end = sibling_start.checked_add(MAX_STRUCTURAL_HEADING_LOOKAHEAD)?;
+    let mut body_bound = body_scan_end.min(html.len());
+    while body_bound > body_start && !html.is_char_boundary(body_bound) {
+        body_bound = body_bound.saturating_sub(1);
+    }
+    let body_region = html.get(body_start..body_bound)?;
+    let body_lower = body_region.to_ascii_lowercase();
+    let body_close = find_html_tag(&body_lower, block, true)?;
+    let body_html = body_region.get(..body_close)?;
+    if [block, "table", "tr", "td", "a", "script", "style"]
+        .iter()
+        .any(|name| contains_html_tag(body_html, name))
+    {
+        return None;
+    }
+    let visible_body = plain_html_text(body_html);
+    let words = visible_body.split_whitespace().count();
+    let has_prose_line = visible_body.lines().any(|line| {
+        let word_count = line.split_whitespace().count();
+        let alpha_count = line.chars().filter(|ch| ch.is_alphabetic()).count();
+        let dot_leader_page = line.contains("...")
+            && line.split_whitespace().last().is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit())
+            });
+        word_count >= 20 && alpha_count >= 80 && !dot_leader_page
+    });
+    let alignment_terms = ["employee", "development", "succession"];
+    let visible_body_lower = visible_body.to_ascii_lowercase();
+    let body_aligned = alignment_terms
+        .iter()
+        .any(|term| visible_body_lower.contains(term));
+    if words < 40 || !has_prose_line || !body_aligned {
+        return None;
+    }
+    let body_close_abs = body_start.checked_add(body_close)?;
+    let closing_tail = html.get(body_close_abs..)?;
+    let closing_end = closing_tail.find('>')?;
+    body_close_abs.checked_add(closing_end)?.checked_add(1)
+}
+
+fn contains_html_tag(html: &str, name: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(relative_start) = html.get(offset..).and_then(|tail| tail.find('<')) {
+        let start = offset.saturating_add(relative_start);
+        let Some(relative_end) = html.get(start..).and_then(|tail| {
+            tail.as_bytes()
+                .iter()
+                .take(16_384)
+                .position(|byte| *byte == b'>')
+        }) else {
+            return false;
+        };
+        let end = start.saturating_add(relative_end).saturating_add(1);
+        let Some(tag) = html.get(start..end) else {
+            return false;
+        };
+        let lower = tag.to_ascii_lowercase();
+        if html_tag_is(&lower, name, false) || html_tag_is(&lower, name, true) {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn plain_html_text(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len().min(MAX_STRUCTURAL_HEADING_LOOKAHEAD));
+    let mut index = 0usize;
+    let mut hidden: Option<&str> = None;
+    while index < bytes.len() {
+        if bytes.get(index).copied() == Some(b'<') {
+            let Some(relative_end) = bytes
+                .get(index..)
+                .and_then(|tail| tail.iter().take(16_384).position(|byte| *byte == b'>'))
+            else {
+                break;
+            };
+            let tag_end = index.saturating_add(relative_end).saturating_add(1);
+            let Some(tag) = html.get(index..tag_end) else {
+                break;
+            };
+            let lower = tag.to_ascii_lowercase();
+            if lower.starts_with("<script") {
+                hidden = Some("script");
+            } else if lower.starts_with("<style") {
+                hidden = Some("style");
+            } else if hidden.is_some_and(|name| lower.starts_with(&format!("</{name}"))) {
+                hidden = None;
+            } else if hidden.is_none()
+                && (lower.starts_with("<div")
+                    || lower.starts_with("</div")
+                    || lower.starts_with("<p")
+                    || lower.starts_with("</p")
+                    || lower.starts_with("<br")
+                    || lower.starts_with("<tr")
+                    || lower.starts_with("</tr"))
+            {
+                out.push('\n');
+            } else if hidden.is_none() {
+                out.push(' ');
+            }
+            index = tag_end;
+            continue;
+        }
+        if hidden.is_none()
+            && html.get(index..).is_some_and(|tail| tail.starts_with('&'))
+            && let Some((decoded, length)) = html_entity(html.get(index..).unwrap_or(""))
+        {
+            if !decoded.is_control() || decoded == '\n' || decoded == '\t' {
+                out.push(decoded);
+            }
+            index = index.saturating_add(length);
+            continue;
+        }
+        let Some(ch) = html.get(index..).and_then(|tail| tail.chars().next()) else {
+            break;
+        };
+        if hidden.is_none() && (!ch.is_control() || ch == '\n' || ch == '\t') {
+            out.push(ch);
+        }
+        index = index.saturating_add(ch.len_utf8());
+    }
+    out
+}
+
+#[cfg(test)]
+mod structural_heading_tests {
+    use super::{
+        bold_block_candidate, structural_block_heading, structural_block_title,
+        structural_title_is_relevant,
+    };
+
+    #[test]
+    fn styled_employee_div_is_a_structural_candidate() {
+        let body = "Employees across the company receive training in technical specialties, customer service, operations, leadership, safety, and product development. Managers review progress each quarter and identify opportunities for mentoring, professional growth, and deeper expertise in the markets and industries the company serves. Employees also receive continuing education, peer guidance, and career planning support.";
+        let html = format!(
+            "<article><div><span style=\"font-weight:700\">Our Employees</span></div><div><span>{body}</span></div></article>"
+        );
+        let start = html.find("<div>").unwrap_or(0);
+        let end = html
+            .get(start..)
+            .and_then(|tail| tail.find('>'))
+            .map(|n| start + n)
+            .unwrap_or(0);
+        let title = structural_block_title(&html, start, end, "div");
+        assert!(title.is_some());
+        assert!(title.is_some_and(|title| structural_title_is_relevant(&title, &["employee"])));
+        assert!(bold_block_candidate(
+            &html,
+            start,
+            end,
+            "div",
+            &["employee"]
+        ));
+        assert!(structural_block_heading(&html, start, end, "div", &["employee"]).is_some());
+    }
+}
+
 fn heading(line: &str) -> Option<String> {
     let s = line.trim();
+    if let Some(title) = s.strip_prefix("#@") {
+        return Some(title.trim().to_string());
+    }
     if s.starts_with('#') {
         return Some(s.trim_start_matches('#').trim().to_string());
     }

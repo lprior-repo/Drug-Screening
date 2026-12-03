@@ -147,6 +147,156 @@ fn long_unlinked_toc_rows_do_not_unlock_body_extraction() {
 }
 
 #[test]
+fn standalone_styled_div_headings_need_a_contiguous_prose_sibling() {
+    let body = "Employees across the company receive training in technical specialties, customer service, operations, leadership, safety, and product development. Managers review progress each quarter and identify opportunities for mentoring, professional growth, and deeper expertise in the markets and industries the company serves. Employees also receive continuing education, peer guidance, and career planning support.";
+    let filter6_terms = [
+        "product",
+        "research",
+        "development",
+        "sales",
+        "marketing",
+        "employee",
+        "management",
+        "accounting",
+        "industry",
+    ];
+    let span_heading = format!(
+        "<article><div><span style=\"font-weight:700\">Our Employees</span></div><div><span>{body}</span></div><div><span>Subsequent sales information must not be attached to this employee section.</span></div></article>"
+    );
+    let result = extract_html_sections(&span_heading, &filter6_terms, 4096);
+    assert!(result.is_ok());
+    if let Ok(sections) = result {
+        assert!(
+            sections
+                .iter()
+                .any(|section| section.title == "Our Employees")
+        );
+        assert!(
+            sections
+                .iter()
+                .all(|section| !section.text.contains("Subsequent sales"))
+        );
+    }
+
+    let div_heading = format!(
+        "<div style=\"font-weight:bold\"><span style=\"font-weight:normal\">Leadership Development</span></div><div><span>{body}</span></div>"
+    );
+    assert!(extract_html_sections(&div_heading, &filter6_terms, 4096).is_ok());
+
+    let paragraph_heading =
+        format!("<p><span style=\"font-weight:700\">Employee Development</span></p><p>{body}</p>");
+    assert!(extract_html_sections(&paragraph_heading, &filter6_terms, 4096).is_ok());
+
+    let short_body = "<div><span style=\"font-weight:700\">Our Employees</span></div><div><span>Seven words of brief text.</span></div>";
+    assert!(matches!(
+        extract_html_sections(short_body, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let table_heading = format!(
+        "<table><tr><td><div><span style=\"font-weight:700\">Our Employees</span></div><div><span>{body}</span></div></td></tr></table>"
+    );
+    assert!(matches!(
+        extract_html_sections(&table_heading, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let linked_heading = format!(
+        "<div><a href=\"#employees\"><span style=\"font-weight:700\">Our Employees</span></a></div><div><span>{body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&linked_heading, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let vote_body = "This management proposal asks shareholders to approve a voting amendment for future annual meetings. The board believes the change will improve accountability, but investors have raised concerns about voting rights, director elections, shareholder approval, ownership concentration, and future amendments. The proposal applies to all holders and does not change operating plans.";
+    let vote_proposal = format!(
+        "<div style=\"font-weight:bold\">Management Proposal to Amend Voting Rights</div><div><span>{vote_body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&vote_proposal, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let succession_body = "The committee reviews executive succession scenarios and leadership continuity plans throughout the year. Directors evaluate experience in key roles, readiness of internal candidates, mentoring assignments, emergency coverage, and long term organizational resilience. These discussions are revisited after material changes and documented in the governance calendar.";
+    let succession = format!(
+        "<p><span style=\"font-weight:700\">Management Succession Planning</span></p><p>{succession_body}</p>"
+    );
+    assert!(extract_html_sections(&succession, &filter6_terms, 4096).is_ok());
+
+    let nested_succession = format!(
+        "<p><span><span style=\"font-weight:bold\">Management Succession Planning</span></span></p><p>{succession_body}</p>"
+    );
+    assert!(extract_html_sections(&nested_succession, &filter6_terms, 4096).is_ok());
+
+    let mixed_nested_succession = format!(
+        "<p><span>Other text <span style=\"font-weight:bold\">Management Succession Planning</span></span></p><p>{succession_body}</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&mixed_nested_succession, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let linked_nested_succession = format!(
+        "<p><span><span style=\"font-weight:bold\"><a href=\"#succession\">Management Succession Planning</a></span></span></p><p>{succession_body}</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&linked_nested_succession, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let accounting_heading = format!(
+        "<div style=\"font-weight:bold\">Accounting Considerations</div><div><span>{body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&accounting_heading, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let salutation = format!(
+        "<div><span style=\"font-weight:700\">To our stockholders, customers, employees, and partners,</span></div><div><span>{body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&salutation, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let employee_compensation = format!(
+        "<p><span style=\"font-weight:700\">Employee Benefits and Director Compensation</span></p><p>{body}</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&employee_compensation, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let award_body = "The committee recognizes employees for exceptional service and provides awards to qualified participants. The program describes eligibility, grant size, vesting, payment timing, tax treatment, and administrative duties. Employees receive notice of awards after committee approval, and all costs are reviewed by the compensation committee.";
+    let award_committee = format!(
+        "<div style=\"font-weight:bold\">Employee Awards Committee</div><div><span>{award_body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&award_committee, &filter6_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    let filter5_terms = [
+        "risk",
+        "competition",
+        "legal",
+        "technology",
+        "customer",
+        "industry",
+        "management",
+    ];
+    let talent_management = format!(
+        "<div style=\"font-weight:bold\">Talent Management and Learning</div><div><span>{body}</span></div>"
+    );
+    assert!(matches!(
+        extract_html_sections(&talent_management, &filter5_terms, 4096),
+        Err(screener::error::Error::NotFound(_))
+    ));
+}
+
+#[test]
 fn fabricated_quote_cannot_support_a_filter_failure() {
     let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
     assert!(registry.is_ok());
