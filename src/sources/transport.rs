@@ -195,6 +195,8 @@ struct FixtureEntry {
     path: PathBuf,
     retrieved_at: String,
     status: u16,
+    #[serde(default)]
+    endpoint: Option<String>,
 }
 
 pub(super) struct FixtureProvider {
@@ -228,8 +230,14 @@ impl FixtureProvider {
         let mut keys = BTreeSet::new();
         for entry in &manifest.payloads {
             validate_entry(&root, entry)?;
-            if !keys.insert((entry.dataset.clone(), entry.subject.clone())) {
-                return Err(Error::Invalid("duplicate fixture dataset/subject".into()));
+            if !keys.insert((
+                entry.dataset.clone(),
+                entry.subject.clone(),
+                entry.endpoint.clone(),
+            )) {
+                return Err(Error::Invalid(
+                    "duplicate fixture dataset/subject/endpoint".into(),
+                ));
             }
         }
         Ok(Self {
@@ -239,10 +247,14 @@ impl FixtureProvider {
     }
 
     fn fetch(&self, request: &Request) -> Result<Delivery> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.dataset == request.dataset && entry.subject == request.subject);
+        let entry = self.entries.iter().find(|entry| {
+            entry.dataset == request.dataset
+                && entry.subject == request.subject
+                && entry
+                    .endpoint
+                    .as_deref()
+                    .is_none_or(|endpoint| endpoint == request.endpoint)
+        });
         let Some(entry) = entry else {
             return Ok(Delivery::NotConfigured {
                 detail: "synthetic fixture has no payload for this dataset and subject".into(),
@@ -269,7 +281,14 @@ impl FixtureProvider {
             ));
         }
         let read = read_bounded(File::open(path)?, MAX_PAYLOAD_BYTES)?;
-        classify_body(read, &entry.retrieved_at, entry.status, Retry::Stop)
+        classify_body(
+            read,
+            &entry.retrieved_at,
+            entry.status,
+            Retry::Stop,
+            None,
+            false,
+        )
     }
 }
 
@@ -292,6 +311,9 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
             .subject
             .as_ref()
             .is_some_and(|subject| subject.len() > 128)
+        || entry.endpoint.as_ref().is_some_and(|endpoint| {
+            endpoint.is_empty() || endpoint.len() > 512 || endpoint.chars().any(char::is_control)
+        })
     {
         return Err(Error::Invalid("invalid fixture status or subject".into()));
     }
@@ -355,6 +377,11 @@ pub(super) struct LiveProvider {
 impl LiveProvider {
     fn new(policy: &Policy) -> Self {
         let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .https_only(true)
             .http_status_as_error(false)
             .max_redirects(0)
@@ -392,7 +419,14 @@ impl LiveProvider {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
-                classify_body(read, &timestamp, status, Retry::Allowed)
+                classify_body(
+                    read,
+                    &timestamp,
+                    status,
+                    Retry::Allowed,
+                    self.credentials.get(request.service),
+                    true,
+                )
             }
             Err(_) => Ok(Delivery::Failed {
                 body: None,
@@ -413,7 +447,14 @@ impl LiveProvider {
                 request.endpoint
             ),
             Service::Fred => format!("https://api.stlouisfed.org/{}", request.endpoint),
-            Service::Sec if request.dataset == Dataset::SecSubmissions => {
+            Service::Sec
+                if matches!(
+                    request.dataset,
+                    Dataset::SecSubmissions
+                        | Dataset::SecCompanyFacts
+                        | Dataset::SecSubmissionHistory
+                ) =>
+            {
                 format!("https://data.sec.gov/{}", request.endpoint)
             }
             Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
@@ -453,49 +494,168 @@ impl LiveProvider {
     }
 }
 
-fn classify_body(read: ReadBody, timestamp: &str, status: u16, retry: Retry) -> Result<Delivery> {
+fn classify_body(
+    read: ReadBody,
+    timestamp: &str,
+    status: u16,
+    retry: Retry,
+    credential: Option<&str>,
+    suppress_provider_body: bool,
+) -> Result<Delivery> {
     validate_timestamp(timestamp)?;
-    let body = Received {
-        bytes: read.bytes,
-        retrieved_at: timestamp.into(),
-    };
+    if !(200..=299).contains(&status) {
+        let code = if matches!(status, 401..=403) {
+            "entitlement_or_auth"
+        } else {
+            "http_status"
+        };
+        let body = if suppress_provider_body {
+            None
+        } else {
+            Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            })
+        };
+        return Ok(Delivery::Failed {
+            body,
+            code,
+            detail: if suppress_provider_body {
+                format!("HTTP {status}; provider response body discarded")
+            } else {
+                format!("HTTP {status}; fixture response body retained")
+            },
+            retry: if status == 429 || status >= 500 {
+                retry
+            } else {
+                Retry::Stop
+            },
+        });
+    }
+    let echoes_credential = credential.is_some_and(|secret| {
+        !secret.is_empty()
+            && read
+                .bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+    });
+    if echoes_credential {
+        return Ok(Delivery::Failed {
+            body: None,
+            code: "credential_echo_suppressed",
+            detail: "response contained the configured credential; response body discarded".into(),
+            retry: Retry::Stop,
+        });
+    }
     match read.state {
         ReadState::Truncated => Ok(Delivery::Failed {
-            body: Some(body),
+            body: Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            }),
             code: "response_too_large",
             detail: "response exceeds 32 MiB; retained bounded prefix, never parsed as complete"
                 .into(),
             retry: Retry::Stop,
         }),
         ReadState::Interrupted => Ok(Delivery::Failed {
-            body: Some(body),
+            body: Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            }),
             code: "incomplete_response",
             detail: "response interrupted; received prefix retained, never parsed as complete"
                 .into(),
             retry,
         }),
-        ReadState::Complete if (200..=299).contains(&status) => {
-            Ok(Delivery::Received { body, status })
+        ReadState::Complete => Ok(Delivery::Received {
+            body: Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            },
+            status,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Delivery, ReadBody, ReadState, Retry, classify_body};
+
+    const TIME: &str = "2026-12-03T00:00:00Z";
+
+    fn body(bytes: &[u8]) -> ReadBody {
+        ReadBody {
+            bytes: bytes.to_vec(),
+            state: ReadState::Complete,
         }
-        ReadState::Complete => {
-            let code = if matches!(status, 401..=403) {
-                "entitlement_or_auth"
-            } else {
-                "http_status"
-            };
-            let retry = if status == 429 || status >= 500 {
-                retry
-            } else {
-                Retry::Stop
-            };
-            Ok(Delivery::Failed {
+    }
+
+    #[test]
+    fn live_http_error_discards_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"provider secret details"),
+            TIME,
+            401,
+            Retry::Allowed,
+            Some("key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None,
+                code,
+                detail,
+                ..
+            } => {
+                assert_eq!(code, "entitlement_or_auth");
+                assert_eq!(detail, "HTTP 401; provider response body discarded");
+            }
+            _ => return Err("live error response was not suppressed".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_http_error_retains_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"synthetic denial"),
+            TIME,
+            403,
+            Retry::Stop,
+            None,
+            false,
+        )?;
+        match delivery {
+            Delivery::Failed {
                 body: Some(body),
                 code,
-                detail: format!(
-                    "HTTP {status}; body retained; credential and entitlement access unverified"
-                ),
-                retry,
-            })
+                ..
+            } => {
+                assert_eq!(code, "entitlement_or_auth");
+                assert_eq!(body.bytes, b"synthetic denial");
+            }
+            _ => return Err("fixture error body was not retained".into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn live_success_echoing_credential_discards_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"ok:secret-key"),
+            TIME,
+            200,
+            Retry::Allowed,
+            Some("secret-key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None, code, ..
+            } => assert_eq!(code, "credential_echo_suppressed"),
+            _ => return Err("credential echo was not suppressed".into()),
+        }
+        Ok(())
     }
 }

@@ -1,5 +1,7 @@
 # Hazard analysis — S1
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 | ID | Risk | Required boundary / invariant | Evidence status |
 | --- | --- | --- | --- |
 | H01 | Partial snapshot becomes visible after failure | Index commit after durable immutable objects | Implementation checks pending execution |

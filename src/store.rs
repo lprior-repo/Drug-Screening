@@ -5,6 +5,7 @@
 //! can replace directories while this process is using them.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ use crate::model::{
 
 const MAX_ATTEMPTS: usize = 60_000;
 const MAX_FIELDS: usize = 128;
+const MAX_FILINGS: usize = 2_000;
+const MAX_TOTAL_FILINGS: usize = 100_000;
 const MAX_SPLITS: usize = 1_000;
 const MAX_SERIES: usize = 32;
 const MAX_DATED_OBSERVATIONS: usize = 20_000;
@@ -33,6 +36,8 @@ const MAX_LIST: usize = 10_000;
 const MAX_IDENTIFIER: usize = 128;
 const MAX_TEXT: usize = 4_096;
 const MAX_TEMP_ATTEMPTS: usize = 16;
+const MAX_STAGED_PAYLOADS: usize = MAX_PAYLOADS;
+const MAX_STAGED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 128;
 const DATABASE_VERSION: u32 = 1;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +59,108 @@ pub struct Store {
     root: PathBuf,
     connection: Connection,
     access: Access,
+}
+
+/// Disk-backed payload staging used by refresh to avoid retaining the full
+/// acquisition in memory. A staged payload is individually bounded and immutable.
+pub struct StagingStore {
+    root: PathBuf,
+    payloads: BTreeMap<String, Vec<PayloadRef>>,
+    unique_bytes: u64,
+}
+
+impl StagingStore {
+    /// Writes a received payload to disk and returns its verified attribution.
+    pub fn put_payload(&mut self, payload: &RawPayload) -> Result<PayloadRef> {
+        validate_payload_ref(&payload.reference)?;
+        if sha256(&payload.bytes) != payload.reference.hash
+            || u64::try_from(payload.bytes.len())
+                .map_err(|_| Error::Limit("staged payload length".into()))?
+                != payload.reference.bytes
+        {
+            return Err(Error::Integrity(
+                "staged payload bytes do not match reference".into(),
+            ));
+        }
+        if !self.payloads.contains_key(&payload.reference.hash)
+            && self.payloads.len() >= MAX_STAGED_PAYLOADS
+        {
+            return Err(Error::Limit("staged payload count exceeded".into()));
+        }
+        let is_new_hash = !self.payloads.contains_key(&payload.reference.hash);
+        let hash = ContentHash::parse(&payload.reference.hash)?;
+        if is_new_hash {
+            let next = self
+                .unique_bytes
+                .checked_add(payload.reference.bytes)
+                .ok_or_else(|| Error::Limit("staged byte total".into()))?;
+            if next > MAX_STAGED_SNAPSHOT_BYTES {
+                return Err(Error::Limit("staged acquisition exceeds 64 GiB".into()));
+            }
+            write_object(
+                &self.root.join("objects"),
+                &hash,
+                &payload.bytes,
+                &WriteCapability,
+            )?;
+            self.unique_bytes = next;
+        }
+        let entries = self
+            .payloads
+            .entry(payload.reference.hash.clone())
+            .or_default();
+        if !entries.contains(&payload.reference) {
+            entries.push(payload.reference.clone());
+        }
+        Ok(payload.reference.clone())
+    }
+
+    /// Reads one staged payload after checking its content hash and size.
+    pub fn read_payload(&self, hash: &str) -> Result<Vec<u8>> {
+        let hash = ContentHash::parse(hash)?;
+        let reference = self
+            .payloads
+            .get(hash.as_str())
+            .and_then(|values| values.first())
+            .ok_or_else(|| Error::NotFound(format!("staged payload {}", hash.as_str())))?;
+        read_object(&self.root.join("objects"), &hash, MAX_PAYLOAD_BYTES).and_then(|bytes| {
+            if u64::try_from(bytes.len())
+                .map_err(|_| Error::Limit("staged payload length".into()))?
+                != reference.bytes
+            {
+                return Err(Error::Integrity("staged payload length mismatch".into()));
+            }
+            Ok(bytes)
+        })
+    }
+
+    /// Checks whether a verified payload attribution exists in this staging area.
+    pub fn contains(&self, hash: &str) -> Result<bool> {
+        let hash = ContentHash::parse(hash)?;
+        Ok(self.payloads.contains_key(hash.as_str()))
+    }
+
+    /// Lists all distinct staged attributions in the canonical snapshot order.
+    pub fn payload_refs(&self) -> Result<Vec<PayloadRef>> {
+        let count = self.payloads.values().try_fold(0_usize, |total, entries| {
+            total
+                .checked_add(entries.len())
+                .ok_or_else(|| Error::Limit("staged attribution count".into()))
+        })?;
+        bounded(count, MAX_PAYLOADS, "staged payload attributions")?;
+        let mut references = Vec::with_capacity(count);
+        for entries in self.payloads.values() {
+            references.extend(entries.iter().cloned());
+        }
+        references.sort_unstable_by(compare_payload);
+        Ok(references)
+    }
+
+    fn has_reference(&self, reference: &PayloadRef) -> bool {
+        self.payloads
+            .get(&reference.hash)
+            .is_some_and(|values| values.contains(reference))
+    }
 }
 
 enum Access {
@@ -92,6 +199,46 @@ struct ValidatedDraft {
     payloads: Vec<PreparedPayload>,
     manifest: Vec<u8>,
     id: ContentHash,
+}
+
+struct ValidatedStagedDraft {
+    snapshot: Snapshot,
+    manifest: Vec<u8>,
+    id: ContentHash,
+}
+
+impl ValidatedStagedDraft {
+    fn new(mut snapshot: Snapshot, stage: &StagingStore) -> Result<Self> {
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        let mut total = 0_u64;
+        let mut previous: Option<&str> = None;
+        for reference in &snapshot.payloads {
+            if !stage.has_reference(reference) {
+                return Err(Error::Integrity(
+                    "snapshot payload reference is absent from stage".into(),
+                ));
+            }
+            if previous != Some(reference.hash.as_str()) {
+                total = total
+                    .checked_add(reference.bytes)
+                    .ok_or_else(|| Error::Limit("staged snapshot byte total".into()))?;
+                if total > MAX_STAGED_SNAPSHOT_BYTES {
+                    return Err(Error::Limit("staged snapshot exceeds 64 GiB".into()));
+                }
+                previous = Some(&reference.hash);
+            }
+        }
+        let manifest = encode_manifest(&snapshot)?;
+        validate_manifest_size(&manifest)?;
+        let id = ContentHash::of(&manifest);
+        Ok(Self {
+            snapshot,
+            manifest,
+            id,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -136,6 +283,7 @@ impl ValidatedFailure {
             }
         }
         let manifest = encode_manifest(&record)?;
+        validate_manifest_size(&manifest)?;
         Ok(Self {
             payloads: failure.payloads,
             id: ContentHash::of(&manifest),
@@ -175,6 +323,7 @@ impl ValidatedDraft {
         validate_snapshot(&draft.snapshot)?;
         validate_raw_references(&draft.snapshot, &draft.payloads)?;
         let manifest = encode_manifest(&draft.snapshot)?;
+        validate_manifest_size(&manifest)?;
         let id = ContentHash::of(&manifest);
         let mut payloads = Vec::new();
         reserve(&mut payloads, draft.payloads.len())?;
@@ -229,6 +378,35 @@ impl Store {
         })
     }
 
+    /// Creates a disk-backed staging area for one source capture.
+    pub fn begin_stage(&self) -> Result<StagingStore> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let staging = self.root.join("staging");
+        match fs::create_dir(&staging) {
+            Ok(()) => sync_directory(&self.root, capability)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                require_directory(&staging)?
+            }
+            Err(error) => return Err(Error::Io(error)),
+        }
+        let id = next_temporary_sequence()?;
+        let stage_root = staging.join(format!("{}-{id}", std::process::id()));
+        fs::create_dir(&stage_root)?;
+        let objects = stage_root.join("objects");
+        fs::create_dir(&objects)?;
+        sync_directory(&objects, capability)?;
+        sync_directory(&stage_root, capability)?;
+        sync_directory(&staging, capability)?;
+        Ok(StagingStore {
+            root: stage_root,
+            payloads: BTreeMap::new(),
+            unique_bytes: 0,
+        })
+    }
+
     /// Publishes only after all evidence and the manifest are validated and synced.
     pub fn publish(&mut self, draft: SnapshotDraft) -> Result<String> {
         let capability = match &self.access {
@@ -251,6 +429,39 @@ impl Store {
             capability,
         )?;
         index_snapshot(&mut self.connection, &prepared, capability)?;
+        sync_directory(&self.root, capability)?;
+        Ok(prepared.id.0)
+    }
+
+    /// Publishes a validated snapshot using payloads already captured in a stage.
+    /// It reads and transfers one bounded payload at a time, then commits the index.
+    pub fn publish_staged(&mut self, snapshot: Snapshot, stage: &StagingStore) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let prepared = ValidatedStagedDraft::new(snapshot, stage)?;
+        let mut previous_hash: Option<&str> = None;
+        for reference in &prepared.snapshot.payloads {
+            if previous_hash == Some(reference.hash.as_str()) {
+                continue;
+            }
+            let bytes = stage.read_payload(&reference.hash)?;
+            write_object(
+                &self.root.join("payloads"),
+                &ContentHash::parse(&reference.hash)?,
+                &bytes,
+                capability,
+            )?;
+            previous_hash = Some(&reference.hash);
+        }
+        write_object(
+            &self.root.join("manifests"),
+            &prepared.id,
+            &prepared.manifest,
+            capability,
+        )?;
+        index_staged_snapshot(&mut self.connection, &prepared, capability)?;
         sync_directory(&self.root, capability)?;
         Ok(prepared.id.0)
     }
@@ -278,9 +489,65 @@ impl Store {
         Ok(prepared.id.0)
     }
 
+    /// Archives a blocked staged acquisition without loading all source bytes into memory.
+    pub fn record_staged_failure(
+        &mut self,
+        failure: FailedRefresh,
+        stage: &StagingStore,
+    ) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        if !failure.payloads.is_empty() {
+            return Err(Error::Invalid(
+                "staged failure metadata must not duplicate payload bytes".into(),
+            ));
+        }
+        date(&failure.as_of)?;
+        timestamp(&failure.captured_at)?;
+        validate_hash(&failure.policy_hash)?;
+        text(&failure.reason, MAX_TEXT, false, "refresh failure reason")?;
+        validate_fetch_metadata(&failure.attempts, &failure.gaps)?;
+        let mut record = failure_record(&failure)?;
+        record.payloads = stage.payload_refs()?;
+        record.attempts.sort_unstable_by(compare_attempt);
+        record.gaps.sort_unstable();
+        validate_attribution_graph(&record.payloads, &record.attempts, &record.policy_hash)?;
+        validate_unique_evidence(&record.payloads, &record.attempts, &record.gaps)?;
+        let manifest = encode_manifest(&record)?;
+        validate_manifest_size(&manifest)?;
+        let id = ContentHash::of(&manifest);
+        let mut previous_hash: Option<&str> = None;
+        for reference in &record.payloads {
+            if previous_hash == Some(reference.hash.as_str()) {
+                continue;
+            }
+            let bytes = stage.read_payload(&reference.hash)?;
+            write_object(
+                &self.root.join("payloads"),
+                &ContentHash::parse(&reference.hash)?,
+                &bytes,
+                capability,
+            )?;
+            previous_hash = Some(&reference.hash);
+        }
+        let directory = self.root.join("failures");
+        let destination = directory.join(format!("{}.json", id.as_str()));
+        write_immutable_at(&directory, &destination, &manifest, capability)?;
+        sync_directory(&self.root, capability)?;
+        Ok(id.0)
+    }
+
     /// Returns a verified snapshot; loading never bypasses integrity checks.
     pub fn load(&self, snapshot_id: &str) -> Result<Snapshot> {
         self.verify(snapshot_id)
+    }
+
+    /// Reads a raw payload by its validated content hash and verifies its bytes.
+    pub fn payload_bytes(&self, hash: &str) -> Result<Vec<u8>> {
+        let hash = ContentHash::parse(hash)?;
+        read_object(&self.root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)
     }
 
     /// Checks publication, canonical identity, attribution, and every payload hash.
@@ -380,6 +647,12 @@ fn validate_bounds(snapshot: &Snapshot) -> Result<()> {
     bounded(snapshot.payloads.len(), MAX_PAYLOADS, "payloads")?;
     bounded(snapshot.attempts.len(), MAX_ATTEMPTS, "attempts")?;
     bounded(snapshot.gaps.len(), MAX_GAPS, "gaps")?;
+    let filing_count = snapshot.issuers.iter().try_fold(0_usize, |total, issuer| {
+        total
+            .checked_add(issuer.filings.len())
+            .ok_or_else(|| Error::Limit("filing evidence count".into()))
+    })?;
+    bounded(filing_count, MAX_TOTAL_FILINGS, "total filing evidence")?;
     bounded(snapshot.macro_series.len(), MAX_SERIES, "macro series")?;
     bounded(
         snapshot.universe.etf_only.len(),
@@ -469,6 +742,9 @@ fn canonicalize(snapshot: &mut Snapshot) {
     snapshot.universe.etf_only.sort_unstable();
     snapshot.universe.feed_only.sort_unstable();
     for issuer in &mut snapshot.issuers {
+        issuer.filings.sort_unstable_by(|a, b| {
+            (&a.filing_date, &a.accession).cmp(&(&b.filing_date, &b.accession))
+        });
         issuer.annuals.sort_unstable_by(|a, b| {
             (a.fiscal_year, &a.period_end).cmp(&(b.fiscal_year, &b.period_end))
         });
@@ -669,9 +945,18 @@ fn validate_attribution_graph(
     policy_hash: &str,
 ) -> Result<()> {
     let mut total = 0_u64;
+    let mut previous_hash: Option<&str> = None;
     let mut policy_count = 0_usize;
     for payload in payloads {
-        total = add_payload_size(total, payload.bytes)?;
+        if previous_hash != Some(payload.hash.as_str()) {
+            total = total
+                .checked_add(payload.bytes)
+                .ok_or_else(|| Error::Limit("staged payload byte total".into()))?;
+            if total > MAX_STAGED_SNAPSHOT_BYTES {
+                return Err(Error::Limit("snapshot payloads exceed 64 GiB".into()));
+            }
+            previous_hash = Some(&payload.hash);
+        }
         validate_payload_attempt(payload, attempts)?;
         if payload.dataset == Dataset::Policy {
             policy_count = policy_count
@@ -788,6 +1073,39 @@ fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
         text(value, 1_024, false, "issuer classification")?;
     }
     validate_issuer_identity(issuer, snapshot)?;
+    bounded(issuer.filings.len(), MAX_FILINGS, "issuer filings")?;
+    unique_by(
+        &issuer.filings,
+        |left, right| left.accession == right.accession,
+        "filing accession",
+    )?;
+    for filing in &issuer.filings {
+        text(&filing.form, 32, false, "filing form")?;
+        identifier(&filing.accession)?;
+        date(&filing.filing_date)?;
+        if let Some(report_date) = &filing.report_date {
+            date(report_date)?;
+        }
+        text(
+            &filing.primary_document,
+            1_024,
+            false,
+            "filing primary document",
+        )?;
+        if let Some(items) = &filing.items {
+            text(items, 512, false, "filing items")?;
+        }
+    }
+    if issuer.filing_history_complete == Some(false)
+        && !snapshot.gaps.iter().any(|gap| {
+            gap.subject.as_deref() == Some(issuer.id.as_str())
+                && gap.code == "sec_filing_history_incomplete"
+        })
+    {
+        return Err(Error::Integrity(
+            "incomplete SEC filing history must have a named gap".into(),
+        ));
+    }
     unique_by(
         &issuer.annuals,
         |a, b| a.fiscal_year == b.fiscal_year,
@@ -870,6 +1188,9 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
     if let Some(value) = &security.price_date {
         date(value)?;
     }
+    if let Some(override_basis) = &security.share_basis_override {
+        validate_share_basis_override(override_basis, security, snapshot)?;
+    }
     let context = ObservationContext::Price {
         ticker: &security.ticker,
         date: security.price_date.as_deref(),
@@ -891,6 +1212,58 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
                 return Err(Error::Invalid("split ratio must be positive".into()));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_share_basis_override(
+    metadata: &crate::model::ShareBasisMetadata,
+    security: &Security,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    text(&metadata.reason, MAX_TEXT, false, "share-basis rationale")?;
+    date(&metadata.price_basis_date)?;
+    if metadata.price_basis_date > snapshot.as_of
+        || security
+            .price_date
+            .as_ref()
+            .is_some_and(|price_date| metadata.price_basis_date > *price_date)
+    {
+        return Err(Error::Invalid(
+            "share-basis price date is later than its price or snapshot".into(),
+        ));
+    }
+    match &metadata.share_count_basis {
+        crate::model::ShareCountBasis::LatestFiscalPeriodEnd => {}
+        crate::model::ShareCountBasis::Date(basis_date) => {
+            date(basis_date)?;
+            if basis_date > &snapshot.as_of || basis_date > &metadata.price_basis_date {
+                return Err(Error::Invalid(
+                    "share-count basis date is later than the price basis or snapshot".into(),
+                ));
+            }
+        }
+    }
+    if metadata.class_claim_multiplier <= rust_decimal::Decimal::ZERO {
+        return Err(Error::Invalid(
+            "class claim multiplier must be positive".into(),
+        ));
+    }
+    if let Some(group) = &metadata.economic_equivalence_group {
+        identifier(group)?;
+    }
+    validate_hash(&metadata.source_hash)?;
+    let payloads = payload_group(&snapshot.payloads, &metadata.source_hash)?;
+    if !payloads.iter().any(|payload| {
+        payload.dataset == Dataset::ShareBasisMetadata
+            && payload
+                .subject
+                .as_deref()
+                .is_none_or(|subject| subject == security.ticker)
+    }) {
+        return Err(Error::Integrity(
+            "share-basis metadata does not reference its source payload".into(),
+        ));
     }
     Ok(())
 }
@@ -1087,6 +1460,15 @@ fn encode_manifest<T: Serialize>(snapshot: &T) -> Result<Vec<u8>> {
         )),
         Err(error) => Err(Error::Json(error)),
     }
+}
+
+fn validate_manifest_size(manifest: &[u8]) -> Result<()> {
+    let bytes =
+        u64::try_from(manifest.len()).map_err(|_| Error::Limit("manifest length".into()))?;
+    if bytes > MAX_MANIFEST_BYTES {
+        return Err(Error::Limit("manifest exceeds 128 MiB".into()));
+    }
+    Ok(())
 }
 
 fn require_directory(path: &Path) -> Result<()> {
@@ -1390,15 +1772,77 @@ fn index_snapshot(
     prepared: &ValidatedDraft,
     _capability: &WriteCapability,
 ) -> Result<()> {
-    let size = i64::try_from(prepared.manifest.len())
-        .map_err(|_| Error::Limit("manifest index length".into()))?;
+    index_snapshot_parts(
+        connection,
+        &prepared.snapshot,
+        &prepared.manifest,
+        &prepared.id,
+    )
+}
+
+fn index_staged_snapshot(
+    connection: &mut Connection,
+    prepared: &ValidatedStagedDraft,
+    _capability: &WriteCapability,
+) -> Result<()> {
+    index_snapshot_parts(
+        connection,
+        &prepared.snapshot,
+        &prepared.manifest,
+        &prepared.id,
+    )
+}
+
+fn index_snapshot_parts(
+    connection: &mut Connection,
+    snapshot: &Snapshot,
+    manifest: &[u8],
+    id: &ContentHash,
+) -> Result<()> {
+    let size =
+        i64::try_from(manifest.len()).map_err(|_| Error::Limit("manifest index length".into()))?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO snapshots(id, as_of, captured_at, mode, policy_hash, manifest_bytes) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
-        params![prepared.id.as_str(), prepared.snapshot.as_of, prepared.snapshot.captured_at,
-            mode_name(&prepared.snapshot.mode), prepared.snapshot.policy_hash, size],
+        params![id.as_str(), snapshot.as_of, snapshot.captured_at,
+            mode_name(&snapshot.mode), snapshot.policy_hash, size],
     )?;
-    read_index(&transaction, &prepared.id)?.check(&prepared.snapshot, prepared.manifest.len())?;
+    read_index(&transaction, id)?.check(snapshot, manifest.len())?;
     transaction.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod staging_bound_tests {
+    use super::{MAX_STAGED_SNAPSHOT_BYTES, StagingStore};
+    use crate::{
+        error::Result,
+        model::{Dataset, RawPayload},
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn aggregate_staging_ceiling_is_checked_without_large_allocation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let objects = directory.path().join("objects");
+        std::fs::create_dir(&objects)?;
+        let payload = RawPayload::new(
+            "synthetic:test",
+            Dataset::Prices,
+            Some("AAA".into()),
+            "2026-12-02T12:00:00Z",
+            vec![b'x'; 2],
+        )?;
+        let mut stage = StagingStore {
+            root: directory.path().to_path_buf(),
+            payloads: BTreeMap::new(),
+            unique_bytes: MAX_STAGED_SNAPSHOT_BYTES - 1,
+        };
+        assert!(matches!(
+            stage.put_payload(&payload),
+            Err(crate::error::Error::Limit(_))
+        ));
+        assert!(stage.payloads.is_empty());
+        Ok(())
+    }
 }

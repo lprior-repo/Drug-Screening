@@ -60,7 +60,7 @@ pub fn coverage(snapshot: &Snapshot) -> Coverage {
         complete_data_members: 0,
         light_card_members: 0,
         complete_deep_questionnaire_members: 0,
-        calculation_readiness: "not_qualified_in_snapshot_slice",
+        calculation_readiness: "not_evaluated_in_raw_snapshot",
     }
 }
 
@@ -102,7 +102,7 @@ pub fn summary(snapshot_id: &str, snapshot: &Snapshot) -> Result<String> {
     push(
         &mut out,
         format_args!(
-            "Data qualified for calculations: 0 (next slice) | light cards: 0 | deep reviews: 0"
+            "Screening coverage, light cards and deep reviews are reported by coverage --run."
         ),
     )?;
     push(
@@ -117,7 +117,7 @@ pub fn summary(snapshot_id: &str, snapshot: &Snapshot) -> Result<String> {
     push(&mut out, format_args!("Policy: {}", snapshot.policy_hash))?;
     push(
         &mut out,
-        format_args!("Snapshot evidence only; investment values and statuses are not calculated."),
+        format_args!("Use run --snapshot to compute values and assign research statuses."),
     )?;
     if !snapshot.gaps.is_empty() {
         push(

@@ -1,0 +1,349 @@
+use super::*;
+use rust_decimal::Decimal;
+use screener::{
+    decision::{self, Reconciliation, ResearchRecord, VerifiedFilter},
+    numeric::{self, Metrics},
+    research::{self, Assessment, CertaintyTier, Verdict},
+    sources::{self, ReconciliationStatus},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn compute(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    let policy: Policy = toml::from_str(&frozen.policy)?;
+    policy.validate()?;
+    let registry = QuestionRegistry::from_toml(&frozen.registry)?;
+    let metrics = numeric::screen(snap, &policy)?;
+    let mut cards = BTreeMap::new();
+    let mut audits = BTreeMap::new();
+    let accepted = load_answers(archive, &frozen.answers)?;
+    let owner_data = owners(archive, &frozen.owners)?;
+    for item in &metrics {
+        let iss = issuer(snap, &item.ticker)?;
+        let stamp = filing(snap, iss)?;
+        let context = CardContext {
+            stamp: &stamp,
+            snapshot_id: &frozen.snapshot,
+            filing_history_complete: iss.filing_history_complete,
+            registry: &registry,
+            metrics: item,
+            policy: &policy,
+            owners: &owner_data,
+            note: frozen.cycle_note.is_some(),
+            cycle_complete: registry
+                .questions
+                .iter()
+                .filter(|q| q.run_level && q.answer_required)
+                .all(|q| frozen.cycle_answers.contains_key(&q.id)),
+        };
+        let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &context)?;
+        let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &context)?;
+        cards.insert(item.ticker.clone(), regular);
+        if audit.deep_complete {
+            audits.insert(item.ticker.clone(), audit.filters);
+        }
+    }
+    let preview = decision::build_run(
+        &frozen.snapshot,
+        snap,
+        &policy,
+        &metrics,
+        &cards,
+        &BTreeMap::new(),
+        frozen.cycle_note.clone(),
+    )?;
+    let mut reconciliations = BTreeMap::new();
+    let mut by_issuer = BTreeMap::new();
+    for c in &preview.companies {
+        let inside = c.choices.iter().any(|x| {
+            c.price
+                .amount()
+                .is_some_and(|price| price <= x.research_price)
+        });
+        if !inside
+            || !cards.get(&c.ticker).is_some_and(|r| r.light_pass)
+            || !c.metrics.complete
+            || matches!(
+                c.status,
+                decision::Status::Rejected | decision::Status::Excluded
+            )
+        {
+            continue;
+        }
+        if !by_issuer.contains_key(&c.issuer_id) {
+            let iss = issuer(snap, &c.ticker)?;
+            by_issuer.insert(c.issuer_id.clone(), reconcile(store, snap, iss, &policy)?);
+        }
+        if let Some(check) = by_issuer.get(&c.issuer_id) {
+            reconciliations.insert(c.ticker.clone(), check.clone());
+        }
+    }
+    let mut run = decision::build_run(
+        &frozen.snapshot,
+        snap,
+        &policy,
+        &metrics,
+        &cards,
+        &reconciliations,
+        frozen.cycle_note.clone(),
+    )?;
+    run.policy_hash = model::sha256(frozen.policy.as_bytes());
+    for (ticker, filters) in audits {
+        if run.audit.iter().any(|x| x.ticker == ticker) {
+            decision::record_audit_disagreement(&mut run, &ticker, &filters)?;
+        }
+    }
+    for entry in &frozen.extraction {
+        let (issuer, part, reason): (String, Part, Option<String>) =
+            serde_json::from_slice(&archive.read(entry)?)?;
+        if let Some(detail) = reason {
+            for c in run.companies.iter_mut().filter(|c| c.issuer_id == issuer) {
+                c.reasons
+                    .push(format!("{} filing extraction: {detail}", part.key()));
+            }
+        }
+    }
+    Ok(run)
+}
+
+fn reconcile(
+    store: &Store,
+    snap: &Snapshot,
+    issuer: &Issuer,
+    policy: &Policy,
+) -> Result<Reconciliation> {
+    let payload = attachment(snap, &Dataset::SecCompanyFacts, &issuer.id);
+    let Some(payload) = payload else {
+        return Ok(Reconciliation {
+            passed: false,
+            reasons: vec!["SEC companyfacts unavailable".into()],
+        });
+    };
+    let bytes = store.payload_bytes(&payload.hash)?;
+    let report = match sources::reconcile_companyfacts(
+        issuer,
+        &bytes,
+        &snap.as_of,
+        policy.data.reconciliation_tolerance,
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            return Ok(Reconciliation {
+                passed: false,
+                reasons: vec![e.to_string()],
+            });
+        }
+    };
+    let mut reasons = Vec::new();
+    for finding in &report.findings {
+        match &finding.status {
+            ReconciliationStatus::Checked { .. } => {}
+            ReconciliationStatus::Mismatch { feed, filing, .. } => reasons.push(format!(
+                "SEC reconciliation {} mismatch: feed {feed}, SEC {filing}",
+                finding.field
+            )),
+            ReconciliationStatus::Missing { reason } => {
+                reasons.push(format!("SEC reconciliation {}: {reason}", finding.field))
+            }
+        }
+    }
+    if report.findings.len() != 6 {
+        reasons.push("six SEC reconciliation fields required".into());
+    }
+    Ok(Reconciliation {
+        passed: reasons.is_empty(),
+        reasons,
+    })
+}
+
+pub(super) fn owners(
+    archive: &Archive,
+    refs: &[ArtifactRef],
+) -> Result<BTreeMap<(String, String), String>> {
+    let mut map = BTreeMap::new();
+    for r in refs {
+        let val: OwnerEntry = serde_json::from_slice(&archive.read(r)?)?;
+        map.insert((val.issuer, val.question), val.answer);
+    }
+    Ok(map)
+}
+
+struct Resolved {
+    registered: RegisteredPack,
+    answer: AnswerFile,
+    hash: String,
+}
+type ByIssuer = BTreeMap<(String, bool), Vec<Resolved>>;
+fn load_answers(archive: &Archive, refs: &[ArtifactRef]) -> Result<ByIssuer> {
+    let mut map = ByIssuer::new();
+    for r in refs {
+        let saved: Accepted = serde_json::from_slice(&archive.read(r)?)?;
+        let registered: RegisteredPack = serde_json::from_slice(&archive.read(&saved.registered)?)?;
+        map.entry((registered.pack.subject_id.clone(), registered.audit))
+            .or_default()
+            .push(Resolved {
+                registered,
+                answer: saved.answer,
+                hash: r.hash.clone(),
+            });
+    }
+    Ok(map)
+}
+
+struct CardContext<'a> {
+    stamp: &'a str,
+    snapshot_id: &'a str,
+    filing_history_complete: Option<bool>,
+    registry: &'a QuestionRegistry,
+    metrics: &'a Metrics,
+    policy: &'a Policy,
+    owners: &'a BTreeMap<(String, String), String>,
+    note: bool,
+    cycle_complete: bool,
+}
+fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<ResearchRecord> {
+    let mut parts = BTreeSet::new();
+    let mut verdicts = BTreeMap::new();
+    let mut hashes = Vec::new();
+    let mut answers_log = BTreeMap::new();
+    let mut tier = None;
+    let mut light_pass = false;
+    for row in group.into_iter().flatten() {
+        let p = &row.registered.pack;
+        if row.registered.stamp != ctx.stamp || p.registry_hash != ctx.registry.canonical_hash()? {
+            continue;
+        }
+        if !can_reuse_pack(
+            &row.registered.snapshot,
+            ctx.snapshot_id,
+            ctx.filing_history_complete,
+        ) {
+            continue;
+        }
+        if research::carries_flags(&p.stage, &p.scope_filters)
+            && ctx
+                .metrics
+                .flags
+                .iter()
+                .any(|flag| !p.raised_flags.contains(flag))
+        {
+            continue;
+        }
+        let changed_owner = p.questions.iter().filter(|q| q.source == "owner").any(|q| {
+            let key = (p.subject_id.clone(), q.id.clone());
+            p.computed_facts.get(&format!("owner:{}", q.id)) != ctx.owners.get(&key)
+        });
+        if changed_owner {
+            continue;
+        }
+        let verified = research::verify_answers(p, ctx.registry, row.answer.clone())?;
+        for a in &verified.answers {
+            answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());
+        }
+        let part = row.registered.part;
+        parts.insert(part);
+        hashes.push(&row.hash);
+        let mut all_pass = true;
+        for v in &verified.filters {
+            let ids: BTreeSet<_> = ctx
+                .registry
+                .questions
+                .iter()
+                .filter(|q| q.filter == v.filter)
+                .map(|q| q.id.as_str())
+                .collect();
+            let answers: Vec<_> = verified
+                .answers
+                .iter()
+                .filter(|a| ids.contains(a.question_id.as_str()))
+                .collect();
+            let num_unknown = answers
+                .iter()
+                .filter(|a| a.assessment == Assessment::Unknown)
+                .count();
+            let allowed = Decimal::from(answers.len())
+                .checked_mul(ctx.policy.research.unknown_share)
+                .ok_or_else(|| Error::Limit("unknown ratio arithmetic".into()))?;
+            let verdict = if v.verdict == Verdict::Pass && Decimal::from(num_unknown) > allowed {
+                Verdict::Unknown
+            } else {
+                v.verdict.clone()
+            };
+            all_pass &= verdict == Verdict::Pass;
+            let existing = verdicts.entry(v.filter).or_insert(Verdict::Pass);
+            if verdict == Verdict::Fail
+                || (*existing == Verdict::Pass && verdict == Verdict::Unknown)
+            {
+                *existing = verdict;
+            }
+        }
+        if part == Part::Light {
+            tier = verified.certainty_tier.map(|t| {
+                match t {
+                    CertaintyTier::A => "A",
+                    CertaintyTier::B => "B",
+                    CertaintyTier::C => "C",
+                }
+                .to_owned()
+            });
+            light_pass = all_pass && tier.is_some();
+        }
+    }
+    let filters = verdicts
+        .into_iter()
+        .map(|(filter, verdict)| VerifiedFilter {
+            filter,
+            verified_fail: verdict == Verdict::Fail,
+            verdict,
+        })
+        .collect();
+    let deep_complete = [
+        Part::Deep12,
+        Part::Deep3,
+        Part::Deep4,
+        Part::Deep5,
+        Part::Deep7,
+    ]
+    .iter()
+    .all(|p| parts.contains(p));
+    Ok(ResearchRecord {
+        filing_hash: ctx.stamp.into(),
+        light_complete: parts.contains(&Part::Light),
+        light_fresh: parts.contains(&Part::Light),
+        light_pass,
+        certainty_tier: tier,
+        filters,
+        deep_complete,
+        deep_fresh: parts.iter().any(|p| *p != Part::Light),
+        answers: answers_log.into_values().collect(),
+        run_level_complete: ctx.cycle_complete,
+        owner_filters: vec![],
+        run_note_present: ctx.note,
+        answer_fingerprint: model::sha256(&serde_json::to_vec(&hashes)?),
+    })
+}
+
+fn can_reuse_pack(
+    pack_snapshot: &str,
+    current_snapshot: &str,
+    history_complete: Option<bool>,
+) -> bool {
+    pack_snapshot == current_snapshot || history_complete == Some(true)
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::can_reuse_pack;
+
+    #[test]
+    fn incomplete_filing_history_allows_only_current_snapshot_answers() {
+        assert!(can_reuse_pack("snap-a", "snap-a", None));
+        assert!(!can_reuse_pack("snap-a", "snap-b", None));
+        assert!(!can_reuse_pack("snap-a", "snap-b", Some(false)));
+        assert!(can_reuse_pack("snap-a", "snap-b", Some(true)));
+    }
+}

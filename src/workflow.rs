@@ -1,0 +1,491 @@
+//! Offline command wiring. Frozen input references are resolved again on replay.
+mod cards;
+mod engine;
+
+use super::{Action, Command, ExportFormat, Part, Target, emit, write_export};
+use screener::{
+    ENGINE_VERSION,
+    archive::{Archive, ArtifactKind, ArtifactRef},
+    decision::{self, RunResult},
+    error::{Error, Result},
+    model::{self, Dataset, Issuer, Snapshot},
+    policy::Policy,
+    research::{AnswerFile, EvidencePack, QuestionRegistry},
+    store::Store,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+
+#[derive(Serialize, Deserialize)]
+struct Frozen {
+    engine: String,
+    snapshot: String,
+    policy: String,
+    registry: String,
+    cycle_note: Option<String>,
+    cycle_answers: BTreeMap<String, String>,
+    answers: Vec<ArtifactRef>,
+    owners: Vec<ArtifactRef>,
+    extraction: Vec<ArtifactRef>,
+}
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    inputs: Frozen,
+    result: RunResult,
+}
+#[derive(Serialize, Deserialize)]
+struct RegisteredPack {
+    snapshot: String,
+    stamp: String,
+    part: Part,
+    audit: bool,
+    pack: EvidencePack,
+}
+#[derive(Serialize, Deserialize)]
+struct Accepted {
+    registered: ArtifactRef,
+    answer: AnswerFile,
+}
+#[derive(Serialize, Deserialize)]
+struct OwnerEntry {
+    issuer: String,
+    question: String,
+    answer: String,
+}
+
+fn text_file(path: &Path, max: u64) -> Result<String> {
+    let mut out = Vec::new();
+    File::open(path)?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if u64::try_from(out.len()).map_err(|_| Error::Limit("input length".into()))? > max {
+        return Err(Error::Limit(format!("file exceeds {max} bytes")));
+    }
+    String::from_utf8(out).map_err(|_| Error::Invalid("expected a UTF-8 input file".into()))
+}
+
+fn owner_text(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value.len() > 4000 || value.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "owner text must be one nonempty line of at most 4000 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn issuer<'a>(data: &'a Snapshot, ticker: &str) -> Result<&'a Issuer> {
+    let sec = data
+        .securities
+        .iter()
+        .find(|s| s.ticker == ticker)
+        .ok_or_else(|| Error::NotFound(format!("security {ticker}")))?;
+    data.issuers
+        .iter()
+        .find(|i| i.id == sec.issuer_id)
+        .ok_or_else(|| Error::Integrity("missing issuer".into()))
+}
+
+fn attachment<'a>(
+    data: &'a Snapshot,
+    dataset: &Dataset,
+    issuer: &str,
+) -> Option<&'a model::PayloadRef> {
+    if data.gaps.iter().any(|g| {
+        g.subject.as_deref() == Some(issuer)
+            && &g.dataset == dataset
+            && matches!(
+                g.code.as_str(),
+                "parse_error" | "issuer_identity_conflict" | "entitlement_or_provider_error"
+            )
+    }) {
+        return None;
+    }
+    let attempt = data.attempts.iter().find(|a| {
+        &a.dataset == dataset
+            && a.subject.as_deref() == Some(issuer)
+            && a.state == model::AttemptState::Success
+    })?;
+    data.payloads.iter().find(|p| {
+        &p.dataset == dataset
+            && p.subject == attempt.subject
+            && attempt.payload_hash.as_deref() == Some(&p.hash)
+    })
+}
+
+fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
+    let docs: Vec<_> = [Dataset::AnnualReport, Dataset::Proxy]
+        .iter()
+        .filter_map(|d| attachment(data, d, &issuer.id))
+        .map(|r| (&r.dataset, &r.hash))
+        .collect();
+    let events: Vec<_> = issuer
+        .filings
+        .iter()
+        .filter(|f| {
+            f.amended_annual
+                || f.non_reliance
+                || matches!(f.form.as_str(), "10-K" | "20-F" | "40-F" | "DEF 14A")
+        })
+        .collect();
+    let incomplete_boundary =
+        (issuer.filing_history_complete == Some(false)).then_some((&data.as_of, &data.captured_at));
+    Ok(model::sha256(&serde_json::to_vec(&(
+        &issuer.id,
+        docs,
+        events,
+        incomplete_boundary,
+    ))?))
+}
+
+fn get_run(a: &Archive, id: &str) -> Result<Saved> {
+    let record: Saved = serde_json::from_slice(&a.get_by_hash(id)?)?;
+    if record.inputs.engine != ENGINE_VERSION {
+        return Err(Error::Invalid(format!(
+            "run requires binary version {}",
+            record.inputs.engine
+        )));
+    }
+    Ok(record)
+}
+
+struct RunOptions<'a> {
+    id: &'a str,
+    policy_path: Option<&'a Path>,
+    registry_path: &'a Path,
+    framework: Option<&'a Path>,
+    note: Option<String>,
+    cycle_path: Option<&'a Path>,
+}
+fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
+    let RunOptions {
+        id,
+        policy_path,
+        registry_path,
+        framework,
+        note,
+        cycle_path,
+    } = options;
+    let snap = store.verify(id)?;
+    let policy = match policy_path {
+        Some(p) => text_file(p, 256 * 1024)?,
+        None => String::from_utf8(store.payload_bytes(&snap.policy_hash)?)
+            .map_err(|_| Error::Integrity("policy must be UTF-8".into()))?,
+    };
+    let registry = text_file(registry_path, 1024 * 1024)?;
+    let reg = QuestionRegistry::from_toml(&registry)?;
+    if let Some(path) = framework {
+        reg.validate_source_lines(&text_file(path, 1024 * 1024)?)?;
+    } else if reg.version == screener::research::REGISTRY_VERSION {
+        reg.validate_source_lines(include_str!("../docs/FRAMEWORK.txt"))?;
+    }
+    let cycle_answers: BTreeMap<String, String> = match cycle_path {
+        Some(path) => serde_json::from_str(&text_file(path, 256 * 1024)?)?,
+        None => BTreeMap::new(),
+    };
+    for (id, text) in &cycle_answers {
+        if !reg
+            .questions
+            .iter()
+            .any(|q| q.id == *id && q.run_level && q.answer_required)
+        {
+            return Err(Error::Invalid(format!("unknown run-level question {id}")));
+        }
+        owner_text(text)?;
+    }
+    if let Some(value) = &note {
+        owner_text(value)?;
+    }
+    let mut archive = Archive::open(root)?;
+    let mut answers = Vec::new();
+    let mut owners = Vec::new();
+    let registry_hash = reg.canonical_hash()?;
+    for iss in &snap.issuers {
+        let stamp = filing(&snap, iss)?;
+        answers.extend(
+            archive.current_prefix(ArtifactKind::Answer, &format!("{registry_hash}/{stamp}/"))?,
+        );
+        owners.extend(archive.current_prefix(ArtifactKind::Note, &format!("owner/{stamp}/"))?);
+    }
+    let extraction = archive.current_prefix(
+        ArtifactKind::Note,
+        &format!("extraction/{id}/{registry_hash}/"),
+    )?;
+    let inputs = Frozen {
+        engine: ENGINE_VERSION.into(),
+        snapshot: id.into(),
+        policy,
+        registry,
+        cycle_note: note,
+        cycle_answers,
+        answers,
+        owners,
+        extraction,
+    };
+    let result = engine::compute(store, &archive, &snap, &inputs)?;
+    let previous = archive.current(ArtifactKind::Run, "reports")?;
+    let saved = Saved { inputs, result };
+    let bytes = serde_json::to_vec(&saved)?;
+    let receipt = archive.put_and_select(ArtifactKind::Run, "reports", Some(id), &bytes)?;
+    let changes = match previous {
+        Some(reference) => {
+            Some(decision::diff(&get_run(&archive, &reference.hash)?.result, &saved.result).len())
+        }
+        None => None,
+    };
+    emit(&format!(
+        "Run {}\n{}\nStatus changes since previous run: {}\n",
+        receipt.hash,
+        decision::summary(&saved.result)?,
+        changes.map_or_else(|| "first run".into(), |n| n.to_string())
+    ))
+}
+
+fn limited_rows<T: Serialize>(rows: &[T]) -> Result<()> {
+    let shown: Vec<_> = rows
+        .iter()
+        .take(20)
+        .map(serde_json::to_string)
+        .collect::<std::result::Result<_, _>>()?;
+    emit(&format!(
+        "{} entries (showing {})\n{}\n",
+        rows.len(),
+        shown.len(),
+        shown.join("\n")
+    ))
+}
+
+pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Run {
+            snapshot,
+            policy,
+            registry,
+            framework,
+            cycle_note,
+            cycle_answers,
+        } => freeze(
+            root,
+            store,
+            RunOptions {
+                id: &snapshot,
+                policy_path: policy.as_deref(),
+                registry_path: &registry,
+                framework: framework.as_deref(),
+                note: cycle_note,
+                cycle_path: cycle_answers.as_deref(),
+            },
+        ),
+        Command::Pack {
+            run,
+            ticker,
+            part,
+            audit,
+            output,
+            web_evidence,
+        } => cards::pack(
+            root,
+            store,
+            cards::PackRequest {
+                id: &run,
+                ticker: &ticker,
+                part,
+                audit,
+                output: &output,
+                web: web_evidence.as_deref(),
+            },
+        ),
+        Command::Ingest { run, input } => cards::ingest(root, &run, &input),
+        Command::Qualify {
+            snapshot,
+            registry,
+            references,
+            output,
+        } => {
+            let data = store.verify(&snapshot)?;
+            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            let result =
+                screener::qualification::qualify(store, &data, &reg, references.as_deref())?;
+            write_export(&output, &serde_json::to_vec_pretty(&result)?)?;
+            emit(&format!(
+                "Snapshot {snapshot} | {} members | extraction {}/{} | live qualification {}\n",
+                result.universe_members,
+                result.extraction_passed,
+                result.extraction_attempts,
+                result.live_filing_qualification_passed
+            ))
+        }
+        Command::Owner {
+            snapshot,
+            ticker,
+            question,
+            answer,
+            registry,
+        } => {
+            owner_text(&answer)?;
+            owner_text(&question)?;
+            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            if !reg
+                .questions
+                .iter()
+                .any(|q| q.id == question && q.owner && q.answer_required && !q.run_level)
+            {
+                return Err(Error::Invalid(format!(
+                    "{question} is not a registered company-specific owner question"
+                )));
+            }
+            let data = store.verify(&snapshot)?;
+            let iss = issuer(&data, &ticker)?;
+            let stamp = filing(&data, iss)?;
+            let entry = OwnerEntry {
+                issuer: iss.id.clone(),
+                question: question.clone(),
+                answer,
+            };
+            let key = format!("owner/{stamp}/{question}");
+            let receipt = Archive::open(root)?.put_and_select(
+                ArtifactKind::Note,
+                &key,
+                Some(&stamp),
+                &serde_json::to_vec(&entry)?,
+            )?;
+            emit(&format!(
+                "Owner evidence {} version {}\n",
+                receipt.hash, receipt.version
+            ))
+        }
+        Command::Decision {
+            run,
+            ticker,
+            action,
+            reason,
+        } => log_decision(root, &run, &ticker, action, &reason),
+        other => inspect(root, store, other),
+    }
+}
+
+fn log_decision(root: &Path, run: &str, ticker: &str, action: Action, reason: &str) -> Result<()> {
+    owner_text(reason)?;
+    let mut archive = Archive::open(root)?;
+    let saved = get_run(&archive, run)?;
+    let company = saved
+        .result
+        .companies
+        .iter()
+        .find(|c| c.ticker == ticker)
+        .ok_or_else(|| Error::NotFound(ticker.into()))?;
+    if company.status != decision::Status::ReadyForDecision {
+        return Err(Error::Invalid(
+            "owner decision requires a ready security".into(),
+        ));
+    }
+    if matches!(action, Action::Accept) {
+        let registry = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+        if registry.questions.iter().any(|q| {
+            q.answer_required && q.run_level && !saved.inputs.cycle_answers.contains_key(&q.id)
+        }) {
+            return Err(Error::Invalid(
+                "complete the run-level framework questions before accepting".into(),
+            ));
+        }
+        let owners = engine::owners(&archive, &saved.inputs.owners)?;
+        if registry.questions.iter().any(|q| {
+            q.filter == 7
+                && q.answer_required
+                && q.owner
+                && !q.run_level
+                && !owners.contains_key(&(company.issuer_id.clone(), q.id.clone()))
+        }) {
+            return Err(Error::Invalid(
+                "record your company-specific Filter 7 answers before accepting".into(),
+            ));
+        }
+    }
+    let bytes = serde_json::to_vec(
+        &serde_json::json!({"run":run,"ticker":ticker,"action":action,"reason":reason}),
+    )?;
+    let r = archive.put_and_select(
+        ArtifactKind::Decision,
+        &format!("{run}/{ticker}"),
+        Some(run),
+        &bytes,
+    )?;
+    emit(&format!("Decision {} version {}\n", r.hash, r.version))
+}
+
+fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
+    let a = Archive::open_read_only(root)?;
+    match cmd {
+        Command::Replay {
+            target: Target { run: Some(run), .. },
+            output,
+        } => {
+            let saved = get_run(&a, &run)?;
+            let snap = store.verify(&saved.inputs.snapshot)?;
+            let result = engine::compute(store, &a, &snap, &saved.inputs)?;
+            let out = decision::export_json(&result)?;
+            if out != decision::export_json(&saved.result)? {
+                return Err(Error::Integrity(
+                    "recomputed results differ from saved run".into(),
+                ));
+            }
+            write_export(&output, &out)?;
+            emit(&format!(
+                "Verified offline replay {run}\nResult SHA-256: {}\n",
+                model::sha256(&out)
+            ))
+        }
+        Command::Export {
+            target: Target { run: Some(run), .. },
+            output,
+            format,
+        } => {
+            let s = get_run(&a, &run)?;
+            let bytes = match format {
+                ExportFormat::Json => decision::export_json(&s.result)?,
+                ExportFormat::Csv => decision::export_csv(&s.result)?,
+            };
+            write_export(&output, &bytes)?;
+            emit(&format!(
+                "Exported {} securities\n",
+                s.result.companies.len()
+            ))
+        }
+        Command::Explain {
+            target: Target { run: Some(run), .. },
+            ticker,
+            full,
+        } => cards::explain(&a, &run, &ticker, full.as_deref()),
+        Command::Coverage {
+            target: Target { run: Some(run), .. },
+        } => cards::coverage(&a, &run),
+        Command::Queue { run } => {
+            let s = get_run(&a, &run)?;
+            let queue = decision::coverage_queue(&s.result);
+            let mut seen = std::collections::BTreeSet::new();
+            let rows: Vec<_> = queue
+                .iter()
+                .filter(|x| seen.insert(&x.issuer_id))
+                .map(|x| (&x.ticker, &x.issuer_id, &x.status, &x.trigger))
+                .collect();
+            limited_rows(&rows)
+        }
+        Command::Context { run } => {
+            let saved = get_run(&a, &run)?;
+            let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+            let rows: Vec<_> = reg
+                .questions
+                .iter()
+                .filter(|q| q.run_level && q.answer_required)
+                .map(|q| (&q.id, &q.text, saved.inputs.cycle_answers.get(&q.id)))
+                .collect();
+            limited_rows(&rows)
+        }
+        Command::Audit { run } => limited_rows(&get_run(&a, &run)?.result.audit),
+        Command::NearMiss { run } => limited_rows(&get_run(&a, &run)?.result.near_misses),
+        Command::Diff { from, to } => limited_rows(&decision::diff(
+            &get_run(&a, &from)?.result,
+            &get_run(&a, &to)?.result,
+        )),
+        _ => Err(Error::Invalid("specify exactly one snapshot or run".into())),
+    }
+}

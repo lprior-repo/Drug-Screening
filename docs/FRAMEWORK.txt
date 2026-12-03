@@ -1,0 +1,214 @@
+Investment Filters — Decision Framework
+
+F1 + F2 → Hard Stop?
+    ↓ Pass
+F3 → Hard Stop?
+    ↓ Pass
+F4 → Hard Stop? → Watch List (with price trigger)
+    ↓ Pass (actionable)
+F5 → Required
+F6 → If growth is thesis-critical
+F7 → Before pulling trigger
+
+
+Filter #1 — Understanding the Business & Predictability
+Demand
+
+What drives demand, and how certain am I that people will continue buying this product or service?
+What has happened historically, and what is likely to happen going forward?
+Is demand cyclical? How does current capacity compare to demand?
+
+Return Characteristics
+
+What are the industry and company return characteristics, and how have they changed over the last ten years?
+
+Industry Structure
+
+How many competitors are there, and what are their relative sizes?
+Who dictates the terms of the industry?
+What does it take to make money in this industry?
+Do I know who is going to win in this market and why?
+
+Customer
+
+Who is the real customer — who actually decides what to buy?
+What are their decision criteria?
+
+
+Filter #2 — Sustainable Competitive Advantage
+Competitive Advantage — Existence
+
+How certain am I that customers will buy from this company rather than a competitor?
+Are the reasons for buying essentially unchanged from ten years ago?
+Are these motivations likely to hold for the next ten years?
+
+Competitive Advantage — Strength & Durability
+
+How strong and sustainable is the advantage? Has it strengthened over time?
+What could destroy or erode it?
+Barriers to entry? Brand loyalty? Vulnerability to demand or price shifts?
+Easy to copy? Short product life cycle?
+
+Switching & Cost Dynamics
+
+What is the customer's cost and incentive to switch suppliers?
+What is the annual cost differential versus competition?
+What capital investment is required to compete?
+What is the bargaining power position?
+
+Demand & Pricing
+
+Obsolescence risk? New customer alternatives?
+Changes in buying habits or purchasing power?
+Could a competitor undercut on price assuming the same cost structure?
+Is there pricing power? Is demand for the product likely to grow?
+Untapped unit volume demand? Growth opportunities remaining?
+
+
+Filter #3 — Able and Honest Management
+Is management composed of competent, honest people who understand value creation? Specifically:
+
+Capital allocation: Do they treat it as their primary responsibility, with a rational and flexible deployment framework?
+Per-share focus: Are they oriented toward per-share intrinsic value rather than size or earnings optics?
+Independence: Are they candid, independent thinkers willing to act against consensus when logic demands it?
+Track record: Is there sufficient tenure and continuity to assess capital allocation decisions across a full business cycle?
+
+
+Filter #4 — Is the Price Right
+Core discipline: Establish intrinsic value independently first. Then demand a discount large enough to protect against both valuation error and adverse business developments. Never confuse a good business with a good price.
+Step 1 — Establish Intrinsic Value
+
+Normalized earnings power: What are cycle-average (7–10 year) earnings, adjusted for one-time items, accounting distortions, and cyclicality? Do not anchor to peak, trough, or next year's estimate.
+Asset-based floor: What is net current asset value (current assets minus all liabilities)? This is the downside anchor — purchasing near NCAV structurally limits permanent capital loss.
+Capital structure: Value the business as if unlevered first, then adjust for debt. Avoid being misled by leverage-inflated returns.
+
+Step 2 — Demand a Margin of Safety
+
+Target purchase price ≤ 66% of estimated intrinsic value (minimum 33% discount)
+Widen the required discount as business certainty decreases — weak scores on Filters 1–3 demand a larger margin, not a smaller one
+The margin of safety serves two purposes: protects against valuation errors and against adverse developments identified in Filter #5
+If your intrinsic value estimate is wrong by 25%, does the investment still make sense?
+
+Step 3 — Validate Against Objective Anchors
+TestThresholdP/E≤ 15× normalized, cycle-average earningsP/E × P/Book combined≤ 22.5 as a ceilingEarnings yield vs. bondsMust meaningfully exceed IG bond yieldAsset coverageIs the premium above tangible book justified by demonstrated earning power?
+These are anchors against optimistic assumptions, not rigid screens.
+Step 4 — Explain the Mispricing
+
+Clearly articulate why the market is mispricing the asset — cheap on a screen is insufficient
+Identify the specific cause: temporary earnings depression, macro fear, complexity, neglect, or forced selling
+If you cannot explain the mispricing, you cannot have conviction the discount will close
+
+Step 5 — Compare Against Alternatives
+
+Does the earnings yield spread over available alternatives (bonds, other equities) justify the business and valuation risk?
+Is this the best use of capital relative to everything else available?
+
+
+Filter #5 — Disprove the Investment Case
+
+How can the business be killed?
+If a competitor could eliminate one rival, who would they target and why?
+If the company disappeared for five years, which competitor would benefit most and why?
+How resistant is the business to adversity?
+If the company paid out all its equity capital, would it still have any franchise value?
+Could someone with billions of dollars and access to talent successfully compete?
+How much damage could a well-funded competitor do if they were indifferent to returns?
+Recession sensitivity? Execution risk?
+Will new technology help or hurt?
+
+
+Filter #6 — Long-Term Growth Quality (Fisher — Common Stocks and Uncommon Profits)
+Core premise: The price paid for a truly exceptional growth business is secondary to the quality and duration of its growth. One outstanding company held for years will outperform a collection of statistical bargains. The goal is to identify the rare few — and stay with them.
+Products & Market Opportunity
+
+Do the company's products or services have the potential to grow sales substantially over at least the next several years?
+Is demand being served by a genuinely growing or underserved market — or is it a mature or fading category?
+Can the business scale without proportionally increasing costs?
+
+Innovation & R&D
+
+Is management genuinely committed to developing new products and services — or just maintaining what exists?
+How effective is the R&D program? Does spending translate into commercially successful output?
+Does the company have a track record of replacing aging product lines before they decay?
+
+Sales & Margin Quality
+
+Does the company have an above-average sales organization — consistently converting opportunities and retaining customers?
+Are profit margins above industry average, and is there a credible plan to maintain or improve them?
+Is margin improvement driven by operational efficiency, not just price increases?
+
+People & Culture
+
+Does the company have outstanding labor relations — low turnover, fair treatment, absence of serious labor conflict?
+Is the executive team cohesive — merit-based promotion, aligned incentives, low senior management turnover?
+Does the company have depth of management beyond the top one or two people?
+
+Financial Controls & Integrity
+
+Does management have rigorous cost analysis and accounting practices that distinguish profitable from unprofitable activities?
+Are the financial statements transparent and reliable, free from unusual adjustments or restatements?
+Does management demonstrate unquestionable integrity — in communications, in accounting, and in how they treat employees and shareholders?
+
+Industry-Specific Edge
+
+Are there aspects of this business — peculiar to its industry — that give it a durable edge competitors cannot easily replicate?
+
+The Scuttlebutt Test
+
+What do competitors, customers, suppliers, and former employees say about this company?
+Does the company look as good from the outside as it does on paper?
+If informal research contradicts the investment thesis, the thesis is likely wrong
+
+When to Sell
+Fisher identified only three valid reasons to sell: (1) the original investment thesis was a mistake; (2) the company no longer qualifies on most of the above criteria due to deterioration in management or competitive position; or (3) a clearly superior opportunity exists and capital must be redeployed. Selling because of general market fears, because the stock has run up, or because it looks temporarily expensive relative to current earnings are not valid reasons.
+
+Filter #7 — Market Context & Second-Level Thinking (Marks — The Most Important Thing & Oaktree Memos)
+Core premise: Superior returns do not come from superior assets alone — they come from superior judgment about price relative to value, and from positioning correctly within the market cycle. If everyone reaches the same conclusion, it is already in the price. The goal is not to find good companies; it is to find good investments.
+Second-Level Thinking
+
+What is the consensus view on this investment — and why might the consensus be wrong?
+First-level: "This is a great business." Second-level: "This is a great business, but everyone knows it, and the price reflects that — where is the actual edge?"
+Am I thinking independently, or am I rationalizing a popular position?
+What is the variant perception here, and what gives me reason to believe I am right and the market is wrong?
+
+Where Are We in the Cycle?
+
+Is the current market environment characterized by fear or greed? Skepticism or credulity?
+Are credit conditions loose or tight? Is capital scarce or abundant?
+Are investors behaving defensively or aggressively? Is leverage increasing or decreasing?
+Does the current environment call for offense (deploy capital, accept more risk) or defense (preserve capital, demand higher compensation)?
+The goal is not to predict the cycle's turning point — it is to know where we are and act accordingly
+
+Risk Assessment
+
+Risk is not volatility — it is the probability of permanent loss of capital. Am I conflating the two?
+Does the return on offer adequately compensate for the risk being accepted?
+What does the downside look like if the thesis is wrong? Is it survivable?
+Am I being adequately skeptical of the optimistic assumptions embedded in this investment?
+The absence of visible risk is not safety — it often signals that risk has been ignored, not eliminated
+
+The Psychology Pendulum
+
+Has investor sentiment swung to an extreme — either excessive optimism or excessive pessimism?
+Extreme optimism = assets priced for perfection, no margin for error, low forward returns
+Extreme pessimism = assets priced for disaster, potential for asymmetric upside, higher forward returns
+Is this investment going with or against the crowd? If going with the crowd, why will the outcome be above average?
+
+Contrarian Discipline
+
+Unconventional positioning is required for above-average results — but being contrarian for its own sake is not a strategy
+The question is not "what does everyone think?" but "what does everyone think, why might they be wrong, and what is the evidence?"
+Am I buying something neglected, misunderstood, or hated for reasons that are temporary — while the underlying value is intact?
+
+Humility & the Limits of Knowledge
+
+What do I genuinely not know — and how does that uncertainty affect the risk/reward?
+Avoid the "I know" trap: confident macro forecasting and market timing are unreliable — stick to what is knowable: individual business quality, industry dynamics, security pricing
+The goal is not to make bold predictions but to make sound decisions that hold up across a range of outcomes
+We may never know where we're going, but we ought to know where we are — are we positioned appropriately for today's environment, whatever comes next?
+
+Patience & Opportunity Cost
+
+Is waiting for better prices the right answer here, rather than forcing the investment?
+Is this the best use of available capital relative to everything else on offer?
+Patient opportunism: hold high standards, act decisively when the rare opportunity meets all criteria, and do nothing in between

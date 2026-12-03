@@ -1,5 +1,7 @@
 # Workflow model — S1
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 ## Refresh
 
 1. Parse bounded CLI/configuration inputs and explicit as-of date.

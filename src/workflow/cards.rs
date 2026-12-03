@@ -1,0 +1,375 @@
+use super::*;
+use screener::research::{self, Assessment, PackAssemblyInput, WebEvidence};
+
+fn source(store: &Store, data: &Snapshot, dataset: Dataset, id: &str) -> Result<Option<Vec<u8>>> {
+    let Some(raw) = attachment(data, &dataset, id) else {
+        return Ok(None);
+    };
+    let bytes = store.payload_bytes(&raw.hash)?;
+    Ok(Some(bytes))
+}
+
+pub(super) struct PackRequest<'a> {
+    pub id: &'a str,
+    pub ticker: &'a str,
+    pub part: Part,
+    pub audit: bool,
+    pub output: &'a Path,
+    pub web: Option<&'a Path>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebInput {
+    url: String,
+    text: String,
+}
+pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Result<()> {
+    let PackRequest {
+        id,
+        ticker,
+        part,
+        audit,
+        output,
+        web,
+    } = options;
+    let mut a = Archive::open(root)?;
+    let saved = get_run(&a, id)?;
+    let data = store.verify(&saved.inputs.snapshot)?;
+    let iss = issuer(&data, ticker)?;
+    let company = saved
+        .result
+        .companies
+        .iter()
+        .find(|c| c.ticker == ticker)
+        .ok_or_else(|| Error::NotFound(ticker.into()))?;
+    if audit && (part == Part::Light || !saved.result.audit.iter().any(|c| c.ticker == ticker)) {
+        return Err(Error::Invalid(
+            "blind deep packs require a member of this run's audit sample".into(),
+        ));
+    }
+    if part != Part::Light
+        && !audit
+        && !(company.evidence.as_ref().is_some_and(|e| e.light_pass)
+            && company.reconciliation.as_ref().is_some_and(|r| r.passed)
+            && company.choices.iter().any(|l| {
+                company
+                    .price
+                    .amount()
+                    .is_some_and(|price| price <= l.research_price)
+            }))
+    {
+        return Err(Error::Invalid(
+            "deep research requires a qualifying light card, price in band and reconciled facts"
+                .into(),
+        ));
+    }
+    let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let pol: Policy = toml::from_str(&saved.inputs.policy)?;
+    let stamp = filing(&data, iss)?;
+    let doc_id = |forms: &[&str]| {
+        iss.filings
+            .iter()
+            .filter(|f| forms.contains(&f.form.as_str()))
+            .max_by_key(|f| (&f.filing_date, &f.accession))
+            .map(|f| format!("{}/{}", f.accession, f.primary_document))
+    };
+    let scope = format!(
+        "{} [{} {}]",
+        doc_id(&["10-K", "20-F", "40-F"]).unwrap_or_else(|| stamp.clone()),
+        if audit { "blind audit" } else { "research" },
+        part.key()
+    );
+    let mut facts = BTreeMap::new();
+    let m = serde_json::to_value(&company.metrics)?;
+    if let Some(obj) = m.as_object() {
+        for (k, v) in obj {
+            // Full derivations remain in the run. The researcher needs the metric values here.
+            if k == "derivations" {
+                continue;
+            }
+            facts.insert(k.clone(), serde_json::to_string(v)?);
+        }
+    }
+    facts.insert("price".into(), serde_json::to_string(&company.price)?);
+    facts.insert(
+        "valuation_lenses".into(),
+        serde_json::to_string(&company.choices)?,
+    );
+    facts.insert(
+        "ig_yield".into(),
+        serde_json::to_string(
+            &data
+                .macro_series
+                .iter()
+                .find(|x| x.series_id == "BAMLC0A0CMEY")
+                .and_then(|x| x.observations.last())
+                .and_then(|p| p.value.amount()),
+        )?,
+    );
+    let owners = engine::owners(&a, &saved.inputs.owners)?;
+    let scope_filters = if part == Part::Light {
+        vec![1, 2, 3]
+    } else {
+        part.filters().to_vec()
+    };
+    let owner_inputs: BTreeMap<_, _> = owners
+        .into_iter()
+        .filter(|((subject, q), _)| {
+            subject == &iss.id
+                && reg
+                    .questions
+                    .iter()
+                    .any(|e| e.answer_required && e.id == *q && scope_filters.contains(&e.filter))
+        })
+        .map(|((_, q), v)| (q, v))
+        .collect();
+    for (id, v) in &owner_inputs {
+        facts.insert(format!("owner:{id}"), v.clone());
+    }
+    let mut web_evidence = Vec::new();
+    if let Some(path) = web {
+        let inputs: Vec<WebInput> = serde_json::from_str(&text_file(path, 1024 * 1024)?)?;
+        if inputs.len() > 32 {
+            return Err(Error::Limit("at most 32 web sources per pack".into()));
+        }
+        for item in inputs {
+            if !item.url.starts_with("https://")
+                || item.url.chars().any(char::is_control)
+                || item.text.trim().is_empty()
+            {
+                return Err(Error::Invalid(
+                    "web evidence requires an HTTPS URL and nonempty text".into(),
+                ));
+            }
+            web_evidence.push(WebEvidence {
+                reference: item.url,
+                text: item.text.into_bytes(),
+            });
+        }
+    }
+    let assembled = EvidencePack::assemble(
+        &reg,
+        PackAssemblyInput {
+            subject_id: iss.id.clone(),
+            stage: if part == Part::Light { "light" } else { "deep" }.into(),
+            group_filters: scope_filters,
+            filing_id: scope,
+            proxy_id: doc_id(&["DEF 14A"])
+                .or_else(|| attachment(&data, &Dataset::Proxy, &iss.id).map(|x| x.hash.clone())),
+            filing_hash: attachment(&data, &Dataset::AnnualReport, &iss.id)
+                .map_or_else(|| stamp.clone(), |r| r.hash.clone()),
+            annual_report_html: source(store, &data, Dataset::AnnualReport, &iss.id)?,
+            proxy_html: source(store, &data, Dataset::Proxy, &iss.id)?,
+            web_evidence,
+            owner_inputs,
+            computed_facts: facts,
+            raised_flags: company.metrics.flags.clone(),
+            max_excerpt_bytes: if part == Part::Light {
+                pol.research.light_pack_token_cap / 3
+            } else {
+                24000
+            },
+        },
+    );
+    let extraction_key = format!(
+        "extraction/{}/{}/{}/{}",
+        saved.inputs.snapshot,
+        reg.canonical_hash()?,
+        iss.id,
+        part.key()
+    );
+    let pack = match assembled {
+        Ok(pack) => pack,
+        Err(error) => {
+            if !audit {
+                let entry = serde_json::to_vec(&(iss.id.as_str(), part, Some(error.to_string())))?;
+                a.put_and_select(ArtifactKind::Note, &extraction_key, Some(&stamp), &entry)?;
+            }
+            return Err(error);
+        }
+    };
+    let file = serde_json::to_vec_pretty(&pack)?;
+    if part == Part::Light && file.len() > pol.research.light_pack_token_cap {
+        return Err(Error::Limit(
+            "light pack exceeds conservative UTF-8 byte ceiling for policy token cap".into(),
+        ));
+    }
+    let key = format!("{}/{}", saved.inputs.snapshot, pack.hash);
+    let hash = pack.hash.clone();
+    let registered = RegisteredPack {
+        snapshot: saved.inputs.snapshot.clone(),
+        stamp: stamp.clone(),
+        part,
+        audit,
+        pack,
+    };
+    a.put_and_select(
+        ArtifactKind::Pack,
+        &key,
+        Some(&stamp),
+        &serde_json::to_vec(&registered)?,
+    )?;
+    if !audit && a.current(ArtifactKind::Note, &extraction_key)?.is_some() {
+        a.put_and_select(
+            ArtifactKind::Note,
+            &extraction_key,
+            Some(&stamp),
+            &serde_json::to_vec(&(iss.id.as_str(), part, None::<String>))?,
+        )?;
+    }
+    write_export(output, &file)?;
+    emit(&format!(
+        "Pack {hash} | {} | {} bytes\n",
+        part.key(),
+        file.len()
+    ))
+}
+
+pub(super) fn ingest(root: &Path, id: &str, path: &Path) -> Result<()> {
+    let mut a = Archive::open(root)?;
+    let saved = get_run(&a, id)?;
+    let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let answer: AnswerFile = serde_json::from_str(&text_file(path, 2 * 1024 * 1024)?)?;
+    model::validate_hash(&answer.pack_hash)?;
+    let lookup = format!("{}/{}", saved.inputs.snapshot, answer.pack_hash);
+    let reference = a
+        .current(ArtifactKind::Pack, &lookup)?
+        .ok_or_else(|| Error::NotFound("pack not registered for this snapshot".into()))?;
+    let r: RegisteredPack = serde_json::from_slice(&a.read(&reference)?)?;
+    if r.pack.registry_hash != reg.canonical_hash()? || r.snapshot != saved.inputs.snapshot {
+        return Err(Error::Integrity(
+            "pack belongs to a different registry or snapshot".into(),
+        ));
+    }
+    let verified = research::verify_answers(&r.pack, &reg, answer.clone())?;
+    if r.part == Part::Light && verified.certainty_tier.is_none() {
+        return Err(Error::Invalid(
+            "light card requires a certainty tier".into(),
+        ));
+    }
+    if !answer.owner_notes.is_empty() || answer.run_note.is_some() {
+        return Err(Error::Invalid(
+            "enter human evidence via owner or run --cycle-note".into(),
+        ));
+    }
+    for q in r.pack.questions.iter().filter(|q| q.source == "owner") {
+        if let Some(ans) = verified.answers.iter().find(|ans| ans.question_id == q.id)
+            && ans.assessment != Assessment::Unknown
+        {
+            let key = format!("owner:{}", q.id);
+            if r.pack
+                .computed_facts
+                .get(&key)
+                .is_none_or(|v| ans.quote != *v || ans.location != format!("computed:{key}"))
+            {
+                return Err(Error::Invalid(format!(
+                    "{} requires the owner's recorded answer",
+                    q.id
+                )));
+            }
+        }
+    }
+    let key = format!(
+        "{}/{}/{}/{}",
+        r.pack.registry_hash,
+        r.stamp,
+        if r.audit { "audit" } else { "research" },
+        r.part.key()
+    );
+    let saved_answer = Accepted {
+        registered: reference,
+        answer,
+    };
+    let receipt = a.put_and_select(
+        ArtifactKind::Answer,
+        &key,
+        Some(&r.stamp),
+        &serde_json::to_vec(&saved_answer)?,
+    )?;
+    emit(&format!(
+        "Accepted {} version {} | {} validation notes\n",
+        receipt.hash,
+        receipt.version,
+        verified.issues.len()
+    ))?;
+    for message in verified.issues.iter().take(12) {
+        emit(&format!("  {message}\n"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) -> Result<()> {
+    let saved = get_run(a, id)?;
+    let c = saved
+        .result
+        .companies
+        .iter()
+        .find(|x| x.ticker == ticker)
+        .ok_or_else(|| Error::NotFound(ticker.into()))?;
+    let registry = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let mut research = Vec::new();
+    for reference in &saved.inputs.answers {
+        let accepted: Accepted = serde_json::from_slice(&a.read(reference)?)?;
+        let r: RegisteredPack = serde_json::from_slice(&a.read(&accepted.registered)?)?;
+        if r.pack.subject_id != c.issuer_id {
+            continue;
+        }
+        let verification = research::verify_answers(&r.pack, &registry, accepted.answer)?;
+        research.push(serde_json::json!({"part":r.part,"audit":r.audit,"version":reference,"pack":r.pack.hash,"verified":verification}));
+    }
+    let decision = a
+        .current(ArtifactKind::Decision, &format!("{id}/{ticker}"))?
+        .map(|r| a.read(&r))
+        .transpose()?
+        .map(|b| serde_json::from_slice::<serde_json::Value>(&b))
+        .transpose()?;
+    if let Some(path) = full {
+        write_export(
+            path,
+            &serde_json::to_vec_pretty(
+                &serde_json::json!({"company":c,"research":research,"owner_decision":decision,"run":id,"snapshot":saved.inputs.snapshot,"policy_hash":saved.result.policy_hash}),
+            )?,
+        )?;
+    }
+    let brief = decision::explain(&saved.result, ticker)?;
+    emit(&format!(
+        "{}\nResearch answer files: {}\nOwner decision: {}\n",
+        brief.lines().take(77).collect::<Vec<_>>().join("\n"),
+        research.len(),
+        decision
+            .as_ref()
+            .and_then(|v| v.get("action"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+    ))
+}
+
+pub(super) fn coverage(a: &Archive, id: &str) -> Result<()> {
+    let saved = get_run(a, id)?;
+    let mut counters = serde_json::to_value(&saved.result.coverage)?;
+    let mut observed = 0_u64;
+    let mut input_tokens = 0_u64;
+    let mut output_tokens = 0_u64;
+    for reference in &saved.inputs.answers {
+        let rec: Accepted = serde_json::from_slice(&a.read(reference)?)?;
+        if !reference.key.ends_with("/research/light") {
+            continue;
+        }
+        if let (Some(input), Some(output)) = (
+            rec.answer.session_input_tokens,
+            rec.answer.session_output_tokens,
+        ) {
+            observed = observed.saturating_add(1);
+            input_tokens = input_tokens
+                .checked_add(input)
+                .ok_or_else(|| Error::Limit("session input token total".into()))?;
+            output_tokens = output_tokens
+                .checked_add(output)
+                .ok_or_else(|| Error::Limit("session output token total".into()))?;
+        }
+    }
+    if let Some(obj) = counters.as_object_mut() {
+        obj.insert("light_session_usage".into(),serde_json::json!({"cards_with_recorded_usage":observed,"input_tokens":input_tokens,"output_tokens":output_tokens}));
+    }
+    emit(&format!("{}\n", serde_json::to_string(&counters)?))
+}

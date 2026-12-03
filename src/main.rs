@@ -8,7 +8,10 @@ use std::{
     process::ExitCode,
 };
 
-use clap::{Parser, Subcommand, ValueEnum};
+mod supplement;
+mod workflow;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use screener::{
     error::{Error, Result},
     model::{self, AttemptState, Dataset, FetchAttempt, RawPayload},
@@ -18,10 +21,7 @@ use screener::{
 };
 
 #[derive(Debug, Parser)]
-#[command(
-    version,
-    about = "Seven-filter screener — snapshot slice (no investment calculations yet)"
-)]
+#[command(version, about = "Seven-filter S&P 500 research screener")]
 struct Cli {
     #[arg(long, global = true, default_value = "data")]
     store: PathBuf,
@@ -45,16 +45,25 @@ enum Command {
         etf_holdings: Option<PathBuf>,
         #[arg(long)]
         sec_text: bool,
-    },
-    /// Inspect source coverage. Calculation and research qualification start in later slices.
-    Coverage {
+        /// Capture the filing index only. Evidence packs require filing text.
+        #[arg(long, conflicts_with = "sec_text")]
+        index_only: bool,
+        /// Operator-transcribed annual disclosures with filing citations (one file per issuer).
         #[arg(long)]
-        snapshot: String,
+        reported_facts: Vec<PathBuf>,
+        /// Dated share class and split basis metadata for affected issuers.
+        #[arg(long)]
+        share_basis: Option<PathBuf>,
+    },
+    /// Show universe, financial data and questionnaire coverage.
+    Coverage {
+        #[command(flatten)]
+        target: Target,
     },
     /// Inspect one listed share class; --full writes a complete structured record.
     Explain {
-        #[arg(long)]
-        snapshot: String,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         ticker: String,
         #[arg(long)]
@@ -62,8 +71,8 @@ enum Command {
     },
     /// Verify stored bytes and write the canonical snapshot with no network request.
     Replay {
-        #[arg(long)]
-        snapshot: String,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         output: PathBuf,
     },
@@ -74,8 +83,8 @@ enum Command {
     },
     /// Write a complete JSON snapshot or a security inventory CSV.
     Export {
-        #[arg(long)]
-        snapshot: String,
+        #[command(flatten)]
+        target: Target,
         #[arg(long)]
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = ExportFormat::Json)]
@@ -83,6 +92,176 @@ enum Command {
     },
     /// List up to twenty published snapshots.
     Snapshots,
+    /// Compute every security and freeze all inputs in an immutable run.
+    Run {
+        #[arg(long)]
+        snapshot: String,
+        /// Override the policy captured with the snapshot.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long, default_value = "questions.toml")]
+        registry: PathBuf,
+        /// Confirm that the question registry covers every bullet of this Markdown framework.
+        #[arg(long)]
+        framework: Option<PathBuf>,
+        /// The owner's cycle assessment for this run.
+        #[arg(long)]
+        cycle_note: Option<String>,
+        /// JSON object of owner responses to run-level framework IDs.
+        #[arg(long)]
+        cycle_answers: Option<PathBuf>,
+    },
+    /// Print the next issuers needing research, ordered by distance to trigger.
+    Queue {
+        #[arg(long)]
+        run: String,
+    },
+    /// Write one bounded evidence pack to a new file.
+    Pack {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_enum, default_value_t = Part::Light)]
+        part: Part,
+        /// Produce a blind deep pack for a member of the run's audit sample.
+        #[arg(long)]
+        audit: bool,
+        #[arg(long)]
+        output: PathBuf,
+        /// JSON array of captured web source URLs and quoted text.
+        #[arg(long)]
+        web_evidence: Option<PathBuf>,
+    },
+    /// Validate a session answer against its archived pack and store an immutable version.
+    Ingest {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// List a run's reproducibly selected rejection audits.
+    Audit {
+        #[arg(long)]
+        run: String,
+    },
+    /// List companies just outside a trigger or advisory threshold.
+    NearMiss {
+        #[arg(long)]
+        run: String,
+    },
+    /// Compare status changes across two saved runs.
+    Diff {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Measure extraction on this snapshot and check optional independent reference cases.
+    Qualify {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long, default_value = "questions.toml")]
+        registry: PathBuf,
+        #[arg(long)]
+        references: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Record the owner's evidence for company-specific owner questions.
+    Owner {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long)]
+        question: String,
+        #[arg(long)]
+        answer: String,
+        #[arg(long, default_value = "questions.toml")]
+        registry: PathBuf,
+    },
+    /// Print the registered run-level questions and recorded owner answers.
+    Context {
+        #[arg(long)]
+        run: String,
+    },
+    /// Log a human decision and its reason against a frozen security result.
+    Decision {
+        #[arg(long)]
+        run: String,
+        #[arg(long)]
+        ticker: String,
+        #[arg(long, value_enum)]
+        action: Action,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+struct Target {
+    /// Inspect raw acquisition records.
+    #[arg(long)]
+    snapshot: Option<String>,
+    /// Inspect screened results and frozen research inputs.
+    #[arg(long)]
+    run: Option<String>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+)]
+#[serde(rename_all = "snake_case")]
+enum Part {
+    Light,
+    Deep12,
+    Deep3,
+    Deep4,
+    Deep5,
+    Deep6,
+    Deep7,
+}
+impl Part {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Deep12 => "deep12",
+            Self::Deep3 => "deep3",
+            Self::Deep4 => "deep4",
+            Self::Deep7 => "deep7",
+            Self::Deep5 => "deep5",
+            Self::Deep6 => "deep6",
+        }
+    }
+    fn filters(self) -> &'static [u8] {
+        match self {
+            Self::Light => &[],
+            Self::Deep12 => &[1, 2],
+            Self::Deep3 => &[3],
+            Self::Deep4 => &[4],
+            Self::Deep7 => &[7],
+            Self::Deep5 => &[5],
+            Self::Deep6 => &[6],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Defer,
+    Decline,
+    Accept,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -117,7 +296,10 @@ fn execute(cli: Cli) -> Result<()> {
             policy,
             fixture,
             etf_holdings,
-            sec_text,
+            sec_text: _,
+            index_only,
+            reported_facts,
+            share_basis,
         } => {
             let captured_at = acquisition_time(captured_at)?;
             let options = RefreshOptions {
@@ -125,13 +307,19 @@ fn execute(cli: Cli) -> Result<()> {
                 captured_at,
                 fixture,
                 etf_holdings,
-                sec_text: if sec_text {
-                    SecTextMode::Fetch
-                } else {
+                sec_text: if index_only {
                     SecTextMode::IndexOnly
+                } else {
+                    SecTextMode::Fetch
                 },
             };
-            refresh(&cli.store, &policy, &options)
+            refresh(
+                &cli.store,
+                &policy,
+                &options,
+                &reported_facts,
+                share_basis.as_deref(),
+            )
         }
         other => read_command(&cli.store, other),
     }
@@ -140,11 +328,19 @@ fn execute(cli: Cli) -> Result<()> {
 fn read_command(root: &Path, command: Command) -> Result<()> {
     let store = Store::open_read_only(root)?;
     match command {
-        Command::Coverage { snapshot } => {
-            emit(&report::summary(&snapshot, &store.verify(&snapshot)?)?)
-        }
+        Command::Coverage {
+            target:
+                Target {
+                    snapshot: Some(snapshot),
+                    ..
+                },
+        } => emit(&report::summary(&snapshot, &store.verify(&snapshot)?)?),
         Command::Explain {
-            snapshot,
+            target:
+                Target {
+                    snapshot: Some(snapshot),
+                    ..
+                },
             ticker,
             full,
         } => {
@@ -154,7 +350,14 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
             }
             emit(&report::explain(&snapshot, &data, &ticker)?)
         }
-        Command::Replay { snapshot, output } => {
+        Command::Replay {
+            target:
+                Target {
+                    snapshot: Some(snapshot),
+                    ..
+                },
+            output,
+        } => {
             let data = store.verify(&snapshot)?;
             let bytes = model::canonical_bytes(&data)?;
             write_export(&output, &bytes)?;
@@ -173,7 +376,11 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
             ))
         }
         Command::Export {
-            snapshot,
+            target:
+                Target {
+                    snapshot: Some(snapshot),
+                    ..
+                },
             output,
             format,
         } => {
@@ -190,16 +397,23 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
             ))
         }
         Command::Snapshots => emit(&format!("{}\n", store.list(20)?.join("\n"))),
-        Command::Refresh { .. } => Err(Error::Invalid(
-            "refresh requires the acquisition path".into(),
-        )),
+        other => workflow::execute(root, &store, other),
     }
 }
 
-fn refresh(root: &Path, policy_path: &Path, options: &RefreshOptions) -> Result<()> {
+fn refresh(
+    root: &Path,
+    policy_path: &Path,
+    options: &RefreshOptions,
+    supplements: &[PathBuf],
+    share_basis: Option<&Path>,
+) -> Result<()> {
     model::validate_date(&options.as_of)?;
     model::validate_timestamp(&options.captured_at)?;
     let (policy, bytes) = policy::load(policy_path)?;
+    if supplements.len() > model::MAX_ISSUERS {
+        return Err(Error::Limit("too many reported fact files".into()));
+    }
     let hash = model::sha256(&bytes);
     let raw = RawPayload::new(
         "local:policy.toml",
@@ -209,22 +423,25 @@ fn refresh(root: &Path, policy_path: &Path, options: &RefreshOptions) -> Result<
         bytes,
     )?;
     let attempt = policy_attempt(&hash);
-    match sources::refresh(options, &policy, &hash) {
-        Ok(mut draft) => {
-            draft.snapshot.payloads.push(raw.reference.clone());
-            draft.payloads.push(raw);
-            draft.snapshot.attempts.push(attempt);
-            let mut store = Store::open(root)?;
-            let id = store.publish(draft)?;
+    let mut store = Store::open(root)?;
+    let mut stage = store.begin_stage()?;
+    match sources::refresh_into_with_share_basis(options, &policy, &hash, &mut stage, share_basis) {
+        Ok(mut snapshot) => {
+            for file in supplements {
+                supplement::apply(file, &mut snapshot, &mut stage)?;
+            }
+            snapshot.payloads.push(stage.put_payload(&raw)?);
+            snapshot.attempts.push(attempt);
+            let id = store.publish_staged(snapshot, &stage)?;
             emit(&report::summary(&id, &store.verify(&id)?)?)
         }
         Err(Error::RefreshBlocked {
             reason,
             mut evidence,
         }) => {
-            evidence.payloads.push(raw);
+            stage.put_payload(&raw)?;
             evidence.attempts.push(attempt);
-            let id = Store::open(root)?.record_failure(*evidence)?;
+            let id = store.record_staged_failure(*evidence, &stage)?;
             Err(Error::Source(format!(
                 "{reason}; failed-refresh evidence archived as {id}; no snapshot published"
             )))

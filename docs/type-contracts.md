@@ -1,5 +1,7 @@
 # Type contracts — S1
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 The structs in `src/model.rs` are serialization DTOs. No investment core consumes them directly. Parse and validate at the publication boundary, then retain a private validated aggregate inside the store operation.
 
 | Domain value/state | Contract |

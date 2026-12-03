@@ -8,9 +8,9 @@
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::model::{Dataset, Gap, RawPayload, validate_date};
+use crate::model::{Dataset, FilingEvidence, RawPayload, validate_date};
 
-use super::parse::{self, add_gap};
+use super::parse;
 use super::transport::{Request, Service};
 
 const MAX_RECENT_FILINGS: usize = 5_000;
@@ -25,14 +25,37 @@ pub(super) struct Document {
 pub(super) struct Documents {
     pub annual: Option<Document>,
     pub proxy: Option<Document>,
+    pub filings: Vec<FilingEvidence>,
+    pub history_files: Vec<HistoryFile>,
+    pub history_complete: bool,
+    oldest_recent_date: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct HistoryFile {
+    name: String,
+    from: String,
+    to: String,
+}
+
+pub(super) fn validate_companyfacts(payload: &RawPayload, cik: &str) -> Result<()> {
+    let value = parse::json(payload)?;
+    if parse::cik(value.get("cik")).as_deref() != Some(cik) {
+        return Err(Error::Source(
+            "SEC companyfacts CIK does not match issuer".into(),
+        ));
+    }
+    if value.get("facts").and_then(Value::as_object).is_none() {
+        return Err(Error::Source("SEC companyfacts facts object absent".into()));
+    }
+    Ok(())
 }
 
 pub(super) fn index(
     payload: &RawPayload,
-    issuer_id: &str,
     cik: &str,
     as_of: &str,
-    gaps: &mut Vec<Gap>,
+    history_start: &str,
 ) -> Result<Documents> {
     let value = parse::json(payload)?;
     if parse::cik(value.get("cik")).as_deref() != Some(cik) {
@@ -46,50 +69,7 @@ pub(super) fn index(
     let recent = filings
         .get("recent")
         .ok_or_else(|| Error::Source("SEC recent filings absent".into()))?;
-    let forms = column(recent, "form")?;
-    let accessions = column(recent, "accessionNumber")?;
-    let dates = column(recent, "filingDate")?;
-    let documents = column(recent, "primaryDocument")?;
-    if forms.len() != accessions.len()
-        || forms.len() != dates.len()
-        || forms.len() != documents.len()
-    {
-        return Err(Error::Source(
-            "SEC recent filing columns have inconsistent lengths".into(),
-        ));
-    }
-    let mut selected = Documents {
-        annual: None,
-        proxy: None,
-    };
-    for (((form, accession), date), document) in
-        forms.iter().zip(accessions).zip(dates).zip(documents)
-    {
-        let form = text(form)?;
-        let filing_date = text(date)?;
-        validate_date(filing_date)?;
-        if filing_date > as_of {
-            continue;
-        }
-        let slot = match form {
-            "10-K" | "20-F" | "40-F" => &mut selected.annual,
-            "DEF 14A" => &mut selected.proxy,
-            _ => continue,
-        };
-        if slot
-            .as_ref()
-            .is_none_or(|previous| filing_date > previous.filing_date.as_str())
-        {
-            let accession = text(accession)?;
-            let primary = text(document)?;
-            validate_document(accession, primary)?;
-            *slot = Some(Document {
-                accession: accession.into(),
-                primary: primary.into(),
-                filing_date: filing_date.into(),
-            });
-        }
-    }
+    let mut selected = parse_filing_rows(recent, as_of, None)?;
     let files = filings
         .get("files")
         .and_then(Value::as_array)
@@ -97,24 +77,300 @@ pub(super) fn index(
     if files.len() > MAX_HISTORY_FILES {
         return Err(Error::Limit("SEC historical file list".into()));
     }
-    add_gap(
-        gaps,
-        Some(issuer_id),
-        Dataset::SecSubmissions,
-        "historical_submissions_not_collected",
-        format!(
-            "only current submissions JSON collected; {} older submission files are not fetched; five-year filing coverage unverified",
-            files.len()
-        ),
-    )?;
-    add_gap(
-        gaps,
-        Some(issuer_id),
-        Dataset::SecSubmissions,
-        "non_reliance_classification_not_implemented",
-        "8-K item 4.02/non-reliance and amended-annual classification are not implemented; raw recent index retained",
-    )?;
+    let mut history_files = Vec::new();
+    for file in files {
+        let name = text(
+            file.get("name")
+                .ok_or_else(|| Error::Source("SEC historical filename absent".into()))?,
+        )?;
+        validate_history_filename(name, cik)?;
+        let from = text(
+            file.get("filingFrom")
+                .ok_or_else(|| Error::Source("SEC historical filingFrom absent".into()))?,
+        )?;
+        let to = text(
+            file.get("filingTo")
+                .ok_or_else(|| Error::Source("SEC historical filingTo absent".into()))?,
+        )?;
+        validate_date(from)?;
+        validate_date(to)?;
+        if from > to {
+            return Err(Error::Source(
+                "SEC historical filing range is inverted".into(),
+            ));
+        }
+        if to >= history_start && from <= as_of {
+            history_files.push(HistoryFile {
+                name: name.into(),
+                from: from.into(),
+                to: to.into(),
+            });
+        }
+    }
+    history_files.sort_by(|left, right| left.from.cmp(&right.from));
+    let oldest_recent_date = selected.oldest_recent_date.clone();
+    selected.history_complete = if oldest_recent_date
+        .as_deref()
+        .is_some_and(|date| date <= history_start)
+    {
+        true
+    } else {
+        history_coverage(history_start, oldest_recent_date.as_deref(), &history_files)?
+    };
+    selected.history_files = history_files;
+    selected.oldest_recent_date = oldest_recent_date;
     Ok(selected)
+}
+
+pub(super) fn history_request(file: &HistoryFile, issuer_id: &str) -> Request {
+    Request {
+        dataset: Dataset::SecSubmissionHistory,
+        subject: Some(issuer_id.into()),
+        service: Service::Sec,
+        endpoint: format!("submissions/{}", file.name),
+        query: Vec::new(),
+    }
+}
+
+pub(super) fn history(
+    payload: &RawPayload,
+    cik: &str,
+    as_of: &str,
+    history_start: &str,
+) -> Result<Documents> {
+    let value = parse::json(payload)?;
+    if value
+        .get("cik")
+        .is_some_and(|value| parse::cik(Some(value)).as_deref() != Some(cik))
+    {
+        return Err(Error::Source(
+            "SEC historical submissions CIK does not match issuer".into(),
+        ));
+    }
+    let recent = value
+        .get("filings")
+        .and_then(|filings| filings.get("recent"))
+        .unwrap_or(&value);
+    parse_filing_rows(recent, as_of, Some(history_start))
+}
+
+pub(super) fn merge(target: &mut Documents, newer: Documents) {
+    if newer.annual.as_ref().is_some_and(|candidate| {
+        target
+            .annual
+            .as_ref()
+            .is_none_or(|current| candidate.filing_date > current.filing_date)
+    }) {
+        target.annual = newer.annual;
+    }
+    if newer.proxy.as_ref().is_some_and(|candidate| {
+        target
+            .proxy
+            .as_ref()
+            .is_none_or(|current| candidate.filing_date > current.filing_date)
+    }) {
+        target.proxy = newer.proxy;
+    }
+    target.filings.extend(newer.filings);
+    target.filings.sort();
+    target
+        .filings
+        .dedup_by(|left, right| left.accession == right.accession);
+}
+
+fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> Result<Documents> {
+    let forms = column(rows, "form")?;
+    let accessions = column(rows, "accessionNumber")?;
+    let dates = column(rows, "filingDate")?;
+    let documents = column(rows, "primaryDocument")?;
+    if forms.len() != accessions.len()
+        || forms.len() != dates.len()
+        || forms.len() != documents.len()
+    {
+        return Err(Error::Source(
+            "SEC filing columns have inconsistent lengths".into(),
+        ));
+    }
+    let mut selected = Documents {
+        annual: None,
+        proxy: None,
+        filings: Vec::new(),
+        history_files: Vec::new(),
+        history_complete: false,
+        oldest_recent_date: None,
+    };
+    for (index, (((form, accession), date), document)) in forms
+        .iter()
+        .zip(accessions)
+        .zip(dates)
+        .zip(documents)
+        .enumerate()
+    {
+        let form = text(form)?;
+        let filing_date = text(date)?;
+        validate_date(filing_date)?;
+        if filing_date > as_of || history_start.is_some_and(|cutoff| filing_date < cutoff) {
+            continue;
+        }
+        if selected
+            .oldest_recent_date
+            .as_deref()
+            .is_none_or(|oldest| filing_date < oldest)
+        {
+            selected.oldest_recent_date = Some(filing_date.into());
+        }
+        let report_date = column_optional_text(rows, "reportDate", forms.len(), index)?;
+        let items = column_optional_text(rows, "items", forms.len(), index)?;
+        let annual = matches!(
+            form,
+            "10-K" | "20-F" | "40-F" | "10-K/A" | "20-F/A" | "40-F/A"
+        );
+        let proxy = form == "DEF 14A";
+        let non_reliance = form == "8-K"
+            && items
+                .as_deref()
+                .is_some_and(|value| value.split(',').any(|item| item.trim() == "4.02"));
+        if !(annual || proxy || non_reliance) {
+            continue;
+        }
+        let accession = text(accession)?;
+        let primary = text(document)?;
+        validate_document(accession, primary)?;
+        selected.filings.push(FilingEvidence {
+            form: form.into(),
+            accession: accession.into(),
+            filing_date: filing_date.into(),
+            report_date: report_date.filter(|value| !value.is_empty()),
+            primary_document: primary.into(),
+            items: items.filter(|value| !value.is_empty()),
+            amended_annual: matches!(form, "10-K/A" | "20-F/A" | "40-F/A"),
+            non_reliance,
+        });
+        let slot = if annual {
+            Some(&mut selected.annual)
+        } else if proxy {
+            Some(&mut selected.proxy)
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && slot
+                .as_ref()
+                .is_none_or(|previous| filing_date > previous.filing_date.as_str())
+        {
+            *slot = Some(Document {
+                accession: accession.into(),
+                primary: primary.into(),
+                filing_date: filing_date.into(),
+            });
+        }
+    }
+    selected.filings.sort();
+    Ok(selected)
+}
+
+fn history_coverage(
+    start: &str,
+    recent_start: Option<&str>,
+    files: &[HistoryFile],
+) -> Result<bool> {
+    let Some(recent_start) = recent_start else {
+        return Ok(false);
+    };
+    let required_through = previous_date(recent_start)?;
+    let mut covered_to: Option<String> = None;
+    for file in files {
+        if file.to.as_str() < start {
+            continue;
+        }
+        if covered_to.is_none() {
+            if file.from.as_str() > start {
+                return Ok(false);
+            }
+            covered_to = Some(file.to.clone());
+        } else if let Some(current) = &covered_to {
+            let next_day = next_date(current)?;
+            if file.from.as_str() > next_day.as_str() {
+                return Ok(false);
+            }
+            if file.to > *current {
+                covered_to = Some(file.to.clone());
+            }
+        }
+        if covered_to
+            .as_deref()
+            .is_some_and(|date| date >= required_through.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn previous_date(value: &str) -> Result<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("SEC date format".into()))?;
+    let date =
+        time::Date::parse(value, &format).map_err(|_| Error::Invalid("SEC filing date".into()))?;
+    date.checked_sub(time::Duration::days(1))
+        .ok_or_else(|| Error::Invalid("SEC coverage date underflow".into()))?
+        .format(&format)
+        .map_err(|_| Error::Invalid("SEC coverage date formatting".into()))
+}
+
+fn next_date(value: &str) -> Result<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("SEC date format".into()))?;
+    let date =
+        time::Date::parse(value, &format).map_err(|_| Error::Invalid("SEC filing date".into()))?;
+    date.checked_add(time::Duration::days(1))
+        .ok_or_else(|| Error::Invalid("SEC coverage date overflow".into()))?
+        .format(&format)
+        .map_err(|_| Error::Invalid("SEC coverage date formatting".into()))
+}
+
+fn validate_history_filename(name: &str, cik: &str) -> Result<()> {
+    let prefix = format!("CIK{cik}-submissions-");
+    if !name.starts_with(&prefix)
+        || !name.ends_with(".json")
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return Err(Error::Source(
+            "invalid SEC historical submissions filename".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn column_optional_text(
+    recent: &Value,
+    name: &str,
+    expected: usize,
+    index: usize,
+) -> Result<Option<String>> {
+    let Some(values) = recent.get(name).and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if values.len() != expected {
+        return Err(Error::Source(format!(
+            "SEC column {name} has inconsistent length"
+        )));
+    }
+    let value = values
+        .get(index)
+        .ok_or_else(|| Error::Source(format!("SEC column {name} row absent")))?;
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) if text.len() <= 256 && !text.chars().any(char::is_control) => {
+            Ok(Some(text.clone()))
+        }
+        _ => Err(Error::Source(format!(
+            "SEC column {name} has invalid value"
+        ))),
+    }
 }
 
 pub(super) fn request(

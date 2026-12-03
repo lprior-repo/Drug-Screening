@@ -1,5 +1,7 @@
 # Slice 1 contracts
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 The uploaded build specification is authoritative. This delivery implements the snapshot foundation, not investment judgments. No status may imply a passed research filter. All defaults from the spec will be retained in policy.toml; proposed defaults are authorized by its Open items section.
 
 Shared data types are in src/model.rs; root owns them and src/error.rs. Do not edit another lane's files without coordination.

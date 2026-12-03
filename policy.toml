@@ -1,5 +1,5 @@
 # Versioned defaults from docs/BUILD_SPEC.md. Decimal values are strings.
-# Snapshot slice stores these values; investment calculations are the next slice.
+# Historical industry classifications can be refined per issuer below.
 version = 1
 circle_of_competence = []
 
@@ -44,8 +44,7 @@ feed_spacing_ms = 250
 sec_spacing_ms = 200
 reconciliation_tolerance = "0.01"
 oldest_price_trading_days = 5
-# Source choice is explicit. CPI annualization/current-dollar convention is not
-# settled in slice 1; monthly observations are preserved without conversion.
+# Fiscal-year CPI uses a trailing twelve-month average ending in the fiscal month.
 cpi_series = "CPIAUCSL"
 
 [quality]
@@ -78,3 +77,6 @@ stressed_income_fraction = "0.60"
 "REIT - Hotel & Motel" = "equity_reit"
 "REIT - Specialty" = "equity_reit"
 "REIT - Diversified" = "equity_reit"
+
+[issuer_sector_groups]
+# Set an issuer ID to "bank", "insurer", "equity_reit" or "standard" to resolve a mixed industry.

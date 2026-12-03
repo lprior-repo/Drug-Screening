@@ -1,0 +1,1753 @@
+version = "owner-framework-2026-12-03-v1"
+authority = "authoritative owner-supplied framework; verbatim question and guidance lines"
+
+[framework_source]
+kind = "owner_framework"
+reference = "docs/FRAMEWORK.txt"
+authority = "authoritative"
+content_hash = "a6ca07ab4d9751769228ac150f143666e4de7cf0de937473d502e36a6c6a85c3"
+
+[[questions]]
+id = "framework_line_001"
+text = "Investment Filters — Decision Framework"
+framework_line = 1
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_003"
+text = "F1 + F2 → Hard Stop?"
+framework_line = 3
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_004"
+text = "↓ Pass"
+framework_line = 4
+filter = 3
+stage = "light"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_005"
+text = "F3 → Hard Stop?"
+framework_line = 5
+filter = 3
+stage = "light"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_006"
+text = "↓ Pass"
+framework_line = 6
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_007"
+text = "F4 → Hard Stop? → Watch List (with price trigger)"
+framework_line = 7
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_008"
+text = "↓ Pass (actionable)"
+framework_line = 8
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_009"
+text = "F5 → Required"
+framework_line = 9
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_010"
+text = "F6 → If growth is thesis-critical"
+framework_line = 10
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_011"
+text = "F7 → Before pulling trigger"
+framework_line = 11
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_014"
+text = "Filter #1 — Understanding the Business & Predictability"
+framework_line = 14
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_015"
+text = "Demand"
+framework_line = 15
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_017"
+text = "What drives demand, and how certain am I that people will continue buying this product or service?"
+framework_line = 17
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_018"
+text = "What has happened historically, and what is likely to happen going forward?"
+framework_line = 18
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_019"
+text = "Is demand cyclical? How does current capacity compare to demand?"
+framework_line = 19
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_021"
+text = "Return Characteristics"
+framework_line = 21
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_023"
+text = "What are the industry and company return characteristics, and how have they changed over the last ten years?"
+framework_line = 23
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_025"
+text = "Industry Structure"
+framework_line = 25
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_027"
+text = "How many competitors are there, and what are their relative sizes?"
+framework_line = 27
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_028"
+text = "Who dictates the terms of the industry?"
+framework_line = 28
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_029"
+text = "What does it take to make money in this industry?"
+framework_line = 29
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_030"
+text = "Do I know who is going to win in this market and why?"
+framework_line = 30
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_032"
+text = "Customer"
+framework_line = 32
+filter = 1
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_034"
+text = "Who is the real customer — who actually decides what to buy?"
+framework_line = 34
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_035"
+text = "What are their decision criteria?"
+framework_line = 35
+filter = 1
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_038"
+text = "Filter #2 — Sustainable Competitive Advantage"
+framework_line = 38
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_039"
+text = "Competitive Advantage — Existence"
+framework_line = 39
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_041"
+text = "How certain am I that customers will buy from this company rather than a competitor?"
+framework_line = 41
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_042"
+text = "Are the reasons for buying essentially unchanged from ten years ago?"
+framework_line = 42
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_043"
+text = "Are these motivations likely to hold for the next ten years?"
+framework_line = 43
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_045"
+text = "Competitive Advantage — Strength & Durability"
+framework_line = 45
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_047"
+text = "How strong and sustainable is the advantage? Has it strengthened over time?"
+framework_line = 47
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_048"
+text = "What could destroy or erode it?"
+framework_line = 48
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_049"
+text = "Barriers to entry? Brand loyalty? Vulnerability to demand or price shifts?"
+framework_line = 49
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_050"
+text = "Easy to copy? Short product life cycle?"
+framework_line = 50
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_052"
+text = "Switching & Cost Dynamics"
+framework_line = 52
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_054"
+text = "What is the customer's cost and incentive to switch suppliers?"
+framework_line = 54
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_055"
+text = "What is the annual cost differential versus competition?"
+framework_line = 55
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_056"
+text = "What capital investment is required to compete?"
+framework_line = 56
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_057"
+text = "What is the bargaining power position?"
+framework_line = 57
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_059"
+text = "Demand & Pricing"
+framework_line = 59
+filter = 2
+stage = "light"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_061"
+text = "Obsolescence risk? New customer alternatives?"
+framework_line = 61
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_062"
+text = "Changes in buying habits or purchasing power?"
+framework_line = 62
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_063"
+text = "Could a competitor undercut on price assuming the same cost structure?"
+framework_line = 63
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_064"
+text = "Is there pricing power? Is demand for the product likely to grow?"
+framework_line = 64
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_065"
+text = "Untapped unit volume demand? Growth opportunities remaining?"
+framework_line = 65
+filter = 2
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_068"
+text = "Filter #3 — Able and Honest Management"
+framework_line = 68
+filter = 3
+stage = "light"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = true
+answer_required = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_069"
+text = "Is management composed of competent, honest people who understand value creation? Specifically:"
+framework_line = 69
+filter = 3
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_071"
+text = "Capital allocation: Do they treat it as their primary responsibility, with a rational and flexible deployment framework?"
+framework_line = 71
+filter = 3
+stage = "light"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = true
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_072"
+text = "Per-share focus: Are they oriented toward per-share intrinsic value rather than size or earnings optics?"
+framework_line = 72
+filter = 3
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_073"
+text = "Independence: Are they candid, independent thinkers willing to act against consensus when logic demands it?"
+framework_line = 73
+filter = 3
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_074"
+text = "Track record: Is there sufficient tenure and continuity to assess capital allocation decisions across a full business cycle?"
+framework_line = 74
+filter = 3
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+basis_for_fail = true
+
+[[questions]]
+id = "framework_line_077"
+text = "Filter #4 — Is the Price Right"
+framework_line = 77
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_078"
+text = "Core discipline: Establish intrinsic value independently first. Then demand a discount large enough to protect against both valuation error and adverse business developments. Never confuse a good business with a good price."
+framework_line = 78
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_079"
+text = "Step 1 — Establish Intrinsic Value"
+framework_line = 79
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_081"
+text = "Normalized earnings power: What are cycle-average (7–10 year) earnings, adjusted for one-time items, accounting distortions, and cyclicality? Do not anchor to peak, trough, or next year's estimate."
+framework_line = 81
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_082"
+text = "Asset-based floor: What is net current asset value (current assets minus all liabilities)? This is the downside anchor — purchasing near NCAV structurally limits permanent capital loss."
+framework_line = 82
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_083"
+text = "Capital structure: Value the business as if unlevered first, then adjust for debt. Avoid being misled by leverage-inflated returns."
+framework_line = 83
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_085"
+text = "Step 2 — Demand a Margin of Safety"
+framework_line = 85
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_087"
+text = "Target purchase price ≤ 66% of estimated intrinsic value (minimum 33% discount)"
+framework_line = 87
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_088"
+text = "Widen the required discount as business certainty decreases — weak scores on Filters 1–3 demand a larger margin, not a smaller one"
+framework_line = 88
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_089"
+text = "The margin of safety serves two purposes: protects against valuation errors and against adverse developments identified in Filter #5"
+framework_line = 89
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_090"
+text = "If your intrinsic value estimate is wrong by 25%, does the investment still make sense?"
+framework_line = 90
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_092"
+text = "Step 3 — Validate Against Objective Anchors"
+framework_line = 92
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_093"
+text = "TestThresholdP/E≤ 15× normalized, cycle-average earningsP/E × P/Book combined≤ 22.5 as a ceilingEarnings yield vs. bondsMust meaningfully exceed IG bond yieldAsset coverageIs the premium above tangible book justified by demonstrated earning power?"
+framework_line = 93
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_094"
+text = "These are anchors against optimistic assumptions, not rigid screens."
+framework_line = 94
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_095"
+text = "Step 4 — Explain the Mispricing"
+framework_line = 95
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_097"
+text = "Clearly articulate why the market is mispricing the asset — cheap on a screen is insufficient"
+framework_line = 97
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_098"
+text = "Identify the specific cause: temporary earnings depression, macro fear, complexity, neglect, or forced selling"
+framework_line = 98
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_099"
+text = "If you cannot explain the mispricing, you cannot have conviction the discount will close"
+framework_line = 99
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_101"
+text = "Step 5 — Compare Against Alternatives"
+framework_line = 101
+filter = 4
+stage = "deep"
+source = "computed"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_103"
+text = "Does the earnings yield spread over available alternatives (bonds, other equities) justify the business and valuation risk?"
+framework_line = 103
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_104"
+text = "Is this the best use of capital relative to everything else available?"
+framework_line = 104
+filter = 4
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_107"
+text = "Filter #5 — Disprove the Investment Case"
+framework_line = 107
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_109"
+text = "How can the business be killed?"
+framework_line = 109
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_110"
+text = "If a competitor could eliminate one rival, who would they target and why?"
+framework_line = 110
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_111"
+text = "If the company disappeared for five years, which competitor would benefit most and why?"
+framework_line = 111
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_112"
+text = "How resistant is the business to adversity?"
+framework_line = 112
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_113"
+text = "If the company paid out all its equity capital, would it still have any franchise value?"
+framework_line = 113
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_114"
+text = "Could someone with billions of dollars and access to talent successfully compete?"
+framework_line = 114
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_115"
+text = "How much damage could a well-funded competitor do if they were indifferent to returns?"
+framework_line = 115
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_116"
+text = "Recession sensitivity? Execution risk?"
+framework_line = 116
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_117"
+text = "Will new technology help or hurt?"
+framework_line = 117
+filter = 5
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_120"
+text = "Filter #6 — Long-Term Growth Quality (Fisher — Common Stocks and Uncommon Profits)"
+framework_line = 120
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_121"
+text = "Core premise: The price paid for a truly exceptional growth business is secondary to the quality and duration of its growth. One outstanding company held for years will outperform a collection of statistical bargains. The goal is to identify the rare few — and stay with them."
+framework_line = 121
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_122"
+text = "Products & Market Opportunity"
+framework_line = 122
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_124"
+text = "Do the company's products or services have the potential to grow sales substantially over at least the next several years?"
+framework_line = 124
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_125"
+text = "Is demand being served by a genuinely growing or underserved market — or is it a mature or fading category?"
+framework_line = 125
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_126"
+text = "Can the business scale without proportionally increasing costs?"
+framework_line = 126
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_128"
+text = "Innovation & R&D"
+framework_line = 128
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_130"
+text = "Is management genuinely committed to developing new products and services — or just maintaining what exists?"
+framework_line = 130
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_131"
+text = "How effective is the R&D program? Does spending translate into commercially successful output?"
+framework_line = 131
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_132"
+text = "Does the company have a track record of replacing aging product lines before they decay?"
+framework_line = 132
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_134"
+text = "Sales & Margin Quality"
+framework_line = 134
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_136"
+text = "Does the company have an above-average sales organization — consistently converting opportunities and retaining customers?"
+framework_line = 136
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_137"
+text = "Are profit margins above industry average, and is there a credible plan to maintain or improve them?"
+framework_line = 137
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_138"
+text = "Is margin improvement driven by operational efficiency, not just price increases?"
+framework_line = 138
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_140"
+text = "People & Culture"
+framework_line = 140
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_142"
+text = "Does the company have outstanding labor relations — low turnover, fair treatment, absence of serious labor conflict?"
+framework_line = 142
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_143"
+text = "Is the executive team cohesive — merit-based promotion, aligned incentives, low senior management turnover?"
+framework_line = 143
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_144"
+text = "Does the company have depth of management beyond the top one or two people?"
+framework_line = 144
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_146"
+text = "Financial Controls & Integrity"
+framework_line = 146
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_148"
+text = "Does management have rigorous cost analysis and accounting practices that distinguish profitable from unprofitable activities?"
+framework_line = 148
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_149"
+text = "Are the financial statements transparent and reliable, free from unusual adjustments or restatements?"
+framework_line = 149
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_150"
+text = "Does management demonstrate unquestionable integrity — in communications, in accounting, and in how they treat employees and shareholders?"
+framework_line = 150
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_152"
+text = "Industry-Specific Edge"
+framework_line = 152
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_154"
+text = "Are there aspects of this business — peculiar to its industry — that give it a durable edge competitors cannot easily replicate?"
+framework_line = 154
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_156"
+text = "The Scuttlebutt Test"
+framework_line = 156
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_158"
+text = "What do competitors, customers, suppliers, and former employees say about this company?"
+framework_line = 158
+filter = 6
+stage = "deep"
+source = "web"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_159"
+text = "Does the company look as good from the outside as it does on paper?"
+framework_line = 159
+filter = 6
+stage = "deep"
+source = "web"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_160"
+text = "If informal research contradicts the investment thesis, the thesis is likely wrong"
+framework_line = 160
+filter = 6
+stage = "deep"
+source = "web"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_162"
+text = "When to Sell"
+framework_line = 162
+filter = 6
+stage = "deep"
+source = "annual_report"
+owner = false
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_163"
+text = "Fisher identified only three valid reasons to sell: (1) the original investment thesis was a mistake; (2) the company no longer qualifies on most of the above criteria due to deterioration in management or competitive position; or (3) a clearly superior opportunity exists and capital must be redeployed. Selling because of general market fears, because the stock has run up, or because it looks temporarily expensive relative to current earnings are not valid reasons."
+framework_line = 163
+filter = 6
+stage = "deep"
+source = "proxy"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_165"
+text = "Filter #7 — Market Context & Second-Level Thinking (Marks — The Most Important Thing & Oaktree Memos)"
+framework_line = 165
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_166"
+text = "Core premise: Superior returns do not come from superior assets alone — they come from superior judgment about price relative to value, and from positioning correctly within the market cycle. If everyone reaches the same conclusion, it is already in the price. The goal is not to find good companies; it is to find good investments."
+framework_line = 166
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_167"
+text = "Second-Level Thinking"
+framework_line = 167
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_169"
+text = "What is the consensus view on this investment — and why might the consensus be wrong?"
+framework_line = 169
+filter = 7
+stage = "deep"
+source = "web"
+owner = false
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_170"
+text = "First-level: \"This is a great business.\" Second-level: \"This is a great business, but everyone knows it, and the price reflects that — where is the actual edge?\""
+framework_line = 170
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_171"
+text = "Am I thinking independently, or am I rationalizing a popular position?"
+framework_line = 171
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_172"
+text = "What is the variant perception here, and what gives me reason to believe I am right and the market is wrong?"
+framework_line = 172
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_174"
+text = "Where Are We in the Cycle?"
+framework_line = 174
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_176"
+text = "Is the current market environment characterized by fear or greed? Skepticism or credulity?"
+framework_line = 176
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_177"
+text = "Are credit conditions loose or tight? Is capital scarce or abundant?"
+framework_line = 177
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_178"
+text = "Are investors behaving defensively or aggressively? Is leverage increasing or decreasing?"
+framework_line = 178
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_179"
+text = "Does the current environment call for offense (deploy capital, accept more risk) or defense (preserve capital, demand higher compensation)?"
+framework_line = 179
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_180"
+text = "The goal is not to predict the cycle's turning point — it is to know where we are and act accordingly"
+framework_line = 180
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_182"
+text = "Risk Assessment"
+framework_line = 182
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_184"
+text = "Risk is not volatility — it is the probability of permanent loss of capital. Am I conflating the two?"
+framework_line = 184
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_185"
+text = "Does the return on offer adequately compensate for the risk being accepted?"
+framework_line = 185
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_186"
+text = "What does the downside look like if the thesis is wrong? Is it survivable?"
+framework_line = 186
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_187"
+text = "Am I being adequately skeptical of the optimistic assumptions embedded in this investment?"
+framework_line = 187
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_188"
+text = "The absence of visible risk is not safety — it often signals that risk has been ignored, not eliminated"
+framework_line = 188
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_190"
+text = "The Psychology Pendulum"
+framework_line = 190
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_192"
+text = "Has investor sentiment swung to an extreme — either excessive optimism or excessive pessimism?"
+framework_line = 192
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_193"
+text = "Extreme optimism = assets priced for perfection, no margin for error, low forward returns"
+framework_line = 193
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_194"
+text = "Extreme pessimism = assets priced for disaster, potential for asymmetric upside, higher forward returns"
+framework_line = 194
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_195"
+text = "Is this investment going with or against the crowd? If going with the crowd, why will the outcome be above average?"
+framework_line = 195
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_197"
+text = "Contrarian Discipline"
+framework_line = 197
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_199"
+text = "Unconventional positioning is required for above-average results — but being contrarian for its own sake is not a strategy"
+framework_line = 199
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_200"
+text = "The question is not \"what does everyone think?\" but \"what does everyone think, why might they be wrong, and what is the evidence?\""
+framework_line = 200
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_201"
+text = "Am I buying something neglected, misunderstood, or hated for reasons that are temporary — while the underlying value is intact?"
+framework_line = 201
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_203"
+text = "Humility & the Limits of Knowledge"
+framework_line = 203
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_205"
+text = "What do I genuinely not know — and how does that uncertainty affect the risk/reward?"
+framework_line = 205
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_206"
+text = "Avoid the \"I know\" trap: confident macro forecasting and market timing are unreliable — stick to what is knowable: individual business quality, industry dynamics, security pricing"
+framework_line = 206
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_207"
+text = "The goal is not to make bold predictions but to make sound decisions that hold up across a range of outcomes"
+framework_line = 207
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_208"
+text = "We may never know where we're going, but we ought to know where we are — are we positioned appropriately for today's environment, whatever comes next?"
+framework_line = 208
+filter = 7
+stage = "run"
+source = "owner"
+owner = true
+run_level = true
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_210"
+text = "Patience & Opportunity Cost"
+framework_line = 210
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+answer_required = false
+
+[[questions]]
+id = "framework_line_212"
+text = "Is waiting for better prices the right answer here, rather than forcing the investment?"
+framework_line = 212
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_213"
+text = "Is this the best use of available capital relative to everything else on offer?"
+framework_line = 213
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
+
+[[questions]]
+id = "framework_line_214"
+text = "Patient opportunism: hold high standards, act decisively when the rare opportunity meets all criteria, and do nothing in between"
+framework_line = 214
+filter = 7
+stage = "deep"
+source = "owner"
+owner = true
+run_level = false
+repeat_in_deep = false
