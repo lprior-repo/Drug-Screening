@@ -266,7 +266,7 @@ KDP,cik:0001418135,light,"1,2,3",true,6,true,true,true,true,false,false
 KEY,cik:0000091576,light,"1,2,3",true,5,true,true,true,true,false,false
 KEYS,cik:0001601046,light,"1,2,3",true,5,true,true,true,true,false,false
 KHC,cik:0001637459,light,"1,2,3",true,6,true,true,true,true,false,false
-KIM,cik:0000879101,light,"1,2,3",false,1,true,false,true,true,false,false
+KIM,cik:0000879101,light,"1,2,3",true,3,true,true,true,true,false,false
 KKR,cik:0001404912,light,"1,2,3",true,5,true,true,true,true,false,false
 KLAC,cik:0000319201,light,"1,2,3",true,8,true,true,true,true,false,false
 KMB,cik:0000055785,light,"1,2,3",true,7,true,true,true,true,false,false
@@ -770,7 +770,7 @@ KDP,cik:0001418135,deep,"1,2",true,10,true,true,false,false,false,false
 KEY,cik:0000091576,deep,"1,2",true,15,true,true,false,false,false,false
 KEYS,cik:0001601046,deep,"1,2",true,6,true,true,false,false,false,false
 KHC,cik:0001637459,deep,"1,2",true,8,true,true,false,false,false,false
-KIM,cik:0000879101,deep,"1,2",false,0,true,false,false,false,false,false
+KIM,cik:0000879101,deep,"1,2",true,7,true,true,false,false,false,false
 KKR,cik:0001404912,deep,"1,2",true,20,true,true,false,false,false,false
 KLAC,cik:0000319201,deep,"1,2",true,8,true,true,false,false,false,false
 KMB,cik:0000055785,deep,"1,2",true,6,true,true,false,false,false,false
@@ -1778,7 +1778,7 @@ KDP,cik:0001418135,deep,5,true,9,true,true,false,false,false,false
 KEY,cik:0000091576,deep,5,true,17,true,true,false,false,false,false
 KEYS,cik:0001601046,deep,5,true,6,true,true,false,false,false,false
 KHC,cik:0001637459,deep,5,true,9,true,true,false,false,false,false
-KIM,cik:0000879101,deep,5,false,0,true,false,false,false,false,false
+KIM,cik:0000879101,deep,5,true,8,true,true,false,false,false,false
 KKR,cik:0001404912,deep,5,true,21,true,true,false,false,false,false
 KLAC,cik:0000319201,deep,5,true,6,true,true,false,false,false,false
 KMB,cik:0000055785,deep,5,true,6,true,true,false,false,false,false
@@ -2282,7 +2282,7 @@ KDP,cik:0001418135,deep,6,false,13,true,true,true,false,true,false
 KEY,cik:0000091576,deep,6,true,8,true,true,true,true,true,false
 KEYS,cik:0001601046,deep,6,true,14,true,true,true,true,true,false
 KHC,cik:0001637459,deep,6,true,29,true,true,true,true,true,false
-KIM,cik:0000879101,deep,6,false,2,true,false,true,true,true,false
+KIM,cik:0000879101,deep,6,true,7,true,true,true,true,true,false
 KKR,cik:0001404912,deep,6,false,13,true,true,true,false,true,false
 KLAC,cik:0000319201,deep,6,true,11,true,true,true,true,true,false
 KMB,cik:0000055785,deep,6,true,16,true,true,true,true,true,false

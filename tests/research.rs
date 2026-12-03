@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use sha2::{Digest, Sha256};
+
 use screener::research::{
     Answer, AnswerFile, Assessment, CertaintyTier, Confidence, EvidencePack, EvidenceSection,
     FilterAnswer, PackAssemblyInput, PackContent, PackIdentity, QuestionRegistry, Verdict,
@@ -108,6 +110,221 @@ fn styled_edgar_heading_is_found_but_table_of_contents_link_is_skipped() {
                 .first()
                 .is_some_and(|section| !section.text.contains("fake risk heading"))
         );
+    }
+}
+
+#[test]
+fn oversized_inline_xbrl_relationship_is_ignored_with_exact_source_provenance() {
+    let value = "r".repeat(17_000);
+    let relationship = format!(
+        "<ix:relationship arcrole=\"{value} > </ix:resources></ix:header> Risk Factors fake hidden quote\" />"
+    );
+    let html = format!(
+        "<div style=\"display:none\"><ix:header><ix:hidden><h2>Risk Factors</h2><p>Hidden header quote must never appear.</p></ix:hidden><ix:resources>{relationship}</ix:resources></ix:header></div><h2>Risk Factors</h2><!-- Risk Factors hidden comment quote --><p>Visible report body describes genuine business risks and uncertainty.</p>"
+    );
+    let clean_control = "<h2>Risk Factors</h2><p>Visible report body describes genuine business risks and uncertainty.</p>";
+    let terms = ["risk", "competition", "adversity"];
+    let extracted = extract_html_sections(&html, &terms, 4096);
+    let control = extract_html_sections(clean_control, &terms, 4096);
+    assert!(extracted.is_ok(), "{extracted:?}");
+    assert!(control.is_ok(), "{control:?}");
+    let Some(sections) = extracted.ok() else {
+        return;
+    };
+    let Some(control_sections) = control.ok() else {
+        return;
+    };
+    assert_eq!(sections, control_sections);
+    assert_eq!(sections.len(), 1);
+    assert!(sections[0].text.contains("Visible report body"));
+    assert!(!sections[0].text.contains("Hidden header quote"));
+    assert!(!sections[0].text.contains("fake hidden quote"));
+
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let annual = html.into_bytes();
+    let mut digest = Sha256::new();
+    digest.update(&annual);
+    let hash = format!("{:x}", digest.finalize());
+    let filing_id = "sec/Archives/edgar/data/879101/000119312526060760/kim-20251231.htm";
+    let assembled = EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "cik:0000879101".into(),
+            stage: "deep".into(),
+            group_filters: vec![5],
+            filing_id: filing_id.into(),
+            filing_hash: hash.clone(),
+            proxy_id: None,
+            annual_report_html: Some(annual),
+            proxy_html: None,
+            web_evidence: Vec::new(),
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            max_excerpt_bytes: 4096,
+        },
+    );
+    assert!(assembled.is_ok(), "{assembled:?}");
+    let Some(pack) = assembled.ok() else {
+        return;
+    };
+    assert_eq!(pack.filing_id, filing_id);
+    assert_eq!(pack.filing_hash, hash);
+    assert!(pack.sections.iter().any(|section| {
+        section.source == "annual_report"
+            && section.source_reference == filing_id
+            && section.text.contains("Visible report body")
+            && !section.text.contains("Hidden header quote")
+    }));
+    let excerpt_bytes = pack
+        .sections
+        .iter()
+        .map(|section| section.text.len())
+        .fold(0usize, usize::saturating_add);
+    assert!(excerpt_bytes <= 4096);
+    assert!(pack.source_refs.iter().any(|source| {
+        source.kind == "annual_report" && source.reference == filing_id && source.hash == hash
+    }));
+}
+
+#[test]
+fn inline_xbrl_relationship_cap_is_contextual_self_closing_and_bounded() {
+    let value = "x".repeat(17_000);
+    let outside = format!(
+        "<ix:resources><ix:relationship ref=\"{value}\" /></ix:resources><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&outside, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let missing_resources = format!(
+        "<ix:header><ix:relationship ref=\"{value}\" /></ix:header><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&missing_resources, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let spoofed_style = format!(
+        "<div data-style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources></ix:header></div><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&spoofed_style, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let too_large = "x".repeat(33_000);
+    let beyond_bound = format!(
+        "<ix:header><ix:resources><ix:relationship ref=\"{too_large}\" /></ix:resources></ix:header><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&beyond_bound, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let open_tag = format!(
+        "<ix:header><ix:resources><ix:relationship ref=\"{value}\">hidden text</ix:relationship></ix:resources></ix:header><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&open_tag, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let unclosed_resources = format!(
+        "<ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:header><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&unclosed_resources, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let unclosed_at_body = format!(
+        "<div style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources><body></body></ix:header></div><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&unclosed_at_body, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let wrapped_in_textarea = format!(
+        "<textarea></textareax><div style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources></ix:header></div></textarea><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&wrapped_in_textarea, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let hidden_wrapper_sibling = format!(
+        "<div style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources></ix:header><h2>Risk Factors</h2><p>Only hidden sibling content.</p></div><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&hidden_wrapper_sibling, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let extra_hidden_div = format!(
+        "<div style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources></ix:header></div><div style=\"display:none\"><h2>Risk Factors</h2><p>Hidden unrelated text.</p></div><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&extra_hidden_div, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let template_body = format!(
+        "<div style=\"display:none\"><ix:header><ix:resources><ix:relationship ref=\"{value}\" /></ix:resources></ix:header></div><template><h2>Risk Factors</h2><p>Hidden template text.</p></template>"
+    );
+    assert!(matches!(
+        extract_html_sections(&template_body, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let comment_forge = format!(
+        "<!-- <ix:header><ix:resources> --><ix:relationship ref=\"{value}\" /><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&comment_forge, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let script_forge = format!(
+        "<script>const fake = '<ix:header><ix:resources>';</script><ix:relationship ref=\"{value}\" /><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&script_forge, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let attribute_forge = format!(
+        "<div data=\"<ix:header><ix:resources>\">content</div><ix:relationship ref=\"{value}\" /><h2>Risk Factors</h2><p>Visible report body.</p>"
+    );
+    assert!(matches!(
+        extract_html_sections(&attribute_forge, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+
+    let oversized_visible = format!(
+        "<div title=\"{}\">content</div><h2>Risk Factors</h2><p>Visible report body.</p>",
+        "x".repeat(17_000)
+    );
+    assert!(matches!(
+        extract_html_sections(&oversized_visible, &["risk"], 4096),
+        Err(screener::error::Error::Limit(_))
+    ));
+}
+
+#[test]
+fn short_unclosed_comments_keep_legacy_extraction_behavior() {
+    let malformed = "<h2>Risk Factors</h2><p>Visible report body.</p><!-- unmatched comment";
+    let result = extract_html_sections(malformed, &["risk"], 4096);
+    assert!(result.is_ok(), "{result:?}");
+    if let Ok(sections) = result {
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].text.contains("Visible report body"));
     }
 }
 

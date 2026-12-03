@@ -20,6 +20,12 @@ pub const MAX_QUESTIONS: usize = 512;
 pub const MAX_REGISTRY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_STRUCTURAL_HEADING_SCANS: usize = 256;
 const MAX_STRUCTURAL_HEADING_LOOKAHEAD: usize = 8 * 1024;
+const MAX_HTML_TAG_BYTES: usize = 16 * 1024;
+const MAX_INLINE_XBRL_RELATIONSHIP_TAG_BYTES: usize = 32 * 1024;
+const MAX_INLINE_XBRL_HEADER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INLINE_XBRL_TAG_DEPTH: usize = 64;
+const MAX_INLINE_XBRL_RELATIONSHIPS: usize = 16;
+const MAX_HTML_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ANSWER_WORDS: usize = 60;
 pub const MAX_EXCERPT_BYTES: usize = 256 * 1024;
 
@@ -400,6 +406,38 @@ pub fn extract_html_sections(
     terms: &[&str],
     max_bytes: usize,
 ) -> Result<Vec<EvidenceSection>> {
+    match extract_html_sections_legacy(html, terms, max_bytes) {
+        Ok(sections) => Ok(sections),
+        Err(Error::Limit(detail)) if detail == "HTML tag exceeds 16 KiB" => {
+            let Some((start, end)) = validated_inline_xbrl_header(html) else {
+                return Err(Error::Limit(detail));
+            };
+            let Some(without_header) = html.get(..start).zip(html.get(end..)) else {
+                return Err(Error::Limit(detail));
+            };
+            let removed_len = end
+                .checked_sub(start)
+                .ok_or_else(|| Error::Invalid("validated inline XBRL range is reversed".into()))?;
+            let visible_len = html.len().checked_sub(removed_len).ok_or_else(|| {
+                Error::Invalid("validated inline XBRL range exceeds source".into())
+            })?;
+            let mut visible = String::with_capacity(visible_len);
+            visible.push_str(without_header.0);
+            visible.push_str(without_header.1);
+            let Some(visible) = suppress_html_comments(&visible) else {
+                return Err(Error::Limit(detail));
+            };
+            extract_html_sections_legacy(&visible, terms, max_bytes)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn extract_html_sections_legacy(
+    html: &str,
+    terms: &[&str],
+    max_bytes: usize,
+) -> Result<Vec<EvidenceSection>> {
     if html.len() > 32 * 1024 * 1024 {
         return Err(Error::Limit("filing HTML exceeds 32 MiB".into()));
     }
@@ -562,6 +600,411 @@ pub fn extract_html_sections(
     Ok(sections)
 }
 
+/// Recognize the narrow SEC inline-XBRL metadata shape for which the legacy
+/// extractor's 16 KiB tag limit can be safely bypassed. The returned range is
+/// the complete hidden `ix:header`, never an individual oversized attribute.
+fn validated_inline_xbrl_header(html: &str) -> Option<(usize, usize)> {
+    if html.len() > MAX_HTML_BYTES {
+        return None;
+    }
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut hidden_divs: [bool; MAX_INLINE_XBRL_TAG_DEPTH] = [false; MAX_INLINE_XBRL_TAG_DEPTH];
+    let mut hidden_div_starts: [usize; MAX_INLINE_XBRL_TAG_DEPTH] = [0; MAX_INLINE_XBRL_TAG_DEPTH];
+    let mut hidden_div_content_starts: [usize; MAX_INLINE_XBRL_TAG_DEPTH] =
+        [0; MAX_INLINE_XBRL_TAG_DEPTH];
+    let mut div_depth = 0usize;
+    let mut hidden_div_count = 0usize;
+    let mut header: Option<(usize, Option<usize>)> = None;
+    let mut wrapper: Option<(usize, usize, usize)> = None;
+    let mut repair_span: Option<(usize, usize)> = None;
+    let mut header_stack: [Option<(usize, usize)>; MAX_INLINE_XBRL_TAG_DEPTH] =
+        [None; MAX_INLINE_XBRL_TAG_DEPTH];
+    let mut stack_depth = 0usize;
+    let mut resources = 0usize;
+    let mut long_relationships = 0usize;
+    let mut hidden_outside = false;
+
+    while cursor < bytes.len() {
+        let Some(relative_start) = bytes.get(cursor..)?.iter().position(|byte| *byte == b'<')
+        else {
+            break;
+        };
+        let start = cursor.checked_add(relative_start)?;
+        if bytes.get(start..start.checked_add(4)?)? == b"<!--" {
+            let comment_end = html_comment_end(bytes, start)?;
+            if bytes
+                .get(start.checked_add(4)?..comment_end.checked_sub(3)?)?
+                .contains(&b'>')
+            {
+                return None;
+            }
+            cursor = comment_end;
+            continue;
+        }
+        let remaining = bytes.get(start..)?;
+        if remaining.len() < 2
+            || !remaining.get(1)?.is_ascii_alphabetic() && remaining.get(1)? != &b'/'
+        {
+            cursor = start.checked_add(1)?;
+            continue;
+        }
+        let in_header = header.is_some_and(|(_, end)| end.is_none());
+        let relation_candidate = in_header
+            && stack_depth >= 2
+            && header_stack.get(stack_depth.checked_sub(1)?)?.is_some_and(
+                |(name_start, name_end)| {
+                    bytes
+                        .get(name_start..name_end)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(b"ix:resources"))
+                },
+            )
+            && html_tag_name_is_at(bytes, start, b"ix:relationship");
+        let max_tag = if relation_candidate {
+            MAX_INLINE_XBRL_RELATIONSHIP_TAG_BYTES
+        } else {
+            MAX_HTML_TAG_BYTES
+        };
+        let end = find_html_tag_end(bytes, start, max_tag)?;
+        let tag_len = end.checked_sub(start)?.checked_add(1)?;
+        if tag_len > MAX_HTML_TAG_BYTES {
+            if !relation_candidate || tag_len > MAX_INLINE_XBRL_RELATIONSHIP_TAG_BYTES {
+                return None;
+            }
+            let tag = html.get(start..end.checked_add(1)?)?;
+            if !html_tag_is_self_closing(tag) {
+                return None;
+            }
+            long_relationships = long_relationships.checked_add(1)?;
+            if long_relationships > MAX_INLINE_XBRL_RELATIONSHIPS {
+                return None;
+            }
+        }
+        let tag = html.get(start..end.checked_add(1)?)?;
+        let (closing, self_closing, name_start, name_end) = parse_tag_name(tag, start)?;
+        let name = bytes.get(name_start..name_end)?;
+        if !in_header && !closing {
+            let legacy_hidden =
+                name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style");
+            let unsupported_inert = name.eq_ignore_ascii_case(b"textarea")
+                || name.eq_ignore_ascii_case(b"title")
+                || name.eq_ignore_ascii_case(b"iframe")
+                || name.eq_ignore_ascii_case(b"noscript");
+            if unsupported_inert && header.is_some() {
+                return None;
+            }
+            if !legacy_hidden && !unsupported_inert {
+                // Ordinary elements are consumed by the bounded token scan.
+            } else {
+                let mut close_name = Vec::with_capacity(name.len().saturating_add(2));
+                close_name.extend_from_slice(b"</");
+                close_name.extend(name.iter().map(u8::to_ascii_lowercase));
+                cursor = find_raw_close(bytes, &close_name, name.len(), end.checked_add(1)?)?;
+                continue;
+            }
+        }
+        if in_header {
+            let (header_start, _) = header?;
+            if start.saturating_sub(header_start) > MAX_INLINE_XBRL_HEADER_BYTES {
+                return None;
+            }
+            if name.eq_ignore_ascii_case(b"script")
+                || name.eq_ignore_ascii_case(b"style")
+                || name.eq_ignore_ascii_case(b"template")
+                || name.eq_ignore_ascii_case(b"iframe")
+                || name.eq_ignore_ascii_case(b"noscript")
+                || name.eq_ignore_ascii_case(b"textarea")
+            {
+                return None;
+            }
+            if closing {
+                if name.eq_ignore_ascii_case(b"body") || name.eq_ignore_ascii_case(b"html") {
+                    return None;
+                }
+                let top = stack_depth.checked_sub(1)?;
+                let (open_start, open_end) = header_stack.get(top)?.as_ref().copied()?;
+                if !bytes.get(open_start..open_end)?.eq_ignore_ascii_case(name) {
+                    return None;
+                }
+                *header_stack.get_mut(top)? = None;
+                stack_depth = top;
+                if name.eq_ignore_ascii_case(b"ix:resources") {
+                    // Resources must be a direct child of the ix:header.
+                    if stack_depth != 1 {
+                        return None;
+                    }
+                }
+                if name.eq_ignore_ascii_case(b"ix:header") {
+                    if stack_depth != 0 || resources != 1 || long_relationships == 0 {
+                        return None;
+                    }
+                    let (_, end_slot) = header.as_mut()?;
+                    *end_slot = Some(end.checked_add(1)?);
+                    if let Some((_, _, header_end)) = wrapper.as_mut() {
+                        *header_end = end.checked_add(1)?;
+                    }
+                }
+            } else {
+                if name.eq_ignore_ascii_case(b"ix:resources") {
+                    if stack_depth != 1 {
+                        return None;
+                    }
+                    resources = resources.checked_add(1)?;
+                    if resources > 1 {
+                        return None;
+                    }
+                }
+                if relation_candidate && !self_closing {
+                    return None;
+                }
+                if !self_closing && !is_html_void_name(name) {
+                    if stack_depth >= MAX_INLINE_XBRL_TAG_DEPTH {
+                        return None;
+                    }
+                    *header_stack.get_mut(stack_depth)? = Some((name_start, name_end));
+                    stack_depth = stack_depth.checked_add(1)?;
+                }
+            }
+        } else {
+            if name.eq_ignore_ascii_case(b"ix:hidden") {
+                hidden_outside = true;
+            }
+            if name.eq_ignore_ascii_case(b"template") {
+                return None;
+            }
+            if name.eq_ignore_ascii_case(b"div") {
+                if closing {
+                    let closed_depth = div_depth.checked_sub(1)?;
+                    if wrapper.is_some_and(|(_, target, _)| target == closed_depth) {
+                        let (wrapper_start, _, header_end) = wrapper?;
+                        let content_start = hidden_div_content_starts.get(closed_depth).copied()?;
+                        let header_start = header?.0;
+                        if !html.get(content_start..header_start)?.trim().is_empty()
+                            || !html.get(header_end..start)?.trim().is_empty()
+                        {
+                            return None;
+                        }
+                        repair_span = Some((wrapper_start, end.checked_add(1)?));
+                        wrapper = None;
+                    }
+                    div_depth = closed_depth;
+                } else if !self_closing {
+                    if div_depth >= hidden_divs.len() {
+                        return None;
+                    }
+                    let inherited =
+                        div_depth > 0 && hidden_divs.get(div_depth.checked_sub(1)?).copied()?;
+                    let own_hidden = div_style_is_hidden(tag);
+                    if own_hidden {
+                        hidden_div_count = hidden_div_count.checked_add(1)?;
+                        if hidden_div_count > 1 {
+                            return None;
+                        }
+                    }
+                    *hidden_divs.get_mut(div_depth)? = inherited || own_hidden;
+                    if own_hidden {
+                        *hidden_div_starts.get_mut(div_depth)? = start;
+                        *hidden_div_content_starts.get_mut(div_depth)? = end.checked_add(1)?;
+                    }
+                    div_depth = div_depth.checked_add(1)?;
+                }
+            }
+            if name.eq_ignore_ascii_case(b"ix:header") {
+                if closing || header.is_some() || hidden_outside {
+                    return None;
+                }
+                let wrapper_depth = (0..div_depth)
+                    .rev()
+                    .find(|index| hidden_divs.get(*index).copied().unwrap_or(false))?;
+                let name_offset = start.checked_add(1)?;
+                let name_end_global = name_offset.checked_add(name.len())?;
+                header = Some((start, None));
+                wrapper = Some((
+                    hidden_div_starts.get(wrapper_depth).copied()?,
+                    wrapper_depth,
+                    0,
+                ));
+                *header_stack.first_mut()? = Some((name_offset, name_end_global));
+                stack_depth = 1;
+            }
+        }
+        cursor = end.checked_add(1)?;
+    }
+    let (header_start, end) = header?;
+    if hidden_outside || stack_depth != 0 || end.is_none() {
+        return None;
+    }
+    let end = end?;
+    if end.saturating_sub(header_start) > MAX_INLINE_XBRL_HEADER_BYTES {
+        return None;
+    }
+    repair_span
+}
+
+fn find_ascii_case_insensitive(bytes: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?;
+    rest.windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+        .and_then(|offset| start.checked_add(offset))
+}
+
+fn find_raw_close(bytes: &[u8], needle: &[u8], name_len: usize, mut start: usize) -> Option<usize> {
+    while start < bytes.len() {
+        let candidate = find_ascii_case_insensitive(bytes, needle, start)?;
+        let after_name = candidate.checked_add(needle.len())?;
+        if bytes
+            .get(after_name)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+        {
+            find_html_tag_end(bytes, candidate, MAX_HTML_TAG_BYTES)?;
+            return Some(candidate);
+        }
+        start = candidate.checked_add(name_len)?.checked_add(2)?;
+    }
+    None
+}
+
+fn suppress_html_comments(html: &str) -> Option<String> {
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes
+            .get(cursor..cursor.checked_add(4)?)
+            .is_some_and(|marker| marker == b"<!--")
+        {
+            let end = html_comment_end(bytes, cursor)?;
+            let comment = html.get(cursor..end)?;
+            for ch in comment.chars().filter(|ch| *ch == '\n' || *ch == '\r') {
+                out.push(ch);
+            }
+            cursor = end;
+            continue;
+        }
+        let ch = html.get(cursor..)?.chars().next()?;
+        out.push(ch);
+        cursor = cursor.checked_add(ch.len_utf8())?;
+    }
+    Some(out)
+}
+
+fn parse_tag_name(tag: &str, global_start: usize) -> Option<(bool, bool, usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut offset = 1usize;
+    let closing = bytes.get(offset).copied() == Some(b'/');
+    if closing {
+        offset = offset.checked_add(1)?;
+    }
+    while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
+        offset = offset.checked_add(1)?;
+    }
+    let name_start_local = offset;
+    while bytes
+        .get(offset)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b':' | b'-' | b'_'))
+    {
+        offset = offset.checked_add(1)?;
+    }
+    if offset == name_start_local {
+        return None;
+    }
+    let self_closing = !closing && html_tag_is_self_closing(tag);
+    Some((
+        closing,
+        self_closing,
+        global_start.checked_add(name_start_local)?,
+        global_start.checked_add(offset)?,
+    ))
+}
+
+fn is_html_void_name(name: &[u8]) -> bool {
+    [
+        b"area".as_slice(),
+        b"base",
+        b"br",
+        b"col",
+        b"embed",
+        b"hr",
+        b"img",
+        b"input",
+        b"link",
+        b"meta",
+        b"param",
+        b"source",
+        b"track",
+        b"wbr",
+    ]
+    .iter()
+    .any(|void| name.eq_ignore_ascii_case(void))
+}
+
+fn div_style_is_hidden(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let mut cursor = 4usize;
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor = cursor.saturating_add(1);
+    }
+    while let Some(byte) = bytes.get(cursor).copied() {
+        if matches!(byte, b'>' | b'/') {
+            return false;
+        }
+        let name_start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(*byte, b'=' | b'>' | b'/'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let name = bytes.get(name_start..cursor).unwrap_or_default();
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor = cursor.saturating_add(1);
+        }
+        if bytes.get(cursor).copied() != Some(b'=') {
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor = cursor.saturating_add(1);
+        }
+        let value_start;
+        let value_end;
+        if let Some(quote @ (b'\'' | b'"')) = bytes.get(cursor).copied() {
+            cursor = cursor.saturating_add(1);
+            value_start = cursor;
+            while bytes.get(cursor).is_some_and(|byte| *byte != quote) {
+                cursor = cursor.saturating_add(1);
+            }
+            if bytes.get(cursor).copied() != Some(quote) {
+                return false;
+            }
+            value_end = cursor;
+            cursor = cursor.saturating_add(1);
+        } else {
+            value_start = cursor;
+            while bytes
+                .get(cursor)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
+            {
+                cursor = cursor.saturating_add(1);
+            }
+            value_end = cursor;
+        }
+        if name.eq_ignore_ascii_case(b"style") {
+            let Some(value) = tag.get(value_start..value_end) else {
+                return false;
+            };
+            return value.split(';').any(|declaration| {
+                let Some((property, value)) = declaration.split_once(':') else {
+                    return false;
+                };
+                property.trim().eq_ignore_ascii_case("display")
+                    && value.trim().eq_ignore_ascii_case("none")
+            });
+        }
+    }
+    false
+}
+
 fn filter6_structural_terms(terms: &[&str]) -> bool {
     terms.contains(&"employee") && terms.contains(&"development")
 }
@@ -621,6 +1064,58 @@ fn html_tag_is(tag: &str, name: &str, closing: bool) -> bool {
         .chars()
         .next()
         .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '/' || ch == '>')
+}
+
+fn html_tag_name_is_at(bytes: &[u8], start: usize, name: &[u8]) -> bool {
+    let Some(name_start) = start.checked_add(1) else {
+        return false;
+    };
+    if bytes.get(start).copied() != Some(b'<') {
+        return false;
+    }
+    let Some(name_end) = name_start.checked_add(name.len()) else {
+        return false;
+    };
+    bytes
+        .get(name_start..name_end)
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+        && bytes
+            .get(name_end)
+            .is_some_and(|next| next.is_ascii_whitespace() || matches!(*next, b'/' | b'>'))
+}
+
+fn find_html_tag_end(bytes: &[u8], start: usize, max_bytes: usize) -> Option<usize> {
+    let limit = start.checked_add(max_bytes)?.min(bytes.len());
+    let mut quote = None;
+    let mut cursor = start;
+    while cursor < limit {
+        let byte = *bytes.get(cursor)?;
+        if let Some(delimiter) = quote {
+            if byte == delimiter {
+                quote = None;
+            }
+        } else if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            return Some(cursor);
+        }
+        cursor = cursor.checked_add(1)?;
+    }
+    None
+}
+
+fn html_tag_is_self_closing(tag: &str) -> bool {
+    tag.strip_suffix('>')
+        .is_some_and(|body| body.trim_end().ends_with('/'))
+}
+
+fn html_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let content_start = start.checked_add(4)?;
+    let relative_end = bytes
+        .get(content_start..)?
+        .windows(3)
+        .position(|window| window == b"-->")?;
+    content_start.checked_add(relative_end)?.checked_add(3)
 }
 
 fn find_html_tag(html: &str, name: &str, closing: bool) -> Option<usize> {

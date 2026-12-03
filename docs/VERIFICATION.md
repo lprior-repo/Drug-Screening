@@ -90,7 +90,7 @@ This capture measured the SEC large-index and annual-amendment retrieval changes
 | Sponsor positions / issuers | 504 securities / 501 issuers; same dated sponsor roster |
 | Captured SEC filing inputs | 496 annual originals, 13 amendments, 492 proxies, 499 Company Facts payloads |
 | SEC submission history | 156 historical chunks, including all five formerly over-cap sources |
-| Qualification | 2,362/2,520 groups (93.73%); 401/504 holdings have all five groups (79.56%) |
+| Qualification before KIM tag-bound repair | 2,362/2,520 groups (93.73%); 401/504 holdings have all five groups (79.56%) |
 | Compared with final candidate on prior snapshot | 25 additional group passes; 0 pass-to-fail changes, all gains in BAC, C, GS, JPM and MS |
 | Annual source extraction | 1,958/2,016 (prior candidate 1,938/2,016) |
 | Proxy source extraction | 1,402/1,512 (prior candidate 1,387/1,512) |
@@ -103,7 +103,17 @@ The production CLI created run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b3
 | Artifact | Rows | SHA-256 |
 | --- | ---: | --- |
 | [Per-holding screen status](../evidence/live-recovery-2026-12-03/screen-status.csv) | 504 | `4256e62b97d5763ce5fbad74440f3a181a2c130ab1f9fbf2024317cbd25721e5` |
-| [Per-holding filing extraction outcomes](../evidence/live-recovery-2026-12-03/filing-qualification.csv) | 2,520 | `1efd79db402eb3c2e1e926c066d0166d489b59b5927e6fc8a1b4ba0c228940b5` |
+| [Per-holding filing extraction outcomes](../evidence/live-recovery-2026-12-03/filing-qualification.csv) | 2,520 | `d27252e0824aaa8e6d88b48023c08633961ba892a38eebc55a51bcf9e6579cf0` |
+
+### KIM oversized iXBRL metadata repair
+
+The archived KIM annual report (`0001193125-26-060760`, `kim-20251231.htm`, report period 2025-12-31) is 18,962,785 bytes and retains raw SHA-256 `d59015eb2530b0fdb6cc8ce0c8583e443f7e4b1aaa409491dc06fe1f8826f0be`. Its HTML contained three 21–22 KiB self-closing `ix:relationship` tags inside the hidden `ix:header` → `ix:resources` metadata structure. The existing 16 KiB HTML tag bound correctly rejected these tags, even though they contain reference attributes rather than filing prose.
+
+The extractor now preserves the original path verbatim whenever it succeeds. Only after the original parser returns the exact 16 KiB tag-limit error does a bounded validator consider recovery. It requires a single balanced `ix:header` directly inside the report's sole `display:none` wrapper, one direct `ix:resources` child, and at least one direct, self-closing `ix:relationship` tag from 16–32 KiB. It suppresses that complete hidden wrapper, plus comments in the fallback-only input, before rerunning the unchanged extractor. Malformed, duplicate, oversized, visible, nested, or otherwise ambiguous structures retain the original limit failure. The raw 32 MiB input cap, normalized-text cap, section and pack budgets, registry, terms, and denominator remain unchanged. A comparison to the same frozen filing with the hidden wrapper removed gave identical selected titles, excerpt text and section line ranges.
+
+On the unchanged recovery snapshot, the final qualification is **2,366/2,520 groups (93.89%)** and **402/504 holdings with all five groups (79.76%)**. Exactly four KIM groups changed from failure to pass: light Filters 1–3 (3 sections), deep Filters 1–2 (7), deep Filter 5 (8), and deep Filter 6 (7; annual and proxy sources). No other group's outcome changed. Annual extraction is 1,962/2,016; proxy remains 1,402/1,512. KIM's prior deep Filter 3 proxy group remains unchanged. This is technical excerpt extraction, not human-validated research. The 95% target is not met; remaining deep Filter 6 annual failures are 10 absent indexed sources and five no-section outcomes, while proxy failures are 14 absent indexed sources and 80 no-section outcomes. Other group gaps and missing FMP price, statement, membership and human-review evidence remain as reported above.
+
+The final CLI generated run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` against the same snapshot, under `unshare -Urn`. Run replay verified result SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`; snapshot replay returned the unchanged snapshot ID. No acquisition was repeated. Final release executable SHA-256 is `adbef570b7fe91a16967e820bfc9f662d8b8a0bc7a42fdeac916c06420ab78fb`, and final qualification JSON SHA-256 is `5e4be5953a9a4ac4162b1560b59835a63ec6cc8cc74bcca8f73025c5a56be73f`. The per-holding CSV above changes exactly four KIM rows; the screen-status CSV is unchanged.
 
 ### Evidence still needed
 
@@ -130,6 +140,6 @@ The Rust implementation review consulted `nasa-jpl-standards.md`, `latency-throu
 | `cargo fmt --all -- --check` | Passed on the final tree |
 | `cargo check --locked --all-targets` | Passed on the final tree |
 | `cargo clippy --locked --lib --bin screener -- -D warnings` | Passed on the final tree |
-| `cargo test --locked --all-targets` | 96 passed, 0 failed |
+| `cargo test --locked --all-targets` | 113 passed, 0 failed |
 
-The earlier `84 passed` nextest run and `5e75c384...` acceptance executable belong to the previous review revision and are retained in the repository history; they are not final-revision claims.
+The earlier `84 passed` nextest run and `5e75c384...` acceptance executable belong to the previous review revision and are retained in the repository history; they are not final-revision claims. The KIM repair release also passed the full locked test suite (113 tests), formatting, and strict library/binary Clippy. Its network-isolated qualification and run replay used the executable whose hash is recorded above.
