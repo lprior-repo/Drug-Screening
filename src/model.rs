@@ -31,6 +31,7 @@ pub enum Dataset {
     IgYield,
     Cpi,
     SecSubmissions,
+    SecTickerMap,
     SecCompanyFacts,
     SecSubmissionHistory,
     ShareBasisMetadata,
@@ -132,6 +133,8 @@ pub struct AnnualRecord {
 pub struct Issuer {
     pub id: String,
     pub cik: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cik_provenance: Option<Provenance>,
     pub name: String,
     pub sector: Option<String>,
     pub industry: Option<String>,

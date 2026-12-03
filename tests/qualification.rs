@@ -222,6 +222,7 @@ fn reference_reconciliation_uses_only_attested_sec_accession() -> TestResult {
     let issuer = Issuer {
         id: "issuer-2".into(),
         cik: Some("0000000002".into()),
+        cik_provenance: None,
         name: "Reference Test".into(),
         sector: None,
         industry: None,

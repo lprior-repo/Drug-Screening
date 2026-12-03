@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
-use crate::model::{Dataset, Issuer, MAX_ISSUERS, MAX_SECURITIES, Observation, Security};
+use crate::model::{
+    Dataset, Issuer, MAX_ISSUERS, MAX_SECURITIES, Observation, Provenance, Security,
+};
 
 use super::collect::Collector;
 use super::fmp::{self, Member, Profile};
 use super::fmp_request;
 use super::parse::add_gap;
-use super::transport::Provider;
+use super::sec;
+use super::transport::{Provider, Request, Service};
 
 pub(super) struct IssuerWork {
     pub issuer: Issuer,
@@ -23,6 +26,88 @@ pub(super) struct SecurityWork {
 pub(super) struct Entities {
     pub issuers: BTreeMap<String, IssuerWork>,
     pub securities: Vec<SecurityWork>,
+}
+
+pub(super) fn resolve_missing_ciks(
+    members: &mut [Member],
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<()> {
+    if !members.iter().any(|member| member.cik.is_none())
+        || (provider.synthetic() && !provider.fixture_has(&Dataset::SecTickerMap))
+    {
+        return Ok(());
+    }
+    let request = Request {
+        dataset: Dataset::SecTickerMap,
+        subject: None,
+        service: Service::Sec,
+        endpoint: "files/company_tickers.json".into(),
+        query: Vec::new(),
+    };
+    let Some(index) = collector.fetch(provider, &request)? else {
+        return Ok(());
+    };
+    let (map, reference) = {
+        let payload = collector.payload(index)?;
+        match sec::ticker_map(payload) {
+            Ok(map) => (map, payload.reference.clone()),
+            Err(error) => {
+                collector.parse_gap(&request, &error)?;
+                return Ok(());
+            }
+        }
+    };
+    for member in members {
+        match sec::resolve_ticker(&map, &member.ticker) {
+            sec::TickerResolution::Found {
+                cik,
+                source_symbol,
+                source_index,
+            } => {
+                if member.cik.as_ref().is_some_and(|known| known != &cik) {
+                    member.cik = None;
+                    member.cik_provenance = None;
+                    member.cik_conflict = true;
+                    continue;
+                }
+                member.cik = Some(cik);
+                member.cik_provenance = Some(Provenance {
+                    payload_hash: reference.hash.clone(),
+                    source: reference.source.clone(),
+                    location: format!("/{source_index}/cik_str"),
+                    fiscal_period: None,
+                    unit: "SEC CIK".into(),
+                    retrieved_at: reference.retrieved_at.clone(),
+                    transformations: if source_symbol == member.ticker {
+                        vec!["exact SEC ticker match".into()]
+                    } else {
+                        vec![format!(
+                            "SEC class punctuation match: {} to {source_symbol}",
+                            member.ticker
+                        )]
+                    },
+                });
+            }
+            sec::TickerResolution::Ambiguous => {
+                if member.cik.is_some() {
+                    member.cik = None;
+                    member.cik_provenance = None;
+                    member.cik_conflict = true;
+                } else {
+                    add_gap(
+                        &mut collector.gaps,
+                        Some(&member.ticker),
+                        Dataset::SecTickerMap,
+                        "sec_ticker_ambiguous",
+                        "SEC ticker map contains multiple possible class or CIK matches; issuer identity remains unresolved",
+                    )?;
+                }
+            }
+            sec::TickerResolution::Missing => {}
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn collect(
@@ -108,19 +193,35 @@ fn identify(
     collector: &mut Collector,
 ) -> Result<Issuer> {
     let profile_cik = profile.and_then(|profile| profile.cik.clone());
-    let cik = match (&member.cik, profile_cik) {
-        (Some(member_cik), Some(profile_cik)) if member_cik != &profile_cik => {
-            add_gap(
-                &mut collector.gaps,
-                Some(&member.ticker),
-                Dataset::Profile,
-                "issuer_identity_conflict",
-                "constituents and profile CIK disagree; security receives a provisional identity",
-            )?;
-            None
+    let cik = if member.cik_conflict {
+        add_gap(
+            &mut collector.gaps,
+            Some(&member.ticker),
+            Dataset::Profile,
+            "issuer_identity_conflict",
+            "constituent and official SEC ticker map CIKs disagree; issuer identity remains unresolved",
+        )?;
+        None
+    } else {
+        match (&member.cik, profile_cik) {
+            (Some(member_cik), Some(profile_cik)) if member_cik != &profile_cik => {
+                add_gap(
+                    &mut collector.gaps,
+                    Some(&member.ticker),
+                    Dataset::Profile,
+                    "issuer_identity_conflict",
+                    "constituents and profile CIK disagree; security receives a provisional identity",
+                )?;
+                None
+            }
+            (Some(cik), _) => Some(cik.clone()),
+            (None, profile_cik) => profile_cik,
         }
-        (Some(cik), _) => Some(cik.clone()),
-        (None, profile_cik) => profile_cik,
+    };
+    let cik_provenance = if cik.as_ref() == member.cik.as_ref() {
+        member.cik_provenance.clone()
+    } else {
+        None
     };
     let id = cik.as_ref().map_or_else(
         || format!("provisional:{}", member.ticker),
@@ -152,6 +253,7 @@ fn identify(
     Ok(Issuer {
         id,
         cik,
+        cik_provenance,
         name,
         sector,
         industry,

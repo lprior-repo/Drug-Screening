@@ -158,6 +158,7 @@ fn draft() -> Result<SnapshotDraft> {
     let issuers = vec![Issuer {
         id: ISSUER.into(),
         cik: Some("0000000001".into()),
+        cik_provenance: None,
         name: "Synthetic dual-class issuer".into(),
         sector: Some("Industrials".into()),
         industry: Some("Test fixtures".into()),
@@ -417,6 +418,7 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
     original.snapshot.issuers.push(Issuer {
         id: "cik:0000000002".into(),
         cik: Some("0000000002".into()),
+        cik_provenance: None,
         name: "Second synthetic issuer".into(),
         sector: None,
         industry: None,

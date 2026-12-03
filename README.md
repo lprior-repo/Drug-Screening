@@ -45,6 +45,8 @@ Set `FMP_API_KEY`, `FRED_API_KEY` and `SEC_USER_AGENT` in the execution environm
 screener --store data/live refresh --as-of YYYY-MM-DD --etf-holdings holdings.csv
 ```
 
+When a holding lacks a CIK, refresh can look up its ticker in the SEC’s public company directory and retain the source record. A directory match identifies an issuer for EDGAR filing retrieval. Index membership still requires the dated FMP and sponsor cross-check. An HTTP 429 pauses requests to the affected provider and records skipped inputs while the other providers continue.
+
 Raw receipt failures, missing fields and conflicts stay in the snapshot. The issuer owns the statements. A listing owns its price, share basis, trigger and status. `--share-basis` accepts dated evidence for split assumptions and economic claims. The object below illustrates the input shape with an invented issuer.
 
 ```json

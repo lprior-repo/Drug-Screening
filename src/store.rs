@@ -1146,6 +1146,33 @@ fn validate_issuer_identity(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> 
             }
         }
     }
+    if let Some(provenance) = &issuer.cik_provenance {
+        validate_provenance(provenance)?;
+        if issuer.cik.is_none() {
+            return Err(Error::Integrity(
+                "CIK provenance is present without a verified CIK".into(),
+            ));
+        }
+        let payloads = payload_group(&snapshot.payloads, &provenance.payload_hash)?;
+        let attributed = payloads.iter().any(|payload| {
+            payload.dataset == Dataset::SecTickerMap
+                && payload.subject.is_none()
+                && payload.source == provenance.source
+                && payload.retrieved_at == provenance.retrieved_at
+                && snapshot.attempts.iter().any(|attempt| {
+                    attempt.dataset == Dataset::SecTickerMap
+                        && attempt.subject.is_none()
+                        && attempt.state == AttemptState::Success
+                        && attempt.payload_hash.as_deref() == Some(payload.hash.as_str())
+                        && attempt.source == payload.source
+                })
+        });
+        if !attributed {
+            return Err(Error::Integrity(
+                "CIK provenance has no successful SEC ticker-map payload".into(),
+            ));
+        }
+    }
     Ok(())
 }
 

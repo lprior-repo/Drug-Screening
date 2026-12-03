@@ -47,7 +47,7 @@ pub fn reconcile_companyfacts(
     as_of: &str,
     tolerance: Decimal,
 ) -> Result<ReconciliationReport> {
-    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, None)
+    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, None, None)
 }
 
 /// Reconcile only CompanyFacts rows attributed to the indexed filing accession.
@@ -61,7 +61,37 @@ pub fn reconcile_companyfacts_for_accession(
     if accession.trim().is_empty() {
         return Err(Error::Invalid("filing accession must not be empty".into()));
     }
-    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, Some(accession))
+    reconcile_companyfacts_for_accession_inner(
+        issuer,
+        payload,
+        as_of,
+        tolerance,
+        Some(accession),
+        None,
+    )
+}
+
+/// Reconcile an indexed filing accession against its explicitly attested fiscal period.
+pub(crate) fn reconcile_companyfacts_for_accession_period(
+    issuer: &Issuer,
+    payload: &[u8],
+    as_of: &str,
+    tolerance: Decimal,
+    accession: &str,
+    period_end: &str,
+) -> Result<ReconciliationReport> {
+    if accession.trim().is_empty() {
+        return Err(Error::Invalid("filing accession must not be empty".into()));
+    }
+    validate_date(period_end)?;
+    reconcile_companyfacts_for_accession_inner(
+        issuer,
+        payload,
+        as_of,
+        tolerance,
+        Some(accession),
+        Some(period_end),
+    )
 }
 
 fn reconcile_companyfacts_for_accession_inner(
@@ -70,6 +100,7 @@ fn reconcile_companyfacts_for_accession_inner(
     as_of: &str,
     tolerance: Decimal,
     accession: Option<&str>,
+    period_end: Option<&str>,
 ) -> Result<ReconciliationReport> {
     validate_date(as_of)?;
     if tolerance < Decimal::ZERO || tolerance > Decimal::ONE {
@@ -97,7 +128,10 @@ fn reconcile_companyfacts_for_accession_inner(
     let latest = issuer
         .annuals
         .iter()
-        .filter(|annual| annual.period_end.as_str() <= as_of)
+        .filter(|annual| {
+            annual.period_end.as_str() <= as_of
+                && period_end.is_none_or(|period| annual.period_end == period)
+        })
         .max_by(|left, right| {
             (&left.period_end, left.fiscal_year).cmp(&(&right.period_end, right.fiscal_year))
         });
@@ -105,7 +139,11 @@ fn reconcile_companyfacts_for_accession_inner(
         return Ok(ReconciliationReport {
             fiscal_year: None,
             period_end: None,
-            findings: missing_all("issuer has no annual record at or before as_of"),
+            findings: missing_all(if period_end.is_some() {
+                "issuer has no annual record for the attested period"
+            } else {
+                "issuer has no annual record at or before as_of"
+            }),
         });
     };
     let Some(us_gaap) = us_gaap else {
@@ -418,4 +456,76 @@ fn compare(
 
 fn abs_decimal(value: Decimal) -> Option<Decimal> {
     Some(value.abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rust_decimal::Decimal;
+
+    use super::{ReconciliationStatus, reconcile_companyfacts_for_accession_period};
+    use crate::model::{AnnualRecord, Issuer, Observation, Provenance};
+
+    fn annual(fiscal_year: i32, period_end: &str, amount: i64) -> AnnualRecord {
+        AnnualRecord {
+            fiscal_year,
+            period_end: period_end.into(),
+            currency: "USD".into(),
+            fields: BTreeMap::from([(
+                "revenue".into(),
+                Observation::Value {
+                    amount: Decimal::from(amount),
+                    provenance: Provenance {
+                        payload_hash: "a".repeat(64),
+                        source: "feed".into(),
+                        location: "annual/revenue".into(),
+                        fiscal_period: Some(period_end.into()),
+                        unit: "USD".into(),
+                        retrieved_at: "2026-12-03T00:00:00Z".into(),
+                        transformations: Vec::new(),
+                    },
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn attested_older_accession_is_reconciled_to_its_period() {
+        let issuer = Issuer {
+            id: "issuer-2".into(),
+            cik: Some("0000000002".into()),
+            cik_provenance: None,
+            name: "Reference Test".into(),
+            sector: None,
+            industry: None,
+            annuals: vec![
+                annual(2025, "2025-12-31", 150),
+                annual(2026, "2026-12-31", 250),
+            ],
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let facts = br#"{"cik":2,"facts":{"us-gaap":{"RevenueFromContractWithCustomerExcludingAssessedTax":{"units":{"USD":[{"end":"2025-12-31","val":150,"accn":"older-accession","fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15","start":"2025-01-01"},{"end":"2026-12-31","val":250,"accn":"latest-accession","fy":2026,"fp":"FY","form":"10-K","filed":"2027-02-15","start":"2026-01-01"}]}}}}}"#;
+        let report = reconcile_companyfacts_for_accession_period(
+            &issuer,
+            facts,
+            "2027-03-01",
+            Decimal::new(1, 2),
+            "older-accession",
+            "2025-12-31",
+        );
+        assert!(report.is_ok());
+        if let Ok(report) = report {
+            assert_eq!(report.period_end.as_deref(), Some("2025-12-31"));
+            assert!(report.findings.iter().any(|finding| {
+                finding.field == "revenue"
+                    && finding.status
+                        == ReconciliationStatus::Checked {
+                            feed: Decimal::from(150),
+                            filing: Decimal::from(150),
+                        }
+            }));
+        }
+    }
 }

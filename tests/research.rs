@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use screener::research::{
     Answer, AnswerFile, Assessment, CertaintyTier, Confidence, EvidencePack, EvidenceSection,
     FilterAnswer, PackAssemblyInput, PackContent, PackIdentity, QuestionRegistry, Verdict,
-    extract_html_sections, verify_answers,
+    extract_html_sections, extract_sections, verify_answers,
 };
 
 #[test]
@@ -58,6 +58,32 @@ fn extraction_is_deterministic_and_empty_is_reported() {
     assert_eq!(first.as_ref().ok(), second.as_ref().ok());
     assert!(first.is_ok());
     assert!(extract_html_sections(html, &["unmatched"], 4096).is_err());
+}
+
+#[test]
+fn extraction_requires_body_text_and_bounds_reported_line_range() {
+    assert!(
+        extract_sections(
+            "# Risk Factors\n# Properties\nOffice space.\n",
+            &["risk"],
+            4096
+        )
+        .is_err()
+    );
+
+    let sections = extract_sections(
+        "# Risk Factors\nbody\nmore body\n# Properties\nOffice space.\n",
+        &["risk"],
+        20,
+    );
+    assert!(sections.is_ok());
+    if let Ok(sections) = sections {
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].start_line, 1);
+        assert_eq!(sections[0].end_line, 2);
+        assert!(sections[0].text.contains("body"));
+        assert!(!sections[0].text.contains("more body"));
+    }
 }
 
 #[test]

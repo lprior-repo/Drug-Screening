@@ -5,7 +5,7 @@
 //! SEC identity, request rate, and archive paths:
 //! <https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data>.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -20,8 +20,11 @@ use crate::policy::Policy;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
 const BUFFER_BYTES: usize = 8192;
+const DEFAULT_429_COOLDOWN: Duration = Duration::from_secs(60);
+const MIN_429_COOLDOWN: Duration = Duration::from_secs(1);
+const MAX_429_COOLDOWN: Duration = Duration::from_secs(900);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Service {
     Fmp,
     Fred,
@@ -134,9 +137,12 @@ pub(super) enum Delivery {
     NotConfigured {
         detail: String,
     },
+    Throttled {
+        detail: String,
+    },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Retry {
     Stop,
     Allowed,
@@ -372,6 +378,7 @@ pub(super) struct LiveProvider {
     sec_spacing: Duration,
     last_feed: Option<Instant>,
     last_sec: Option<Instant>,
+    cooldowns: BTreeMap<Service, Option<Instant>>,
 }
 
 impl LiveProvider {
@@ -395,10 +402,28 @@ impl LiveProvider {
             sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
             last_feed: None,
             last_sec: None,
+            cooldowns: BTreeMap::new(),
         }
     }
 
     fn fetch(&mut self, request: &Request) -> Result<Delivery> {
+        if let Some(cooldown) = self.cooldowns.get(&request.service).copied() {
+            let detail = match cooldown {
+                None => Some("provider disabled for the remainder of this refresh after an unrepresentable Retry-After".into()),
+                Some(until) => until
+                    .checked_duration_since(Instant::now())
+                    .filter(|duration| !duration.is_zero())
+                    .map(|remaining| {
+                        let seconds = remaining
+                            .as_secs()
+                            .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                        format!("provider cooldown active; request skipped for at least {seconds} seconds")
+                    }),
+            };
+            if let Some(detail) = detail {
+                return Ok(Delivery::Throttled { detail });
+            }
+        }
         if self.credentials.get(request.service).is_none() {
             let name = match request.service {
                 Service::Fmp => "FMP_API_KEY",
@@ -418,15 +443,41 @@ impl LiveProvider {
         match response {
             Ok(mut response) => {
                 let status = response.status().as_u16();
+                let cooldown = if status == 429 {
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok());
+                    let cooldown =
+                        cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
+                    let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
+                    self.cooldowns.insert(request.service, until);
+                    Some(cooldown)
+                } else {
+                    None
+                };
                 let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
-                classify_body(
+                let mut delivery = classify_body(
                     read,
                     &timestamp,
                     status,
                     Retry::Allowed,
                     self.credentials.get(request.service),
                     true,
-                )
+                )?;
+                if let (Some(cooldown), Delivery::Failed { detail, .. }) = (cooldown, &mut delivery)
+                {
+                    *detail = cooldown.map_or_else(
+                        || format!("{detail}; provider disabled for the remainder of this refresh"),
+                        |duration| {
+                            format!(
+                                "{detail}; provider cooldown set to {} seconds",
+                                duration.as_secs()
+                            )
+                        },
+                    );
+                }
+                Ok(delivery)
             }
             Err(_) => Ok(Delivery::Failed {
                 body: None,
@@ -504,7 +555,9 @@ fn classify_body(
 ) -> Result<Delivery> {
     validate_timestamp(timestamp)?;
     if !(200..=299).contains(&status) {
-        let code = if matches!(status, 401..=403) {
+        let code = if status == 429 {
+            "rate_limited"
+        } else if matches!(status, 401..=403) {
             "entitlement_or_auth"
         } else {
             "http_status"
@@ -525,7 +578,9 @@ fn classify_body(
             } else {
                 format!("HTTP {status}; fixture response body retained")
             },
-            retry: if status == 429 || status >= 500 {
+            retry: if status == 429 {
+                Retry::Stop
+            } else if status >= 500 {
                 retry
             } else {
                 Retry::Stop
@@ -578,9 +633,46 @@ fn classify_body(
     }
 }
 
+fn cooldown_from_retry_after(
+    retry_after: Option<&str>,
+    now: time::OffsetDateTime,
+) -> Option<Duration> {
+    let Some(value) = retry_after.map(str::trim) else {
+        return Some(DEFAULT_429_COOLDOWN);
+    };
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match value.parse::<u64>() {
+            Ok(seconds) if seconds <= MAX_429_COOLDOWN.as_secs() => {
+                Some(Duration::from_secs(seconds.max(MIN_429_COOLDOWN.as_secs())))
+            }
+            Ok(_) | Err(_) => None,
+        };
+    }
+    let Some(retry_at) =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()
+    else {
+        return Some(DEFAULT_429_COOLDOWN);
+    };
+    let seconds = retry_at
+        .unix_timestamp()
+        .checked_sub(now.unix_timestamp())?;
+    if seconds <= 0 {
+        return Some(MIN_429_COOLDOWN);
+    }
+    u64::try_from(seconds)
+        .ok()
+        .filter(|seconds| *seconds <= MAX_429_COOLDOWN.as_secs())
+        .map(Duration::from_secs)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Delivery, ReadBody, ReadState, Retry, classify_body};
+    use std::time::Duration;
+
+    use super::{
+        DEFAULT_429_COOLDOWN, Delivery, ReadBody, ReadState, Retry, classify_body,
+        cooldown_from_retry_after,
+    };
 
     const TIME: &str = "2026-12-03T00:00:00Z";
 
@@ -613,6 +705,63 @@ mod tests {
             }
             _ => return Err("live error response was not suppressed".into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rate_limit_stops_immediate_retries_and_discards_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"quota details"),
+            TIME,
+            429,
+            Retry::Allowed,
+            Some("key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None,
+                code,
+                retry,
+                ..
+            } => {
+                assert_eq!(code, "rate_limited");
+                assert_eq!(retry, Retry::Stop);
+            }
+            _ => return Err("429 response was not suppressed and stopped".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_is_bounded_and_defaults_conservatively() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now =
+            time::OffsetDateTime::parse(TIME, &time::format_description::well_known::Rfc3339)?;
+        assert_eq!(
+            cooldown_from_retry_after(Some("45"), now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            cooldown_from_retry_after(None, now),
+            Some(DEFAULT_429_COOLDOWN)
+        );
+        assert_eq!(
+            cooldown_from_retry_after(Some(" "), now),
+            Some(DEFAULT_429_COOLDOWN)
+        );
+        assert_eq!(cooldown_from_retry_after(Some("86400"), now), None);
+        let retry_at = (now + Duration::from_secs(90))
+            .format(&time::format_description::well_known::Rfc2822)?;
+        assert_eq!(
+            cooldown_from_retry_after(Some(&retry_at), now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            cooldown_from_retry_after(Some("Thu, 3 Dec 2026 00:01:30 GMT"), now),
+            Some(Duration::from_secs(90))
+        );
         Ok(())
     }
 

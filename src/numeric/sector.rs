@@ -403,6 +403,7 @@ mod tests {
         let issuer = Issuer {
             id: "cik:0000000001".into(),
             cik: Some("0000000001".into()),
+            cik_provenance: None,
             name: "Synthetic sector issuer".into(),
             sector: Some("Financials".into()),
             industry: Some(industry.into()),

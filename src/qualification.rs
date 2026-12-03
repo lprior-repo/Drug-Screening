@@ -17,7 +17,7 @@ use crate::{
     },
     policy::Policy,
     research::{EvidencePack, MAX_EXCERPT_BYTES, PackAssemblyInput, QuestionRegistry},
-    sources::{ReconciliationStatus, reconcile_companyfacts_for_accession},
+    sources::{ReconciliationStatus, reconcile_companyfacts_for_accession_period},
     store::Store,
 };
 
@@ -802,12 +802,13 @@ fn check_references(
             continue;
         };
         let payload = store.payload_bytes(&source.hash)?;
-        let reconciliation = reconcile_companyfacts_for_accession(
+        let reconciliation = reconcile_companyfacts_for_accession_period(
             issuer,
             &payload,
             &data.as_of,
             tolerance,
             &entry.accession,
+            &entry.period_end,
         )?;
         let annual = issuer
             .annuals

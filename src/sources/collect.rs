@@ -78,6 +78,17 @@ impl<'a> Collector<'a> {
                     )?;
                     return Ok(None);
                 }
+                Delivery::Throttled { detail } => {
+                    self.attempt(request, &source, AttemptState::Failed, None, detail.clone())?;
+                    add_gap(
+                        &mut self.gaps,
+                        request.subject.as_deref(),
+                        request.dataset.clone(),
+                        "provider_throttled",
+                        detail,
+                    )?;
+                    return Ok(None);
+                }
                 Delivery::Failed {
                     body,
                     code,

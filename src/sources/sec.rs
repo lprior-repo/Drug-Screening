@@ -5,6 +5,8 @@
 //! Primary documents: <https://www.sec.gov/Archives/edgar/data/{cik}/{accession_without_dashes}/{primaryDocument}>,
 //! documented at <https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data>.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::error::{Error, Result};
@@ -15,6 +17,82 @@ use super::transport::{Request, Service};
 
 const MAX_RECENT_FILINGS: usize = 5_000;
 const MAX_HISTORY_FILES: usize = 1_000;
+const MAX_TICKER_ROWS: usize = 20_000;
+
+pub(super) struct TickerMap {
+    symbols: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+pub(super) enum TickerResolution {
+    Missing,
+    Found {
+        cik: String,
+        source_symbol: String,
+        source_index: String,
+    },
+    Ambiguous,
+}
+
+pub(super) fn ticker_map(payload: &RawPayload) -> Result<TickerMap> {
+    let value = parse::json(payload)?;
+    let rows = value
+        .as_object()
+        .ok_or_else(|| Error::Source("SEC ticker map must be an indexed object".into()))?;
+    if rows.is_empty() || rows.len() > MAX_TICKER_ROWS {
+        return Err(Error::Limit("SEC ticker map row count".into()));
+    }
+    let mut symbols = BTreeMap::new();
+    for (index, row) in rows {
+        let parsed_index = index
+            .parse::<usize>()
+            .map_err(|_| Error::Source("SEC ticker map has a nonnumeric row index".into()))?;
+        if parsed_index >= MAX_TICKER_ROWS {
+            return Err(Error::Limit("SEC ticker map row index".into()));
+        }
+        let ticker = parse::ticker(&parse::required_string(row, "ticker")?)?;
+        let cik = parse::cik(row.get("cik_str"))
+            .ok_or_else(|| Error::Source("SEC ticker map has an invalid CIK".into()))?;
+        parse::required_string(row, "title")?;
+        symbols
+            .entry(canonical_ticker(&ticker))
+            .or_insert_with(BTreeMap::<String, BTreeMap<String, String>>::new)
+            .entry(ticker)
+            .or_insert_with(BTreeMap::new)
+            .entry(cik)
+            .or_insert_with(|| index.clone());
+    }
+    Ok(TickerMap { symbols })
+}
+
+pub(super) fn resolve_ticker(map: &TickerMap, ticker: &str) -> TickerResolution {
+    let Some(symbols) = map.symbols.get(&canonical_ticker(ticker)) else {
+        return TickerResolution::Missing;
+    };
+    let candidate = symbols.get_key_value(ticker).or_else(|| {
+        (symbols.len() == 1)
+            .then(|| symbols.iter().next())
+            .flatten()
+    });
+    let Some((source_symbol, ciks)) = candidate else {
+        return TickerResolution::Ambiguous;
+    };
+    if ciks.len() != 1 {
+        return TickerResolution::Ambiguous;
+    }
+    ciks.iter()
+        .next()
+        .map_or(TickerResolution::Missing, |(cik, index)| {
+            TickerResolution::Found {
+                cik: cik.clone(),
+                source_symbol: source_symbol.clone(),
+                source_index: index.clone(),
+            }
+        })
+}
+
+fn canonical_ticker(ticker: &str) -> String {
+    ticker.replace('.', "-")
+}
 
 pub(super) struct Document {
     accession: String,
@@ -444,4 +522,45 @@ fn validate_document(accession: &str, document: &str) -> Result<()> {
         return Err(Error::Source("invalid SEC primary document name".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ticker_map_tests {
+    use crate::model::{Dataset, RawPayload};
+
+    use super::{TickerResolution, resolve_ticker, ticker_map};
+
+    #[test]
+    fn class_punctuation_maps_only_through_a_unique_sec_symbol() {
+        let bytes = br#"{"0":{"cik_str":1067983,"ticker":"BRK-B","title":"Berkshire Hathaway Inc."},"1":{"cik_str":1234567,"ticker":"DUP","title":"One"},"2":{"cik_str":7654321,"ticker":"DUP","title":"Two"}}"#;
+        let payload = RawPayload::new(
+            "sec/files/company_tickers.json",
+            Dataset::SecTickerMap,
+            None,
+            "2026-12-03T00:00:00Z",
+            bytes.to_vec(),
+        );
+        assert!(payload.is_ok());
+        let Some(payload) = payload.ok() else {
+            return;
+        };
+        let map = ticker_map(&payload);
+        assert!(map.is_ok());
+        let Some(map) = map.ok() else {
+            return;
+        };
+        assert!(matches!(
+            resolve_ticker(&map, "BRK.B"),
+            TickerResolution::Found { cik, source_symbol, source_index }
+                if cik == "0001067983" && source_symbol == "BRK-B" && source_index == "0"
+        ));
+        assert!(matches!(
+            resolve_ticker(&map, "DUP"),
+            TickerResolution::Ambiguous
+        ));
+        assert!(matches!(
+            resolve_ticker(&map, "NONE"),
+            TickerResolution::Missing
+        ));
+    }
 }

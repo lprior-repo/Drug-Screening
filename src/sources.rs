@@ -29,6 +29,7 @@ use collect::Collector;
 use parse::add_gap;
 use transport::{Provider, ReadState, Request, Service, read_bounded};
 
+pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
     reconcile_companyfacts_for_accession,
@@ -270,7 +271,9 @@ fn acquire(
     collector: &mut Collector,
 ) -> Result<Snapshot> {
     let membership = universe::collect(options, provider, collector)?;
-    let mut entities = entities::collect(membership.members, provider, collector)?;
+    let mut members = membership.members;
+    entities::resolve_missing_ciks(&mut members, provider, collector)?;
+    let mut entities = entities::collect(members, provider, collector)?;
     enrich::entities(options, policy, provider, collector, &mut entities)?;
     let mut macro_series = enrich::macro_series(options, policy, provider, collector)?;
     add_gap(

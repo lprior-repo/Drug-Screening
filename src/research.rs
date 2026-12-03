@@ -307,24 +307,28 @@ pub fn extract_sections(
             .map(|v| v.0)
             .unwrap_or(lines.len());
         let mut content = String::new();
+        let mut included_lines = 0usize;
+        let mut has_body = false;
         let remaining = max_bytes.saturating_sub(total_bytes);
         if remaining == 0 {
             break;
         }
-        for line in lines.iter().take(end).skip(*start) {
+        for (line_index, line) in lines.iter().take(end).skip(*start).enumerate() {
             let needed = line.len().saturating_add(1);
             if content.len().saturating_add(needed) > remaining {
                 break;
             }
             content.push_str(line);
             content.push('\n');
+            included_lines = included_lines.saturating_add(1);
+            has_body |= line_index > 0 && !line.trim().is_empty();
         }
-        if !content.trim().is_empty() {
+        if has_body && !content.trim().is_empty() {
             total_bytes = total_bytes.saturating_add(content.len());
             out.push(EvidenceSection {
                 title: title.clone(),
                 start_line: start.saturating_add(1),
-                end_line: end,
+                end_line: start.saturating_add(included_lines),
                 source: "annual_report".into(),
                 source_reference: String::new(),
                 text: content,

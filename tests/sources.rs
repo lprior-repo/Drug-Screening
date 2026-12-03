@@ -385,6 +385,147 @@ fn membership_cross_check_disagreement_lists_both_directions() -> TestResult {
 }
 
 #[test]
+fn partially_dated_holdings_cannot_establish_the_effective_date() -> TestResult {
+    let fixture = isolated_fixture()?;
+    edit_json(&fixture.path().join("manifest.json"), |manifest| {
+        if let Some(payloads) = manifest["payloads"].as_array_mut() {
+            payloads.retain(|entry| entry["dataset"] != "constituents");
+        }
+    })?;
+    fs::write(
+        fixture.path().join("etf/holdings.csv"),
+        b"ticker,name,as_of\nETFONLY,Synthetic ETF Only One,2026-12-02\nETFSECOND,Synthetic ETF Only Two,\n",
+    )?;
+    let draft = draft_from(fixture.path())?;
+    assert!(!draft.snapshot.universe.membership_complete);
+    assert_eq!(draft.snapshot.securities.len(), 2);
+    assert!(
+        draft
+            .snapshot
+            .securities
+            .iter()
+            .any(|security| security.ticker == "ETFONLY")
+    );
+    assert!(
+        draft
+            .snapshot
+            .securities
+            .iter()
+            .any(|security| security.ticker == "ETFSECOND")
+    );
+    assert!(draft.snapshot.gaps.iter().any(|gap| {
+        gap.dataset == Dataset::EtfHoldings && gap.code == "holdings_effective_date_unverified"
+    }));
+    assert!(
+        !draft
+            .snapshot
+            .universe
+            .cross_check
+            .contains("dated ETF ticker sets match")
+    );
+    Ok(())
+}
+
+#[test]
+fn official_sec_ticker_map_resolves_only_unconflicted_ciks_with_provenance() -> TestResult {
+    let fixture = isolated_fixture()?;
+    edit_json(&fixture.path().join("fmp/constituents.json"), |rows| {
+        if let Some(rows) = rows.as_array_mut() {
+            for row in rows {
+                match row.get("symbol").and_then(Value::as_str) {
+                    Some("SHORT") => row["cik"] = Value::Null,
+                    Some("FULL") => row["cik"] = Value::String("0000000002".into()),
+                    _ => {}
+                }
+            }
+        }
+    })?;
+    fs::create_dir_all(fixture.path().join("sec"))?;
+    let ticker_bytes = br#"{"0":{"cik_str":1,"ticker":"SYN-A","title":"Synthetic Dual Class Industries"},"1":{"cik_str":1,"ticker":"SYN-B","title":"Synthetic Dual Class Industries"},"2":{"cik_str":9,"ticker":"FULL","title":"Synthetic Complete Industrial"},"3":{"cik_str":3,"ticker":"SHORT","title":"Synthetic Short History Labs"}}"#;
+    fs::write(
+        fixture.path().join("sec/company_tickers.json"),
+        ticker_bytes,
+    )?;
+    edit_json(&fixture.path().join("manifest.json"), |manifest| {
+        if let Some(payloads) = manifest.get_mut("payloads").and_then(Value::as_array_mut) {
+            payloads.push(serde_json::json!({
+                "source": "sec",
+                "dataset": "sec_ticker_map",
+                "subject": null,
+                "path": "sec/company_tickers.json",
+                "retrieved_at": "2026-12-03T00:00:00Z",
+                "status": 200,
+                "endpoint": "files/company_tickers.json"
+            }));
+        }
+    })?;
+
+    let mut draft = draft_from(fixture.path())?;
+    let short = draft
+        .snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "SHORT")
+        .ok_or("SHORT security missing")?;
+    assert_eq!(short.issuer_id, "cik:0000000003");
+    let short_issuer = draft
+        .snapshot
+        .issuers
+        .iter()
+        .find(|issuer| issuer.id == short.issuer_id)
+        .ok_or("resolved SHORT issuer missing")?;
+    let provenance = short_issuer
+        .cik_provenance
+        .as_ref()
+        .ok_or("resolved CIK has no provenance")?;
+    assert_eq!(provenance.location, "/3/cik_str");
+    assert_eq!(provenance.unit, "SEC CIK");
+    assert!(draft.snapshot.payloads.iter().any(|payload| {
+        payload.dataset == Dataset::SecTickerMap
+            && payload.hash == provenance.payload_hash
+            && payload.source == provenance.source
+    }));
+
+    let full = draft
+        .snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security missing")?;
+    assert_eq!(full.issuer_id, "provisional:FULL");
+    assert!(draft.snapshot.gaps.iter().any(|gap| {
+        gap.subject.as_deref() == Some("FULL") && gap.code == "issuer_identity_conflict"
+    }));
+    assert!(!draft.snapshot.universe.membership_complete);
+    let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+    let (_, policy_bytes) = policy::load(&policy_path)?;
+    let policy_payload = RawPayload::new(
+        "local:policy.toml",
+        Dataset::Policy,
+        None,
+        "2026-12-03T00:00:00Z",
+        policy_bytes,
+    )?;
+    draft
+        .snapshot
+        .payloads
+        .push(policy_payload.reference.clone());
+    draft.snapshot.attempts.push(FetchAttempt {
+        source: policy_payload.reference.source.clone(),
+        dataset: Dataset::Policy,
+        subject: None,
+        state: AttemptState::Success,
+        payload_hash: Some(policy_payload.reference.hash.clone()),
+        detail: "policy captured for fixture publication test".into(),
+    });
+    draft.payloads.push(policy_payload);
+    let temporary_store = tempfile::tempdir()?;
+    let mut store = Store::open(temporary_store.path())?;
+    store.publish(draft)?;
+    Ok(())
+}
+
+#[test]
 fn missing_membership_cross_check_is_explicit() -> TestResult {
     let fixture = isolated_fixture()?;
     edit_json(&fixture.path().join("manifest.json"), |manifest| {
