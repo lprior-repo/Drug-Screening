@@ -16,7 +16,10 @@ use crate::{
         canonical_bytes, sha256, validate_date, validate_hash,
     },
     policy::Policy,
-    research::{EvidencePack, MAX_EXCERPT_BYTES, PackAssemblyInput, QuestionRegistry},
+    research::{
+        EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES, PackAssemblyInput, QuestionRegistry,
+        extract_html_sections, section_terms,
+    },
     sources::{ReconciliationStatus, reconcile_companyfacts_for_accession_period},
     store::Store,
 };
@@ -284,6 +287,7 @@ pub fn qualify(
                 .map(|doc| doc.hash.as_str())
                 .unwrap_or(fallback_hash.as_str());
             let requires_annual = document_sources.contains(&"annual_report");
+            let needs_proxy = document_sources.contains(&"proxy");
             let result = if requires_annual && filing.is_none() {
                 Err(Error::NotFound(
                     "annual report payload has no indexed filing accession".into(),
@@ -299,8 +303,8 @@ pub fn qualify(
                         filing_hash: annual_hash.into(),
                         proxy_id: latest_proxy(&issuer.filings)
                             .map(|proxy| proxy.accession.clone()),
-                        annual_report_html: docs.annual.map(|doc| doc.bytes),
-                        proxy_html: docs.proxy.map(|doc| doc.bytes),
+                        annual_report_html: docs.annual.as_ref().map(|doc| doc.bytes.clone()),
+                        proxy_html: docs.proxy.as_ref().map(|doc| doc.bytes.clone()),
                         web_evidence: Vec::new(),
                         computed_facts: BTreeMap::new(),
                         owner_inputs: BTreeMap::new(),
@@ -308,6 +312,66 @@ pub fn qualify(
                         max_excerpt_bytes: excerpt_cap_bytes,
                     },
                 )
+            };
+            let (extracted_sources, source_failures, section_count) = if result.is_err() {
+                let source_count =
+                    usize::from(requires_annual).saturating_add(usize::from(needs_proxy));
+                let source_budget = excerpt_cap_bytes
+                    .checked_div(source_count.max(1))
+                    .unwrap_or(0);
+                let source_results = [
+                    (
+                        "annual_report",
+                        requires_annual,
+                        docs.annual.as_ref().map(|doc| doc.bytes.as_slice()),
+                        filing.is_some(),
+                    ),
+                    (
+                        "proxy",
+                        needs_proxy,
+                        docs.proxy.as_ref().map(|doc| doc.bytes.as_slice()),
+                        proxy_filing.is_some(),
+                    ),
+                ];
+                let mut extracted_sources = Vec::new();
+                let mut source_failures: Vec<(String, Error)> = Vec::new();
+                let filters_set: BTreeSet<u8> = filters.iter().copied().collect();
+                let terms = section_terms(&stage, &filters_set);
+                let mut section_count = 0usize;
+                for (source, required_source, bytes, indexed) in source_results {
+                    if !required_source {
+                        continue;
+                    }
+                    let extraction = diagnose_source_extraction(
+                        source,
+                        bytes,
+                        indexed,
+                        (source == "annual_report").then_some(annual_hash),
+                        &terms,
+                        source_budget,
+                    );
+                    match extraction {
+                        Ok(sections) => {
+                            extracted_sources.push(source.to_string());
+                            section_count = section_count.saturating_add(sections.len());
+                        }
+                        Err(error) => source_failures.push((source.to_string(), error)),
+                    }
+                }
+                (extracted_sources, source_failures, section_count)
+            } else if let Ok(pack) = &result {
+                let extracted_sources = document_sources
+                    .iter()
+                    .filter(|source| {
+                        pack.sections
+                            .iter()
+                            .any(|section| section.source == **source)
+                    })
+                    .map(|source| (*source).to_string())
+                    .collect();
+                (extracted_sources, Vec::new(), pack.sections.len())
+            } else {
+                (Vec::new(), Vec::new(), 0)
             };
             let is_success = result.as_ref().is_ok_and(|pack| {
                 document_sources.iter().all(|source| {
@@ -325,24 +389,12 @@ pub fn qualify(
             } else {
                 group.failed = group.failed.saturating_add(1);
             }
-            let extracted_sources: Vec<String> = result
-                .as_ref()
-                .ok()
-                .map(|pack| {
-                    document_sources
-                        .iter()
-                        .filter(|source| {
-                            pack.sections
-                                .iter()
-                                .any(|section| section.source == **source)
-                        })
-                        .map(|source| (*source).to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let section_count = result.as_ref().ok().map_or(0, |pack| pack.sections.len());
             let gaps = match &result {
                 Ok(pack) => pack.extraction_gaps.clone(),
+                Err(error) if !source_failures.is_empty() => source_failures
+                    .iter()
+                    .map(|(source, error)| format!("{source} extraction failed: {error}"))
+                    .collect(),
                 Err(error) => vec![error.to_string()],
             };
             outcomes.push(ExtractionOutcome {
@@ -351,7 +403,7 @@ pub fn qualify(
                 stage: stage.clone(),
                 filters: filters.clone(),
                 required_sources: required.clone(),
-                extracted_sources,
+                extracted_sources: extracted_sources.clone(),
                 section_count,
                 passed: is_success,
                 gaps: gaps.clone(),
@@ -361,19 +413,14 @@ pub fn qualify(
                 counts.0 = counts.0.saturating_add(1);
                 if source == "web" {
                     counts.2 = counts.2.saturating_add(1);
-                } else if result.as_ref().is_ok_and(|pack| {
-                    pack.sections
-                        .iter()
-                        .any(|section| section.source == source.as_str())
-                }) {
+                } else if extracted_sources.iter().any(|found| found == source) {
                     counts.1 = counts.1.saturating_add(1);
                 } else {
                     counts.2 = counts.2.saturating_add(1);
                 }
             }
-            match &result {
-                Err(error) => {
-                    let source = missing_source(error, &required);
+            if !source_failures.is_empty() {
+                for (source, error) in source_failures {
                     failures.push(ExtractionFailure {
                         ticker: security.ticker.clone(),
                         issuer_id: issuer.id.clone(),
@@ -381,24 +428,33 @@ pub fn qualify(
                         filters: filters.clone(),
                         source,
                         optional_source: false,
-                        code: failure_code(error),
+                        code: failure_code(&error),
                         detail: error.to_string(),
                     });
                 }
-                Ok(pack) => {
-                    for gap in &pack.extraction_gaps {
-                        failures.push(ExtractionFailure {
-                            ticker: security.ticker.clone(),
-                            issuer_id: issuer.id.clone(),
-                            stage: stage.clone(),
-                            filters: filters.clone(),
-                            source: "web".into(),
-                            optional_source: true,
-                            code: "web_source_not_supplied".into(),
-                            detail: gap.clone(),
-                        });
-                    }
-                }
+            } else if let Err(error) = &result {
+                failures.push(ExtractionFailure {
+                    ticker: security.ticker.clone(),
+                    issuer_id: issuer.id.clone(),
+                    stage: stage.clone(),
+                    filters: filters.clone(),
+                    source: "pack".into(),
+                    optional_source: false,
+                    code: failure_code(error),
+                    detail: error.to_string(),
+                });
+            }
+            if required.iter().any(|source| source == "web") {
+                failures.push(ExtractionFailure {
+                    ticker: security.ticker.clone(),
+                    issuer_id: issuer.id.clone(),
+                    stage: stage.clone(),
+                    filters: filters.clone(),
+                    source: "web".into(),
+                    optional_source: true,
+                    code: "web_source_not_supplied".into(),
+                    detail: "web evidence not supplied".into(),
+                });
             }
         }
         groups.push(group);
@@ -675,19 +731,6 @@ fn latest_proxy(filings: &[FilingEvidence]) -> Option<&FilingEvidence> {
         .filter(|filing| filing.form == "DEF 14A")
         .max_by(|a, b| (&a.filing_date, &a.accession).cmp(&(&b.filing_date, &b.accession)))
 }
-fn missing_source(error: &Error, required: &[String]) -> String {
-    let text = error.to_string().to_ascii_lowercase();
-    if text.contains("proxy") {
-        "proxy".into()
-    } else if text.contains("annual") || text.contains("filing") {
-        "annual_report".into()
-    } else {
-        required
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unknown".into())
-    }
-}
 fn failure_code(error: &Error) -> String {
     match error {
         Error::NotFound(_) => "source_or_section_missing",
@@ -697,6 +740,31 @@ fn failure_code(error: &Error) -> String {
         _ => "extraction_error",
     }
     .into()
+}
+
+fn diagnose_source_extraction(
+    source: &str,
+    bytes: Option<&[u8]>,
+    indexed: bool,
+    expected_hash: Option<&str>,
+    terms: &[&str],
+    budget: usize,
+) -> Result<Vec<EvidenceSection>> {
+    if !indexed {
+        return Err(Error::NotFound(format!(
+            "{source} payload has no indexed filing accession"
+        )));
+    }
+    let bytes =
+        bytes.ok_or_else(|| Error::NotFound(format!("{source} payload missing for pack scope")))?;
+    if expected_hash.is_some_and(|expected| sha256(bytes) != expected) {
+        return Err(Error::Integrity(format!(
+            "{source} report hash does not match pack filing hash"
+        )));
+    }
+    let html = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Invalid(format!("{source} text is not UTF-8")))?;
+    extract_html_sections(html, terms, budget)
 }
 
 fn check_references(
@@ -970,4 +1038,29 @@ fn roles_complete(entries: &[ReferenceEntryResult]) -> bool {
     roles.len() == ROLES.len()
         && ROLES.iter().all(|role| roles.contains(role))
         && entries.len() == ROLES.len()
+}
+
+#[cfg(test)]
+mod extraction_diagnostic_tests {
+    use super::diagnose_source_extraction;
+    use crate::error::Error;
+
+    #[test]
+    fn annual_success_does_not_mask_headingless_proxy_failure() {
+        let terms = ["business"];
+        let annual = b"<html><h2>Business</h2><p>Annual body evidence.</p></html>";
+        let proxy = b"<html><p>Headingless proxy body.</p></html>";
+        let annual_result = diagnose_source_extraction(
+            "annual_report",
+            Some(annual),
+            true,
+            Some(&crate::model::sha256(annual)),
+            &terms,
+            4096,
+        );
+        let proxy_result =
+            diagnose_source_extraction("proxy", Some(proxy), true, None, &terms, 4096);
+        assert!(annual_result.is_ok());
+        assert!(matches!(proxy_result, Err(Error::NotFound(_))));
+    }
 }

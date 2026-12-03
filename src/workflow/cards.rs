@@ -73,9 +73,11 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             .max_by_key(|f| (&f.filing_date, &f.accession))
             .map(|f| format!("{}/{}", f.accession, f.primary_document))
     };
+    let annual_doc_id = captured_annual_doc_id(&data, iss)
+        .or_else(|| doc_id(&["10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A"]));
     let scope = format!(
         "{} [{} {}]",
-        doc_id(&["10-K", "20-F", "40-F"]).unwrap_or_else(|| stamp.clone()),
+        annual_doc_id.unwrap_or_else(|| stamp.clone()),
         if audit { "blind audit" } else { "research" },
         part.key()
     );
@@ -223,6 +225,69 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         part.key(),
         file.len()
     ))
+}
+
+fn captured_annual_doc_id(data: &Snapshot, issuer: &model::Issuer) -> Option<String> {
+    let payload = attachment(data, &Dataset::AnnualReport, &issuer.id)?;
+    annual_doc_for_source(&payload.source, &issuer.filings)
+}
+
+fn annual_doc_for_source(source: &str, filings: &[model::FilingEvidence]) -> Option<String> {
+    let path_components: Vec<&str> = source.split('/').collect();
+    filings
+        .iter()
+        .filter(|filing| {
+            matches!(
+                filing.form.as_str(),
+                "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+            )
+        })
+        .find(|filing| {
+            let accession = filing.accession.replace('-', "");
+            path_components
+                .iter()
+                .any(|component| *component == accession)
+        })
+        .map(|filing| format!("{}/{}", filing.accession, filing.primary_document))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::annual_doc_for_source;
+    use screener::model::FilingEvidence;
+
+    #[test]
+    fn captured_amendment_controls_annual_pack_label() {
+        let filings = vec![
+            FilingEvidence {
+                form: "10-K".into(),
+                accession: "0000000001-26-000010".into(),
+                filing_date: "2026-02-01".into(),
+                report_date: None,
+                primary_document: "annual.htm".into(),
+                items: None,
+                amended_annual: false,
+                non_reliance: false,
+            },
+            FilingEvidence {
+                form: "10-K/A".into(),
+                accession: "0000000001-26-000020".into(),
+                filing_date: "2026-02-01".into(),
+                report_date: None,
+                primary_document: "amended.htm".into(),
+                items: None,
+                amended_annual: true,
+                non_reliance: false,
+            },
+        ];
+        assert_eq!(
+            annual_doc_for_source(
+                "https://www.sec.gov/Archives/edgar/data/1/000000000126000020/amended.htm",
+                &filings
+            ),
+            Some("0000000001-26-000020/amended.htm".into())
+        );
+    }
 }
 
 pub(super) fn ingest(root: &Path, id: &str, path: &Path) -> Result<()> {

@@ -112,6 +112,19 @@ fn styled_edgar_heading_is_found_but_table_of_contents_link_is_skipped() {
 }
 
 #[test]
+fn sec_heading_entities_are_decoded_before_matching_and_excerpting() {
+    let html = "<html><h2>Item&#160;7. Management&#8217;s Discussion</h2><p>Real body evidence.</p></html>";
+    let result = extract_html_sections(html, &["management"], 4096);
+    assert!(result.is_ok());
+    if let Ok(sections) = result {
+        assert_eq!(
+            sections.first().map(|section| section.title.as_str()),
+            Some("Item 7. Management’s Discussion")
+        );
+    }
+}
+
+#[test]
 fn fabricated_quote_cannot_support_a_filter_failure() {
     let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
     assert!(registry.is_ok());

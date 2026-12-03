@@ -422,6 +422,18 @@ pub fn extract_html_sections(
             continue;
         }
         if hidden.is_none() && !skip_link {
+            if html.get(i..).is_some_and(|tail| tail.starts_with('&'))
+                && let Some((decoded, entity_len)) = html_entity(html.get(i..).unwrap_or(""))
+            {
+                if !decoded.is_control() || decoded == '\n' || decoded == '\t' {
+                    out.push(decoded);
+                }
+                if out.len() > MAX_EXCERPT_BYTES.saturating_mul(16) {
+                    return Err(Error::Limit("HTML extraction text exceeds bound".into()));
+                }
+                i = i.saturating_add(entity_len);
+                continue;
+            }
             let ch = html
                 .get(i..)
                 .unwrap_or("")
@@ -446,6 +458,49 @@ pub fn extract_html_sections(
         ));
     }
     Ok(sections)
+}
+
+fn html_entity(entity: &str) -> Option<(char, usize)> {
+    let named = [
+        ("&nbsp;", ' '),
+        ("&amp;", '&'),
+        ("&quot;", '"'),
+        ("&apos;", '\''),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&rsquo;", '’'),
+        ("&lsquo;", '‘'),
+        ("&rdquo;", '”'),
+        ("&ldquo;", '“'),
+        ("&mdash;", '—'),
+        ("&ndash;", '–'),
+    ];
+    for (encoded, decoded) in named {
+        if entity
+            .get(..encoded.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(encoded))
+        {
+            return Some((decoded, encoded.len()));
+        }
+    }
+    let body = entity.strip_prefix("&#")?;
+    let (digits, radix, prefix_len) = if body.starts_with('x') || body.starts_with('X') {
+        (body.get(1..)?, 16u32, 3usize)
+    } else {
+        (body, 10u32, 2usize)
+    };
+    let end = digits
+        .as_bytes()
+        .iter()
+        .take(9)
+        .position(|byte| *byte == b';')?;
+    if end == 0 || end > 8 {
+        return None;
+    }
+    let value = u32::from_str_radix(digits.get(..end)?, radix).ok()?;
+    let decoded = char::from_u32(value)?;
+    let decoded = if decoded == '\u{00a0}' { ' ' } else { decoded };
+    Some((decoded, prefix_len.saturating_add(end).saturating_add(1)))
 }
 
 fn heading(line: &str) -> Option<String> {
@@ -938,7 +993,7 @@ fn plain_text_section(text: &str, source: &str, max_bytes: usize) -> Result<Evid
     })
 }
 
-fn section_terms(stage: &str, filters: &BTreeSet<u8>) -> Vec<&'static str> {
+pub(crate) fn section_terms(stage: &str, filters: &BTreeSet<u8>) -> Vec<&'static str> {
     if stage == "light" {
         return vec![
             "business",
