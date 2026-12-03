@@ -79,6 +79,32 @@ Two invocations of `run` on the same snapshot produced the same run ID. With the
 
 Luna implemented the source attribution, filing accession, and HTML extraction fixes. Sol independently reviewed the final per-holding counts and verified that the two pass-to-fail reversals were heading-plus-encoded-whitespace false positives. The final release repeated `run` and offline `replay` under `unshare -Urn`; replay matched the saved export byte for byte. The pinned toolchain passed formatting, all-target checks, strict library/binary Clippy, and all 96 Rust tests. The capture and final release used the same fully dated holdings and provider cooldown behavior.
 
+### Fresh normal refresh after published acquisition fixes
+
+On December 3 the production release at `9b07f2f98a17a5f38fae176b90be62127874f8d7d91152f1586662ef61e57886` was run again with the same sponsor roster (`as_of=2026-12-02`) into a separate private store. The fresh capture timestamp is `2026-12-03T17:58:00Z`; its snapshot is `f6e03706cdac53277e6d5b4e89ce39a804e04aa97cb12e4eac8cd0364013ff73`. It used the published policy hash `5c6a03d489f31d8f19b8f44518998351564ff34ca4d52975aaab649f23e6c240` and production binary SHA-256 `15674412402eeef578449940b38e8e9168dc5b832c8b940dbf180e33492509df`. The previous frozen snapshot `e49014ce480d74f8b0b2a7838631f5f95be30fbac4041aca2a793a370699ceab` remains unchanged.
+
+This capture measured the SEC large-index and annual-amendment retrieval changes. The previous snapshot had 38 historical SEC submissions chunks and captured 491 annual documents, 487 proxies, and no separately attributed annual-amendment bodies. The fresh snapshot has 156 historical submissions chunks, 496 original annual reports, 13 separately attributed amendments, and 492 proxies. All five previously over-cap submissions were recovered; 118 historical chunks were added for BAC, C, GS, JPM, and MS. These same five issuers account for all 25 additional passing filing groups compared with the final candidate qualification on the frozen December 2 snapshot. For the 13 amendment-only cases, the fresh capture retains a same-issuer, same-base-form original and amendment for the same report period, bound to their exact accessions. This establishes retrievable, attributed documents; it does not decide which amended items apply or validate research answers. The fresh manifest has 2,160 payload attributions, 3,016 failed fetches, and 5,112 named gaps.
+
+| Fresh capture measure | Result |
+| --- | --- |
+| Sponsor positions / issuers | 504 securities / 501 issuers; same dated sponsor roster |
+| Captured SEC filing inputs | 496 annual originals, 13 amendments, 492 proxies, 499 Company Facts payloads |
+| SEC submission history | 156 historical chunks, including all five formerly over-cap sources |
+| Qualification | 2,362/2,520 groups (93.73%); 401/504 holdings have all five groups (79.56%) |
+| Compared with final candidate on prior snapshot | 25 additional group passes; 0 pass-to-fail changes, all gains in BAC, C, GS, JPM and MS |
+| Annual source extraction | 1,958/2,016 (prior candidate 1,938/2,016) |
+| Proxy source extraction | 1,402/1,512 (prior candidate 1,387/1,512) |
+| Membership and live qualification | `membership_complete=false`; `live_filing_qualification_passed=false` |
+
+The five qualification group counts are light Filters 1–3: 486/504; deep Filters 1–2: 486/504; deep Filter 3: 494/504; deep Filter 5: 487/504; deep Filter 6: 409/504. Optional web evidence was not supplied (0/504). The one-request FMP profile readiness probe returned HTTP 429. No FMP payloads were captured: the requested or cooldown-skipped workload covered 504 profiles, prices and splits, 501 income, balance-sheet and cash-flow statements, and the constituent list. During refresh, 3,003 requests were explicitly skipped during cooldown and 13 actual HTTP 429 replies were recorded (12 income and one constituent request). Consequently the snapshot has no FMP prices or annual statements and no FMP membership cross-check; all 504 securities remain `data_incomplete` with no trigger. FRED and SEC readiness probes returned HTTP 200; the capture contains one CPI and one investment-grade yield series. No same-date feed-versus-sponsor membership discrepancy can be measured while the FMP constituent feed is unavailable. Human filing attestations and paid-feed comparison remain open.
+
+The production CLI created run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` from the fresh snapshot. Network-isolated run replay verified its saved result SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`; the raw snapshot replay matched the snapshot ID. Coverage reports 504/504 in the queue, zero complete-data or complete-deep entries, and zero light cards. The audit has zero eligible entries because there are no research-backed rejections. The sanitized per-holding screen export has 504 `data_incomplete` rows with zero available prices and triggers. These summary CSVs contain no provider payloads or credentials:
+
+| Artifact | Rows | SHA-256 |
+| --- | ---: | --- |
+| [Per-holding screen status](../evidence/live-recovery-2026-12-03/screen-status.csv) | 504 | `4256e62b97d5763ce5fbad74440f3a181a2c130ab1f9fbf2024317cbd25721e5` |
+| [Per-holding filing extraction outcomes](../evidence/live-recovery-2026-12-03/filing-qualification.csv) | 2,520 | `1efd79db402eb3c2e1e926c066d0166d489b59b5927e6fc8a1b4ba0c228940b5` |
+
 ### Evidence still needed
 
 | Check | Evidence to supply |
