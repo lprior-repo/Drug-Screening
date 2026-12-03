@@ -1110,6 +1110,210 @@ mod structural_heading_tests {
     }
 }
 
+#[cfg(test)]
+mod amendment_pack_tests {
+    use std::collections::BTreeMap;
+
+    use crate::research::{
+        AnnualReportAmendmentEvidence, Answer, AnswerFile, Assessment, Confidence, EvidencePack,
+        FilterAnswer, PackAssemblyInput, QuestionRegistry, Verdict, hash_bytes, verify_answers,
+    };
+
+    fn input(annual: Vec<u8>) -> PackAssemblyInput {
+        PackAssemblyInput {
+            subject_id: "issuer-1".into(),
+            stage: "deep".into(),
+            group_filters: vec![5],
+            filing_id: "original-accession/annual.htm".into(),
+            filing_hash: hash_bytes(&annual).unwrap_or_default(),
+            proxy_id: None,
+            annual_report_html: Some(annual),
+            proxy_html: None,
+            web_evidence: Vec::new(),
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            max_excerpt_bytes: 8_192,
+        }
+    }
+
+    #[test]
+    fn amendment_body_is_separately_referenced_and_missing_section_is_named() {
+        let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+        assert!(registry.is_ok());
+        let Some(registry) = registry.ok() else {
+            return;
+        };
+        let annual =
+            b"<h2>Risk Factors</h2><p>Original evidence describes risks and uncertainty.</p>"
+                .to_vec();
+        let amendment = b"<h2>Risk Factors</h2><p>Amended evidence describes updated risks and uncertainty.</p>".to_vec();
+        let hash = hash_bytes(&amendment).unwrap_or_default();
+        let assembled = EvidencePack::assemble_with_amendments(
+            &registry,
+            input(annual),
+            vec![AnnualReportAmendmentEvidence {
+                reference: "amendment-accession/annual.htm".into(),
+                filing_date: "2026-02-04".into(),
+                hash,
+                html: amendment,
+                chronology_ambiguous: false,
+            }],
+        );
+        assert!(assembled.is_ok(), "{assembled:?}");
+        let Some(pack) = assembled.ok() else {
+            return;
+        };
+        assert!(pack.source_refs.iter().any(|source| {
+            source.kind == "annual_report_amendment"
+                && source.reference == "amendment-accession/annual.htm"
+        }));
+        assert!(pack.sections.iter().any(|section| {
+            section.source == "annual_report"
+                && section.source_reference == "amendment-accession/annual.htm"
+        }));
+
+        let unresolved = EvidencePack::assemble_with_amendments(
+            &registry,
+            input(
+                b"<h2>Risk Factors</h2><p>Original evidence describes risk and uncertainty.</p>"
+                    .to_vec(),
+            ),
+            vec![AnnualReportAmendmentEvidence {
+                reference: "amendment-without-scope/annual.htm".into(),
+                filing_date: "2026-02-04".into(),
+                hash: hash_bytes(b"<h2>Exhibits</h2><p>Unrelated exhibit text.</p>")
+                    .unwrap_or_default(),
+                html: b"<h2>Exhibits</h2><p>Unrelated exhibit text.</p>".to_vec(),
+                chronology_ambiguous: true,
+            }],
+        );
+        assert!(unresolved.is_ok(), "{unresolved:?}");
+        let Some(pack) = unresolved.ok() else {
+            return;
+        };
+        assert!(
+            pack.extraction_gaps.iter().any(|gap| {
+                gap.starts_with("annual_report_amendment_without_requested_section:")
+            })
+        );
+        assert!(
+            pack.extraction_gaps
+                .iter()
+                .any(|gap| { gap.starts_with("annual_report_amendment_chronology_ambiguous:") })
+        );
+    }
+
+    #[test]
+    fn original_only_answer_is_unknown_when_managed_amendment_exists() {
+        let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+        assert!(registry.is_ok());
+        let Some(registry) = registry.ok() else {
+            return;
+        };
+        let annual =
+            b"<h2>Risk Factors</h2><p>Original evidence describes risks and uncertainty.</p>"
+                .to_vec();
+        let amendment = b"<h2>Risk Factors</h2><p>Amended evidence describes updated risks and uncertainty.</p>".to_vec();
+        let assembled = EvidencePack::assemble_with_amendments(
+            &registry,
+            input(annual),
+            vec![AnnualReportAmendmentEvidence {
+                reference: "amendment-accession/annual.htm".into(),
+                filing_date: "2026-02-04".into(),
+                hash: hash_bytes(&amendment).unwrap_or_default(),
+                html: amendment,
+                chronology_ambiguous: false,
+            }],
+        );
+        assert!(assembled.is_ok(), "{assembled:?}");
+        let Some(pack) = assembled.ok() else {
+            return;
+        };
+        let original = pack
+            .sections
+            .iter()
+            .position(|section| section.source_reference == "original-accession/annual.htm");
+        assert!(original.is_some());
+        let Some(original) = original else {
+            return;
+        };
+        let section = &pack.sections[original];
+        let quote = "Original evidence";
+        let offset = section.text.find(quote);
+        assert!(offset.is_some());
+        let Some(offset) = offset else {
+            return;
+        };
+        let line = section.start_line.saturating_add(
+            section
+                .text
+                .bytes()
+                .take(offset)
+                .filter(|byte| *byte == b'\n')
+                .count(),
+        );
+        let answers = pack
+            .questions
+            .iter()
+            .map(|question| Answer {
+                question_id: question.id.clone(),
+                answer: "The cited original text supports this assessment.".into(),
+                assessment: Assessment::Favorable,
+                quote: if question.source == "annual_report" {
+                    quote.into()
+                } else {
+                    String::new()
+                },
+                location: if question.source == "annual_report" {
+                    format!("section:{original}:{line}")
+                } else {
+                    String::new()
+                },
+                confidence: Confidence::High,
+            })
+            .collect();
+        let verification = verify_answers(
+            &pack,
+            &registry,
+            AnswerFile {
+                schema_version: 1,
+                pack_hash: pack.hash.clone(),
+                registry_version: pack.registry_version.clone(),
+                prompt_version: "test".into(),
+                model_name: "test".into(),
+                answered_at: "2026-12-03".into(),
+                answers,
+                filters: vec![FilterAnswer {
+                    filter: 5,
+                    verdict: Verdict::Unknown,
+                    fail_basis: Vec::new(),
+                }],
+                certainty_tier: None,
+                owner_notes: BTreeMap::new(),
+                run_note: None,
+                session_input_tokens: None,
+                session_output_tokens: None,
+                flag_answers: BTreeMap::new(),
+            },
+        );
+        assert!(verification.is_ok(), "{verification:?}");
+        if let Ok(verified) = verification {
+            assert!(
+                verified
+                    .answers
+                    .iter()
+                    .filter(|answer| {
+                        pack.questions.iter().any(|question| {
+                            question.id == answer.question_id && question.source == "annual_report"
+                        })
+                    })
+                    .all(|answer| answer.assessment == Assessment::Unknown)
+            );
+        }
+    }
+}
+
 fn heading(line: &str) -> Option<String> {
     let s = line.trim();
     if let Some(title) = s.strip_prefix("#@") {
@@ -1161,6 +1365,15 @@ pub struct PackSource {
 pub struct WebEvidence {
     pub reference: String,
     pub text: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnnualReportAmendmentEvidence {
+    pub reference: String,
+    pub filing_date: String,
+    pub hash: String,
+    pub html: Vec<u8>,
+    pub chronology_ambiguous: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1337,6 +1550,14 @@ impl EvidencePack {
     }
 
     pub fn assemble(registry: &QuestionRegistry, input: PackAssemblyInput) -> Result<Self> {
+        Self::assemble_with_amendments(registry, input, Vec::new())
+    }
+
+    pub fn assemble_with_amendments(
+        registry: &QuestionRegistry,
+        input: PackAssemblyInput,
+        mut amendments: Vec<AnnualReportAmendmentEvidence>,
+    ) -> Result<Self> {
         if input.max_excerpt_bytes == 0 || input.max_excerpt_bytes > MAX_EXCERPT_BYTES {
             return Err(Error::Limit("excerpt cap outside configured bound".into()));
         }
@@ -1355,6 +1576,28 @@ impl EvidencePack {
             return Err(Error::Limit(
                 "pack assembly collection exceeds bound".into(),
             ));
+        }
+        if amendments.len() > 4 {
+            return Err(Error::Limit(
+                "annual amendment sources exceed the bounded pack limit".into(),
+            ));
+        }
+        amendments.sort_by(|left, right| {
+            (&left.filing_date, &left.reference).cmp(&(&right.filing_date, &right.reference))
+        });
+        let mut amendment_references = BTreeSet::new();
+        for amendment in &amendments {
+            if amendment.reference.is_empty()
+                || amendment.reference.len() > 2_048
+                || amendment.html.len() > 32 * 1024 * 1024
+                || !is_sha256(&amendment.hash)
+                || !amendment_references.insert(amendment.reference.as_str())
+                || hash_bytes(&amendment.html)? != amendment.hash
+            {
+                return Err(Error::Integrity(
+                    "annual amendment reference or content hash is invalid".into(),
+                ));
+            }
         }
         let scope: BTreeSet<u8> = input.group_filters.iter().copied().collect();
         let questions: Vec<&Question> = registry
@@ -1394,6 +1637,7 @@ impl EvidencePack {
         let needs_annual = questions.iter().any(|q| q.source == "annual_report");
         let needs_proxy = questions.iter().any(|q| q.source == "proxy");
         let needs_web = questions.iter().any(|q| q.source == "web");
+        let amendment_source_count = if needs_annual { amendments.len() } else { 0 };
         let required_source_count = [
             needs_annual,
             needs_proxy,
@@ -1401,7 +1645,8 @@ impl EvidencePack {
         ]
         .iter()
         .filter(|required| **required)
-        .count();
+        .count()
+        .saturating_add(amendment_source_count);
         let source_budget = if required_source_count == 0 {
             input.max_excerpt_bytes
         } else {
@@ -1432,6 +1677,45 @@ impl EvidencePack {
                 hash: input.filing_hash.clone(),
             });
             sections.extend(extracted);
+        }
+        if needs_annual {
+            if amendments
+                .iter()
+                .any(|amendment| amendment.chronology_ambiguous)
+            {
+                extraction_gaps.push(
+                    "annual_report_amendment_chronology_ambiguous: same-day amendments cannot be ordered".into(),
+                );
+            }
+            for amendment in &amendments {
+                let html = std::str::from_utf8(&amendment.html)
+                    .map_err(|_| Error::Invalid("annual amendment text is not UTF-8".into()))?;
+                source_refs.push(PackSource {
+                    kind: "annual_report_amendment".into(),
+                    reference: amendment.reference.clone(),
+                    hash: amendment.hash.clone(),
+                });
+                let mut extracted = match extract_html_sections(
+                    html,
+                    &section_terms(&input.stage, &scope),
+                    source_budget,
+                ) {
+                    Ok(sections) => sections,
+                    Err(Error::NotFound(_)) => {
+                        extraction_gaps.push(format!(
+                            "annual_report_amendment_without_requested_section:{}",
+                            amendment.reference
+                        ));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                for section in &mut extracted {
+                    section.source = "annual_report".into();
+                    section.source_reference = amendment.reference.clone();
+                }
+                sections.extend(extracted);
+            }
         }
         if needs_proxy {
             let bytes = input.proxy_html.as_ref().ok_or_else(|| {
@@ -1831,6 +2115,17 @@ pub fn verify_answers(
     let mut seen = BTreeSet::new();
     let mut issues = Vec::new();
     let mut answers = input.answers;
+    let annual_amendment_refs: Vec<&str> = pack
+        .source_refs
+        .iter()
+        .filter(|source| source.kind == "annual_report_amendment")
+        .map(|source| source.reference.as_str())
+        .collect();
+    let latest_annual_amendment = annual_amendment_refs.last().copied();
+    let annual_amendment_unresolved = pack.extraction_gaps.iter().any(|gap| {
+        gap.starts_with("annual_report_amendment_without_requested_section:")
+            || gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+    });
     for a in &mut answers {
         if !expected.contains(&a.question_id) || !seen.insert(a.question_id.clone()) {
             return Err(Error::Invalid(format!(
@@ -1885,6 +2180,20 @@ pub fn verify_answers(
             a.location.clear();
             issues.push(format!(
                 "{}: quote not verified; assessment downgraded",
+                a.question_id
+            ));
+        }
+        if question.source == "annual_report"
+            && latest_annual_amendment.is_some()
+            && a.assessment != Assessment::Unknown
+            && (annual_amendment_unresolved
+                || section_reference(pack, &a.location) != latest_annual_amendment)
+        {
+            a.assessment = Assessment::Unknown;
+            a.quote.clear();
+            a.location.clear();
+            issues.push(format!(
+                "{}: latest annual amendment evidence is unavailable or uncited; assessment downgraded",
                 a.question_id
             ));
         }
@@ -1998,6 +2307,20 @@ pub fn verify_answers(
                 ));
             }
         }
+        if f.verdict == Verdict::Pass
+            && latest_annual_amendment.is_some()
+            && pack.questions.iter().any(|question| {
+                question.filter == f.filter
+                    && question.source == "annual_report"
+                    && assessments.get(&question.id) == Some(&Assessment::Unknown)
+            })
+        {
+            f.verdict = Verdict::Unknown;
+            issues.push(format!(
+                "filter {} annual amendment support unresolved; verdict downgraded",
+                f.filter
+            ));
+        }
     }
     let complete = expected.iter().all(|id| seen.contains(id));
     if !complete {
@@ -2055,6 +2378,14 @@ fn section_source<'a>(pack: &'a EvidencePack, location: &str) -> Option<&'a str>
     let (number, _) = rest.split_once(':')?;
     let index = number.parse::<usize>().ok()?;
     pack.sections.get(index).map(|s| s.source.as_str())
+}
+fn section_reference<'a>(pack: &'a EvidencePack, location: &str) -> Option<&'a str> {
+    let rest = location.strip_prefix("section:")?;
+    let (number, _) = rest.split_once(':')?;
+    let index = number.parse::<usize>().ok()?;
+    pack.sections
+        .get(index)
+        .map(|section| section.source_reference.as_str())
 }
 fn parse_section_location(location: &str) -> Option<(usize, usize)> {
     let rest = location.strip_prefix("section:")?;

@@ -108,8 +108,38 @@ fn attachment<'a>(
     data.payloads.iter().find(|p| {
         &p.dataset == dataset
             && p.subject == attempt.subject
+            && p.source == attempt.source
             && attempt.payload_hash.as_deref() == Some(&p.hash)
     })
+}
+
+fn successful_attachments<'a>(
+    data: &'a Snapshot,
+    dataset: &Dataset,
+    issuer: &str,
+) -> Vec<&'a model::PayloadRef> {
+    let mut attachments: Vec<&model::PayloadRef> = data
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            &attempt.dataset == dataset
+                && attempt.subject.as_deref() == Some(issuer)
+                && attempt.state == model::AttemptState::Success
+        })
+        .filter_map(|attempt| {
+            let hash = attempt.payload_hash.as_deref()?;
+            data.payloads.iter().find(|payload| {
+                &payload.dataset == dataset
+                    && payload.subject.as_deref() == Some(issuer)
+                    && payload.source == attempt.source
+                    && payload.hash == hash
+            })
+        })
+        .collect();
+    attachments
+        .sort_by(|left, right| (&left.source, &left.hash).cmp(&(&right.source, &right.hash)));
+    attachments.dedup_by(|left, right| left.source == right.source && left.hash == right.hash);
+    attachments
 }
 
 fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
@@ -129,12 +159,39 @@ fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
         .collect();
     let incomplete_boundary =
         (issuer.filing_history_complete == Some(false)).then_some((&data.as_of, &data.captured_at));
-    Ok(model::sha256(&serde_json::to_vec(&(
-        &issuer.id,
-        docs,
-        events,
-        incomplete_boundary,
-    ))?))
+    let amendment_attempts: Vec<_> = data
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            attempt.dataset == Dataset::AnnualReportAmendment
+                && attempt.subject.as_deref() == Some(issuer.id.as_str())
+        })
+        .map(|attempt| (&attempt.source, &attempt.state, &attempt.payload_hash))
+        .collect();
+    let unresolved_annual: Vec<_> = data
+        .gaps
+        .iter()
+        .filter(|gap| {
+            gap.subject.as_deref() == Some(issuer.id.as_str())
+                && gap.dataset == Dataset::SecSubmissions
+                && gap.code == "annual_filing_period_unresolved"
+        })
+        .map(|gap| (&gap.code, &gap.detail))
+        .collect();
+    let bytes = if amendment_attempts.is_empty() && unresolved_annual.is_empty() {
+        serde_json::to_vec(&(&issuer.id, docs, events, incomplete_boundary))?
+    } else {
+        serde_json::to_vec(&(
+            "filing-stamp-with-annual-context-v1",
+            &issuer.id,
+            docs,
+            events,
+            amendment_attempts,
+            unresolved_annual,
+            incomplete_boundary,
+        ))?
+    };
+    Ok(model::sha256(&bytes))
 }
 
 fn get_run(a: &Archive, id: &str) -> Result<Saved> {
@@ -146,6 +203,88 @@ fn get_run(a: &Archive, id: &str) -> Result<Saved> {
         )));
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod amendment_stamp_tests {
+    use super::filing;
+    use screener::model::{
+        AttemptState, Dataset, FetchAttempt, Gap, Issuer, Snapshot, SnapshotMode, Universe,
+    };
+
+    fn snapshot(attempts: Vec<FetchAttempt>, gaps: Vec<Gap>) -> (Snapshot, Issuer) {
+        let issuer = Issuer {
+            id: "issuer-1".into(),
+            cik: Some("0000000001".into()),
+            cik_provenance: None,
+            name: "Example issuer".into(),
+            sector: None,
+            industry: None,
+            annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let data = Snapshot {
+            schema_version: 1,
+            producer_version: "test".into(),
+            as_of: "2026-12-03".into(),
+            captured_at: "2026-12-03T12:00:00Z".into(),
+            mode: SnapshotMode::Fixture,
+            policy_hash: "a".repeat(64),
+            universe: Universe {
+                source: "synthetic".into(),
+                membership_complete: false,
+                cross_check: "synthetic".into(),
+                etf_only: Vec::new(),
+                feed_only: Vec::new(),
+            },
+            issuers: vec![issuer.clone()],
+            securities: Vec::new(),
+            macro_series: Vec::new(),
+            payloads: Vec::new(),
+            attempts,
+            gaps,
+        };
+        (data, issuer)
+    }
+
+    #[test]
+    fn failed_managed_amendment_attempt_changes_filing_stamp() {
+        let (legacy, issuer) = snapshot(Vec::new(), Vec::new());
+        let legacy_stamp = filing(&legacy, &issuer);
+        assert!(legacy_stamp.is_ok());
+        let Some(legacy_stamp) = legacy_stamp.ok() else {
+            return;
+        };
+        let attempt = FetchAttempt {
+            source: "sec/Archives/edgar/data/1/000000000126000001/amendment.htm".into(),
+            dataset: Dataset::AnnualReportAmendment,
+            subject: Some("issuer-1".into()),
+            state: AttemptState::Failed,
+            payload_hash: None,
+            detail: "synthetic missing amendment".into(),
+        };
+        let (managed, issuer) = snapshot(vec![attempt], Vec::new());
+        let managed_stamp = filing(&managed, &issuer);
+        assert!(managed_stamp.is_ok());
+        if let Ok(managed_stamp) = managed_stamp {
+            assert_ne!(managed_stamp, legacy_stamp);
+        }
+        let (unresolved, issuer) = snapshot(
+            Vec::new(),
+            vec![Gap {
+                subject: Some("issuer-1".into()),
+                dataset: Dataset::SecSubmissions,
+                code: "annual_filing_period_unresolved".into(),
+                detail: "duplicate original".into(),
+            }],
+        );
+        let unresolved_stamp = filing(&unresolved, &issuer);
+        assert!(unresolved_stamp.is_ok());
+        if let Ok(unresolved_stamp) = unresolved_stamp {
+            assert_ne!(unresolved_stamp, legacy_stamp);
+        }
+    }
 }
 
 struct RunOptions<'a> {

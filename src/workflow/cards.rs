@@ -1,5 +1,7 @@
 use super::*;
-use screener::research::{self, Assessment, PackAssemblyInput, WebEvidence};
+use screener::research::{
+    self, AnnualReportAmendmentEvidence, Assessment, PackAssemblyInput, WebEvidence,
+};
 
 fn source(store: &Store, data: &Snapshot, dataset: Dataset, id: &str) -> Result<Option<Vec<u8>>> {
     let Some(raw) = attachment(data, &dataset, id) else {
@@ -7,6 +9,154 @@ fn source(store: &Store, data: &Snapshot, dataset: Dataset, id: &str) -> Result<
     };
     let bytes = store.payload_bytes(&raw.hash)?;
     Ok(Some(bytes))
+}
+
+fn annual_amendment_evidence(
+    store: &Store,
+    data: &Snapshot,
+    issuer: &model::Issuer,
+) -> Result<Vec<AnnualReportAmendmentEvidence>> {
+    if data.gaps.iter().any(|gap| {
+        gap.subject.as_deref() == Some(&issuer.id)
+            && gap.dataset == Dataset::SecSubmissions
+            && gap.code == "annual_filing_period_unresolved"
+    }) {
+        return Err(Error::NotFound(
+            "latest indexed annual period is unresolved; no annual source can be packed".into(),
+        ));
+    }
+    let amendment_index_present = data.attempts.iter().any(|attempt| {
+        attempt.dataset == Dataset::AnnualReportAmendment
+            && attempt.subject.as_deref() == Some(&issuer.id)
+    });
+    if !amendment_index_present {
+        return Ok(Vec::new());
+    }
+    let Some(annual_payload) = attachment(data, &Dataset::AnnualReport, &issuer.id) else {
+        return Err(Error::NotFound(
+            "managed annual amendment context has no captured original annual body".into(),
+        ));
+    };
+    let Some(original) = annual_filing_for_source(&annual_payload.source, &issuer.filings) else {
+        return Err(Error::Integrity(
+            "captured annual payload is not bound to an indexed filing accession".into(),
+        ));
+    };
+    if original.amended_annual {
+        return Err(Error::Integrity(
+            "managed annual acquisition selected an amendment as its original".into(),
+        ));
+    }
+    let Some(cik) = issuer.cik.as_deref() else {
+        return Err(Error::Integrity(
+            "captured annual amendment has no verified issuer CIK".into(),
+        ));
+    };
+    if !archive_source_matches(&annual_payload.source, cik, original) {
+        return Err(Error::Integrity(
+            "captured annual source does not match the indexed CIK, accession, and document".into(),
+        ));
+    }
+    let Some(report_date) = original.report_date.as_deref() else {
+        return Err(Error::NotFound(
+            "annual amendment period cannot be paired without the original report date".into(),
+        ));
+    };
+    let Some(base_form) = annual_form_base(&original.form) else {
+        return Err(Error::Integrity(
+            "captured annual source is not an indexed annual form".into(),
+        ));
+    };
+    let mut applicable: Vec<&model::FilingEvidence> = issuer
+        .filings
+        .iter()
+        .filter(|filing| {
+            filing.amended_annual
+                && annual_form_base(&filing.form) == Some(base_form)
+                && filing.report_date.as_deref() == Some(report_date)
+        })
+        .collect();
+    applicable.sort_by(|left, right| {
+        (&left.filing_date, &left.accession).cmp(&(&right.filing_date, &right.accession))
+    });
+    if applicable.len() > 4 {
+        return Err(Error::Limit(
+            "annual amendments exceed the bounded pack limit".into(),
+        ));
+    }
+    if applicable.is_empty() {
+        return Err(Error::Integrity(
+            "annual amendment attempt has no exact-period filing index row".into(),
+        ));
+    }
+    let chronology_ambiguous = applicable.windows(2).any(|pair| {
+        pair.first()
+            .zip(pair.get(1))
+            .is_some_and(|(left, right)| left.filing_date == right.filing_date)
+    });
+    let captured = successful_attachments(data, &Dataset::AnnualReportAmendment, &issuer.id);
+    let mut evidence = Vec::new();
+    for filing in applicable {
+        let matches: Vec<_> = captured
+            .iter()
+            .copied()
+            .filter(|payload| amendment_source_matches(&payload.source, cik, filing))
+            .collect();
+        if matches.len() != 1 {
+            return Err(Error::NotFound(format!(
+                "indexed annual amendment {} body is absent or not uniquely accession-bound",
+                filing.accession
+            )));
+        }
+        let Some(payload) = matches.first().copied() else {
+            return Err(Error::Integrity(
+                "annual amendment payload binding disappeared".into(),
+            ));
+        };
+        evidence.push(AnnualReportAmendmentEvidence {
+            reference: format!(
+                "{}/{} ({} filed {}; report period {})",
+                filing.accession,
+                filing.primary_document,
+                filing.form,
+                filing.filing_date,
+                report_date
+            ),
+            filing_date: filing.filing_date.clone(),
+            hash: payload.hash.clone(),
+            html: store.payload_bytes(&payload.hash)?,
+            chronology_ambiguous,
+        });
+    }
+    Ok(evidence)
+}
+
+fn annual_form_base(form: &str) -> Option<&str> {
+    match form {
+        "10-K" | "10-K/A" => Some("10-K"),
+        "20-F" | "20-F/A" => Some("20-F"),
+        "40-F" | "40-F/A" => Some("40-F"),
+        _ => None,
+    }
+}
+
+fn amendment_source_matches(source: &str, cik: &str, filing: &model::FilingEvidence) -> bool {
+    archive_source_matches(source, cik, filing)
+}
+
+fn archive_source_matches(source: &str, cik: &str, filing: &model::FilingEvidence) -> bool {
+    let cik_path = cik.trim_start_matches('0');
+    let accession = filing.accession.replace('-', "");
+    if cik_path.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = source.split('/').collect();
+    parts.windows(4).any(|window| {
+        window.first() == Some(&"data")
+            && window.get(1) == Some(&cik_path)
+            && window.get(2) == Some(&accession.as_str())
+            && window.get(3) == Some(&filing.primary_document.as_str())
+    })
 }
 
 pub(super) struct PackRequest<'a> {
@@ -149,7 +299,24 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             });
         }
     }
-    let assembled = EvidencePack::assemble(
+    let needs_annual = reg
+        .stage_questions(if part == Part::Light { "light" } else { "deep" })
+        .into_iter()
+        .any(|question| {
+            question.source == "annual_report" && scope_filters.contains(&question.filter)
+        });
+    let amendments = if needs_annual {
+        annual_amendment_evidence(store, &data, iss)?
+    } else {
+        Vec::new()
+    };
+    if !amendments.is_empty() {
+        facts.insert(
+            "annual_report_amendment_guidance".into(),
+            "The pack includes the original annual filing and every indexed same-period amendment as separately attributed sources. Use the latest amendment excerpt for current text that it covers; if a requested topic is not present in all applicable amendment excerpts, or their effect cannot be established, answer Unknown.".into(),
+        );
+    }
+    let assembled = EvidencePack::assemble_with_amendments(
         &reg,
         PackAssemblyInput {
             subject_id: iss.id.clone(),
@@ -172,6 +339,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
                 24000
             },
         },
+        amendments,
     );
     let extraction_key = format!(
         "extraction/{}/{}/{}/{}",
@@ -233,6 +401,14 @@ fn captured_annual_doc_id(data: &Snapshot, issuer: &model::Issuer) -> Option<Str
 }
 
 fn annual_doc_for_source(source: &str, filings: &[model::FilingEvidence]) -> Option<String> {
+    annual_filing_for_source(source, filings)
+        .map(|filing| format!("{}/{}", filing.accession, filing.primary_document))
+}
+
+fn annual_filing_for_source<'a>(
+    source: &str,
+    filings: &'a [model::FilingEvidence],
+) -> Option<&'a model::FilingEvidence> {
     let path_components: Vec<&str> = source.split('/').collect();
     filings
         .iter()
@@ -248,7 +424,6 @@ fn annual_doc_for_source(source: &str, filings: &[model::FilingEvidence]) -> Opt
                 .iter()
                 .any(|component| *component == accession)
         })
-        .map(|filing| format!("{}/{}", filing.accession, filing.primary_document))
 }
 
 #[cfg(test)]

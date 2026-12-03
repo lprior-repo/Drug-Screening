@@ -21,6 +21,7 @@ use super::transport::{Request, Service};
 const MAX_RECENT_FILINGS: usize = 30_000;
 const MAX_HISTORY_FILES: usize = 1_000;
 const MAX_TICKER_ROWS: usize = 20_000;
+const MAX_ANNUAL_AMENDMENTS: usize = 4;
 
 pub(super) struct TickerMap {
     symbols: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
@@ -105,6 +106,8 @@ pub(super) struct Document {
 
 pub(super) struct Documents {
     pub annual: Option<Document>,
+    pub annual_amendments: Vec<Document>,
+    pub annual_selection_issue: Option<String>,
     pub proxy: Option<Document>,
     pub filings: Vec<FilingEvidence>,
     pub history_files: Vec<HistoryFile>,
@@ -236,14 +239,6 @@ pub(super) fn history(
 }
 
 pub(super) fn merge(target: &mut Documents, newer: Documents) {
-    if newer.annual.as_ref().is_some_and(|candidate| {
-        target
-            .annual
-            .as_ref()
-            .is_none_or(|current| candidate.filing_date > current.filing_date)
-    }) {
-        target.annual = newer.annual;
-    }
     if newer.proxy.as_ref().is_some_and(|candidate| {
         target
             .proxy
@@ -257,6 +252,7 @@ pub(super) fn merge(target: &mut Documents, newer: Documents) {
     target
         .filings
         .dedup_by(|left, right| left.accession == right.accession);
+    select_annual(target);
 }
 
 fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> Result<Documents> {
@@ -274,6 +270,8 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
     }
     let mut selected = Documents {
         annual: None,
+        annual_amendments: Vec::new(),
+        annual_selection_issue: None,
         proxy: None,
         filings: Vec::new(),
         history_files: Vec::new(),
@@ -302,10 +300,7 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
         }
         let report_date = column_optional_text(rows, "reportDate", forms.len(), index)?;
         let items = column_optional_text(rows, "items", forms.len(), index)?;
-        let annual = matches!(
-            form,
-            "10-K" | "20-F" | "40-F" | "10-K/A" | "20-F/A" | "40-F/A"
-        );
+        let annual = annual_form_base(form).is_some();
         let proxy = form == "DEF 14A";
         let non_reliance = form == "8-K"
             && items
@@ -313,6 +308,14 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
                 .is_some_and(|value| value.split(',').any(|item| item.trim() == "4.02"));
         if !(annual || proxy || non_reliance) {
             continue;
+        }
+        if let Some(report_date) = report_date.as_deref().filter(|value| !value.is_empty()) {
+            validate_date(report_date)?;
+            if annual && report_date > filing_date {
+                return Err(Error::Source(
+                    "SEC annual report date is later than its filing date".into(),
+                ));
+            }
         }
         let accession = text(accession)?;
         let primary = text(document)?;
@@ -327,19 +330,13 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
             amended_annual: matches!(form, "10-K/A" | "20-F/A" | "40-F/A"),
             non_reliance,
         });
-        let slot = if annual {
-            Some(&mut selected.annual)
-        } else if proxy {
-            Some(&mut selected.proxy)
-        } else {
-            None
-        };
-        if let Some(slot) = slot
-            && slot
+        if proxy
+            && selected
+                .proxy
                 .as_ref()
                 .is_none_or(|previous| filing_date > previous.filing_date.as_str())
         {
-            *slot = Some(Document {
+            selected.proxy = Some(Document {
                 accession: accession.into(),
                 primary: primary.into(),
                 filing_date: filing_date.into(),
@@ -347,7 +344,115 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
         }
     }
     selected.filings.sort();
+    select_annual(&mut selected);
     Ok(selected)
+}
+
+fn annual_form_base(form: &str) -> Option<&str> {
+    match form {
+        "10-K" | "10-K/A" => Some("10-K"),
+        "20-F" | "20-F/A" => Some("20-F"),
+        "40-F" | "40-F/A" => Some("40-F"),
+        _ => None,
+    }
+}
+
+fn select_annual(documents: &mut Documents) {
+    documents.annual = None;
+    documents.annual_amendments.clear();
+    documents.annual_selection_issue = None;
+    let annuals: Vec<&FilingEvidence> = documents
+        .filings
+        .iter()
+        .filter(|filing| annual_form_base(&filing.form).is_some())
+        .collect();
+    if annuals.is_empty() {
+        return;
+    }
+    let Some(latest_period) = annuals
+        .iter()
+        .filter_map(|filing| filing.report_date.as_deref())
+        .max()
+    else {
+        documents.annual_selection_issue =
+            Some("annual filing reporting period is unavailable".into());
+        return;
+    };
+    let originals: Vec<&FilingEvidence> = annuals
+        .iter()
+        .copied()
+        .filter(|filing| {
+            !filing.amended_annual && filing.report_date.as_deref() == Some(latest_period)
+        })
+        .collect();
+    if originals.len() != 1 {
+        documents.annual_selection_issue = Some(if originals.is_empty() {
+            "latest annual reporting period has no indexed original filing".into()
+        } else {
+            "latest annual reporting period has multiple indexed original filings".into()
+        });
+        return;
+    }
+    let Some(original) = originals.first().copied() else {
+        documents.annual_selection_issue =
+            Some("latest annual original could not be selected".into());
+        return;
+    };
+    let original_form = annual_form_base(&original.form).unwrap_or_default();
+    if annuals
+        .iter()
+        .any(|filing| filing.report_date.is_none() && filing.filing_date.as_str() >= latest_period)
+    {
+        documents.annual_selection_issue = Some(
+            "an annual filing at or after the latest original has no report date; period applicability is unresolved"
+                .into(),
+        );
+        return;
+    }
+    let same_period_amendments: Vec<&FilingEvidence> = annuals
+        .iter()
+        .copied()
+        .filter(|filing| {
+            filing.amended_annual && filing.report_date.as_deref() == Some(latest_period)
+        })
+        .collect();
+    if same_period_amendments
+        .iter()
+        .any(|filing| annual_form_base(&filing.form) != Some(original_form))
+    {
+        documents.annual_selection_issue =
+            Some("same-period annual amendment does not match the original form".into());
+        return;
+    }
+    if same_period_amendments
+        .iter()
+        .any(|filing| filing.filing_date < original.filing_date)
+    {
+        documents.annual_selection_issue =
+            Some("same-period annual amendment predates its indexed original".into());
+        return;
+    }
+    if same_period_amendments.len() > MAX_ANNUAL_AMENDMENTS {
+        documents.annual_selection_issue =
+            Some("same-period annual amendment count exceeds the bounded capture limit".into());
+        return;
+    }
+    documents.annual = Some(Document {
+        accession: original.accession.clone(),
+        primary: original.primary_document.clone(),
+        filing_date: original.filing_date.clone(),
+    });
+    documents.annual_amendments = same_period_amendments
+        .into_iter()
+        .map(|filing| Document {
+            accession: filing.accession.clone(),
+            primary: filing.primary_document.clone(),
+            filing_date: filing.filing_date.clone(),
+        })
+        .collect();
+    documents.annual_amendments.sort_by(|left, right| {
+        (&left.filing_date, &left.accession).cmp(&(&right.filing_date, &right.accession))
+    });
 }
 
 fn history_coverage(
@@ -579,6 +684,151 @@ mod ticker_map_tests {
         assert!(matches!(
             resolve_ticker(&map, "NONE"),
             TickerResolution::Missing
+        ));
+    }
+}
+
+#[cfg(test)]
+mod annual_selection_tests {
+    use crate::model::FilingEvidence;
+
+    use super::{Documents, select_annual};
+
+    fn filing(form: &str, accession: &str, filed: &str, period: Option<&str>) -> FilingEvidence {
+        FilingEvidence {
+            form: form.into(),
+            accession: accession.into(),
+            filing_date: filed.into(),
+            report_date: period.map(str::to_owned),
+            primary_document: "annual.htm".into(),
+            items: None,
+            amended_annual: form.ends_with("/A"),
+            non_reliance: false,
+        }
+    }
+
+    fn documents(filings: Vec<FilingEvidence>) -> Documents {
+        Documents {
+            annual: None,
+            annual_amendments: Vec::new(),
+            annual_selection_issue: None,
+            proxy: None,
+            filings,
+            history_files: Vec::new(),
+            history_complete: false,
+            oldest_recent_date: None,
+        }
+    }
+
+    #[test]
+    fn same_day_original_and_amendment_pair_selects_original_body() {
+        let mut indexed = documents(vec![
+            filing(
+                "10-K",
+                "0000002488-26-000018",
+                "2026-02-04",
+                Some("2025-12-27"),
+            ),
+            filing(
+                "10-K/A",
+                "0000002488-26-000021",
+                "2026-02-04",
+                Some("2025-12-27"),
+            ),
+        ]);
+        select_annual(&mut indexed);
+        assert_eq!(
+            indexed.annual.as_ref().map(|doc| doc.accession.as_str()),
+            Some("0000002488-26-000018")
+        );
+        assert_eq!(indexed.annual_amendments.len(), 1);
+        assert_eq!(
+            indexed.annual_amendments[0].accession,
+            "0000002488-26-000021"
+        );
+        assert!(indexed.annual_selection_issue.is_none());
+    }
+
+    #[test]
+    fn older_period_amendment_filed_later_does_not_displace_newer_original() {
+        let mut indexed = documents(vec![
+            filing("10-K", "issuer-1", "2026-02-01", Some("2025-12-31")),
+            filing("10-K/A", "issuer-2", "2026-03-01", Some("2024-12-31")),
+        ]);
+        select_annual(&mut indexed);
+        assert_eq!(
+            indexed.annual.as_ref().map(|doc| doc.accession.as_str()),
+            Some("issuer-1")
+        );
+        assert!(indexed.annual_amendments.is_empty());
+        assert!(indexed.annual_selection_issue.is_none());
+    }
+
+    #[test]
+    fn missing_or_ambiguous_latest_original_fails_closed() {
+        let cases = [
+            vec![
+                filing("10-K", "old", "2025-02-01", Some("2024-12-31")),
+                filing("10-K/A", "new-amendment", "2026-02-01", Some("2025-12-31")),
+            ],
+            vec![
+                filing("10-K", "one", "2026-02-01", Some("2025-12-31")),
+                filing("10-K", "two", "2026-02-02", Some("2025-12-31")),
+            ],
+        ];
+        for rows in cases {
+            let mut indexed = documents(rows);
+            select_annual(&mut indexed);
+            assert!(indexed.annual.is_none());
+            assert!(indexed.annual_selection_issue.is_some());
+        }
+    }
+
+    #[test]
+    fn later_undated_annual_blocks_older_known_period() {
+        let mut indexed = documents(vec![
+            filing("10-K", "known", "2026-02-01", Some("2025-12-31")),
+            filing("10-K/A", "unknown", "2026-03-01", None),
+        ]);
+        select_annual(&mut indexed);
+        assert!(indexed.annual.is_none());
+        assert!(indexed.annual_selection_issue.is_some());
+    }
+
+    #[test]
+    fn undated_filing_after_report_period_blocks_later_filed_known_original() {
+        let mut indexed = documents(vec![
+            filing("10-K", "late-original", "2026-02-01", Some("2024-12-31")),
+            filing("10-K", "undated", "2025-10-01", None),
+        ]);
+        select_annual(&mut indexed);
+        assert!(indexed.annual.is_none());
+        assert!(indexed.annual_selection_issue.is_some());
+    }
+
+    #[test]
+    fn same_period_amendment_before_original_is_rejected() {
+        let mut indexed = documents(vec![
+            filing("10-K/A", "amendment", "2026-01-31", Some("2025-12-31")),
+            filing("10-K", "original", "2026-02-01", Some("2025-12-31")),
+        ]);
+        select_annual(&mut indexed);
+        assert!(indexed.annual.is_none());
+        assert!(indexed.annual_selection_issue.is_some());
+    }
+
+    #[test]
+    fn annual_report_date_after_filing_date_is_rejected() {
+        let rows = serde_json::json!({
+            "form": ["10-K"],
+            "accessionNumber": ["0000000001-26-000001"],
+            "filingDate": ["2026-02-01"],
+            "reportDate": ["2026-12-31"],
+            "primaryDocument": ["annual.htm"]
+        });
+        assert!(matches!(
+            super::parse_filing_rows(&rows, "2026-12-03", None),
+            Err(crate::error::Error::Source(_))
         ));
     }
 }

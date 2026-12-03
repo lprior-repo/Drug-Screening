@@ -404,6 +404,15 @@ fn sec_sources(
                 None => filing_history_complete = false,
             }
         }
+        if let Some(detail) = &documents.annual_selection_issue {
+            add_gap(
+                &mut collector.gaps,
+                Some(&issuer.id),
+                Dataset::SecSubmissions,
+                "annual_filing_period_unresolved",
+                detail,
+            )?;
+        }
     }
     issuer.filing_history_complete = Some(filing_history_complete);
     if !filing_history_complete {
@@ -434,6 +443,36 @@ fn sec_sources(
             provider,
             collector,
         )?;
+    }
+    if let Some(documents) = &documents {
+        for amendment in &documents.annual_amendments {
+            sec_document(
+                issuer,
+                cik,
+                Dataset::AnnualReportAmendment,
+                Some(amendment),
+                options.sec_text,
+                provider,
+                collector,
+            )?;
+        }
+        if documents.annual_selection_issue.is_some()
+            && documents.filings.iter().any(|filing| filing.amended_annual)
+        {
+            let request = Request {
+                dataset: Dataset::AnnualReportAmendment,
+                subject: Some(issuer.id.clone()),
+                service: Service::Sec,
+                endpoint: "unresolved-annual-amendment-context".into(),
+                query: Vec::new(),
+            };
+            collector.not_requested(
+                &request,
+                provider.synthetic(),
+                "annual_amendment_context_unresolved",
+                "annual amendment bodies were not assigned to a unique latest-period original",
+            )?;
+        }
     }
     if let Some(documents) = documents {
         issuer.filings = documents.filings;

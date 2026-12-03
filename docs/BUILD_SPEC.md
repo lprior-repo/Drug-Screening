@@ -243,6 +243,14 @@ Each filter gets a verdict of pass, fail or unknown, plus the question ids a fai
 - Ready for decision requires Filters 1, 2, 3 and 5 to pass, Filter 6 to pass under the growth lens, price at or below trigger, and a run-level note.
 - A new annual filing, an amended report or a non-reliance notice makes the stored answers stale and re-queues the company.
 
+### Annual report amendments
+
+For a managed SEC refresh, choose the latest annual reporting period by indexed `reportDate`, then bind the annual body to the unique original filing for that period. A later-filed amendment from an older period does not replace a newer original. Pair amendments only when CIK, base form, and exact `reportDate` match; bind downloaded bodies by the SEC archive accession path and primary document, not by filename alone. Capture the original and up to four same-period amendment bodies as separate, hashed sources.
+
+If the latest period has no unique original, an annual period is missing or malformed, or an amendment predates its original, withhold annual-backed research and keep the result Unknown. Same-day amendments are still shown as separately attributed excerpts, but their order is unresolved and affected answers remain Unknown. A missing amendment body or requested section also leaves affected answers Unknown. Packs expose the original and amendment excerpts with their own accession references. The normal answer workflow can resolve a question when the captured pack contains the applicable, ordered amendment excerpt and the answer cites that excerpt verbatim; no separate approval state is added. When the amendment’s scope or effect cannot be established from the captured material, retain Unknown and acquire or review sufficiently scoped evidence before answering.
+
+Historical snapshots without amendment acquisition records or annual-period gap records keep their prior pack and invalidation semantics. A managed amendment attempt, including a failed body request, or an unresolved annual-period selection changes the filing stamp so an older answer cannot silently survive a new unresolved amendment context.
+
 ## Recall safeguards
 
 The design accepts extra research on borderline companies in exchange for not dropping a good one.

@@ -17,8 +17,8 @@ use crate::{
     },
     policy::Policy,
     research::{
-        EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES, PackAssemblyInput, QuestionRegistry,
-        extract_html_sections, section_terms,
+        AnnualReportAmendmentEvidence, EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES,
+        PackAssemblyInput, QuestionRegistry, extract_html_sections, section_terms,
     },
     sources::{ReconciliationStatus, reconcile_companyfacts_for_accession_period},
     store::Store,
@@ -274,7 +274,9 @@ pub fn qualify(
             };
             group.attempts = group.attempts.saturating_add(1);
             let docs = load_documents(store, data, issuer.id.as_str())?;
-            let filing = latest_annual(&issuer.filings);
+            let filing = docs.annual.as_ref().and_then(|doc| {
+                annual_filing_for_source(&doc.source, &issuer.filings, issuer.cik.as_deref())
+            });
             let proxy_filing = latest_proxy(&issuer.filings);
             let filing_id = filing
                 .map(|f| f.accession.as_str())
@@ -288,12 +290,36 @@ pub fn qualify(
                 .unwrap_or(fallback_hash.as_str());
             let requires_annual = document_sources.contains(&"annual_report");
             let needs_proxy = document_sources.contains(&"proxy");
+            let mut amendment_failure = None;
+            let amendments = if requires_annual {
+                match filing {
+                    Some(filing) => match load_annual_amendments(
+                        store,
+                        data,
+                        issuer,
+                        filing,
+                        docs.annual.as_ref().map(|doc| doc.source.as_str()),
+                    ) {
+                        Ok(amendments) => amendments,
+                        Err(Error::Integrity(detail)) => return Err(Error::Integrity(detail)),
+                        Err(error) => {
+                            amendment_failure = Some(error.to_string());
+                            Vec::new()
+                        }
+                    },
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
             let result = if requires_annual && filing.is_none() {
                 Err(Error::NotFound(
                     "annual report payload has no indexed filing accession".into(),
                 ))
+            } else if let Some(detail) = amendment_failure.as_ref() {
+                Err(Error::NotFound(detail.clone()))
             } else {
-                EvidencePack::assemble(
+                EvidencePack::assemble_with_amendments(
                     registry,
                     PackAssemblyInput {
                         subject_id: security.ticker.clone(),
@@ -311,6 +337,7 @@ pub fn qualify(
                         raised_flags: Vec::new(),
                         max_excerpt_bytes: excerpt_cap_bytes,
                     },
+                    amendments,
                 )
             };
             let (extracted_sources, source_failures, section_count) = if result.is_err() {
@@ -358,9 +385,25 @@ pub fn qualify(
                         Err(error) => source_failures.push((source.to_string(), error)),
                     }
                 }
+                if let Some(detail) = amendment_failure.as_ref() {
+                    if let Some((_, error)) = source_failures
+                        .iter_mut()
+                        .find(|(source, _)| source == "annual_report")
+                    {
+                        *error = Error::NotFound(format!(
+                            "{error}; amendment context unresolved: {detail}"
+                        ));
+                    } else {
+                        source_failures.push((
+                            "annual_report".into(),
+                            Error::NotFound(format!("amendment context unresolved: {detail}")),
+                        ));
+                    }
+                    extracted_sources.retain(|source| source != "annual_report");
+                }
                 (extracted_sources, source_failures, section_count)
             } else if let Ok(pack) = &result {
-                let extracted_sources = document_sources
+                let mut extracted_sources: Vec<String> = document_sources
                     .iter()
                     .filter(|source| {
                         pack.sections
@@ -369,12 +412,32 @@ pub fn qualify(
                     })
                     .map(|source| (*source).to_string())
                     .collect();
-                (extracted_sources, Vec::new(), pack.sections.len())
+                let amendment_unresolved = pack.extraction_gaps.iter().any(|gap| {
+                    gap.starts_with("annual_report_amendment_without_requested_section:")
+                        || gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                });
+                if amendment_unresolved {
+                    extracted_sources.retain(|source| source != "annual_report");
+                }
+                let source_failures = if amendment_unresolved {
+                    vec![(
+                        "annual_report".to_string(),
+                        Error::NotFound(
+                            "annual amendment excerpt is absent or amendment chronology is unresolved".into(),
+                        ),
+                    )]
+                } else {
+                    Vec::new()
+                };
+                (extracted_sources, source_failures, pack.sections.len())
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
             let is_success = result.as_ref().is_ok_and(|pack| {
-                document_sources.iter().all(|source| {
+                pack.extraction_gaps.iter().all(|gap| {
+                    !gap.starts_with("annual_report_amendment_without_requested_section:")
+                        && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                }) && document_sources.iter().all(|source| {
                     pack.source_refs
                         .iter()
                         .any(|reference| reference.kind == **source)
@@ -599,6 +662,7 @@ pub fn qualify(
 struct Document {
     hash: String,
     bytes: Vec<u8>,
+    source: String,
 }
 #[derive(Default)]
 struct Documents {
@@ -619,6 +683,7 @@ fn load_documents(store: &Store, data: &Snapshot, issuer_id: &str) -> Result<Doc
                         payload.dataset.clone(),
                         issuer_id,
                         &payload.hash,
+                        &payload.source,
                     )
             })
             .max_by(|a, b| a.retrieved_at.cmp(&b.retrieved_at));
@@ -627,6 +692,7 @@ fn load_documents(store: &Store, data: &Snapshot, issuer_id: &str) -> Result<Doc
             let doc = Document {
                 hash: reference.hash.clone(),
                 bytes,
+                source: reference.source.clone(),
             };
             if dataset == Dataset::AnnualReport {
                 docs.annual = Some(doc);
@@ -637,14 +703,201 @@ fn load_documents(store: &Store, data: &Snapshot, issuer_id: &str) -> Result<Doc
     }
     Ok(docs)
 }
-fn successful_attribution(data: &Snapshot, dataset: Dataset, subject: &str, hash: &str) -> bool {
+fn successful_attribution(
+    data: &Snapshot,
+    dataset: Dataset,
+    subject: &str,
+    hash: &str,
+    source: &str,
+) -> bool {
     data.attempts.iter().any(|attempt| {
         attempt.dataset == dataset
             && attempt.subject.as_deref() == Some(subject)
             && attempt.state == AttemptState::Success
             && attempt.payload_hash.as_deref() == Some(hash)
+            && attempt.source == source
     })
 }
+
+fn load_annual_amendments(
+    store: &Store,
+    data: &Snapshot,
+    issuer: &crate::model::Issuer,
+    original: &FilingEvidence,
+    selected_source: Option<&str>,
+) -> Result<Vec<AnnualReportAmendmentEvidence>> {
+    if data.gaps.iter().any(|gap| {
+        gap.subject.as_deref() == Some(issuer.id.as_str())
+            && gap.dataset == Dataset::SecSubmissions
+            && gap.code == "annual_filing_period_unresolved"
+    }) {
+        return Err(Error::NotFound(
+            "latest indexed annual period is unresolved; no annual source can be advanced".into(),
+        ));
+    }
+    let attempts_present = data.attempts.iter().any(|attempt| {
+        attempt.dataset == Dataset::AnnualReportAmendment
+            && attempt.subject.as_deref() == Some(issuer.id.as_str())
+    });
+    if !attempts_present {
+        return Ok(Vec::new());
+    }
+    let Some(cik) = issuer.cik.as_deref() else {
+        return Err(Error::NotFound(
+            "verified CIK is required to bind annual amendment documents".into(),
+        ));
+    };
+    let Some(selected_source) = selected_source else {
+        return Err(Error::NotFound(
+            "selected original annual body is absent".into(),
+        ));
+    };
+    let selected_payloads: Vec<_> = data
+        .payloads
+        .iter()
+        .filter(|payload| {
+            payload.dataset == Dataset::AnnualReport
+                && payload.subject.as_deref() == Some(issuer.id.as_str())
+                && payload.source == selected_source
+                && successful_attribution(
+                    data,
+                    Dataset::AnnualReport,
+                    &issuer.id,
+                    &payload.hash,
+                    &payload.source,
+                )
+        })
+        .collect();
+    if selected_payloads.len() != 1 {
+        return Err(Error::Integrity(
+            "selected original annual body is not uniquely attributed".into(),
+        ));
+    }
+    if !archive_source_matches(selected_source, cik, original) {
+        return Err(Error::Integrity(
+            "selected annual body does not match its indexed CIK, accession and document".into(),
+        ));
+    }
+    if original.amended_annual {
+        return Err(Error::Integrity(
+            "managed annual source selected an amendment as its original".into(),
+        ));
+    }
+    let Some(period) = original.report_date.as_deref() else {
+        return Err(Error::NotFound(
+            "annual amendment period cannot be paired without reportDate".into(),
+        ));
+    };
+    let Some(base_form) = annual_form_base(&original.form) else {
+        return Err(Error::Integrity(
+            "selected annual body has a nonannual form".into(),
+        ));
+    };
+    let mut applicable: Vec<&FilingEvidence> = issuer
+        .filings
+        .iter()
+        .filter(|filing| {
+            filing.amended_annual
+                && annual_form_base(&filing.form) == Some(base_form)
+                && filing.report_date.as_deref() == Some(period)
+        })
+        .collect();
+    applicable.sort_by(|left, right| {
+        (&left.filing_date, &left.accession).cmp(&(&right.filing_date, &right.accession))
+    });
+    if applicable.is_empty() {
+        return Err(Error::Integrity(
+            "annual amendment attempt has no exact-period index row".into(),
+        ));
+    }
+    if applicable.len() > 4 {
+        return Err(Error::Limit(
+            "same-period annual amendments exceed the qualification bound".into(),
+        ));
+    }
+    let chronology_ambiguous = applicable.windows(2).any(|pair| {
+        pair.first()
+            .zip(pair.get(1))
+            .is_some_and(|(left, right)| left.filing_date == right.filing_date)
+    });
+    let mut amendments = Vec::new();
+    for filing in applicable {
+        let matches: Vec<_> = data
+            .payloads
+            .iter()
+            .filter(|payload| {
+                payload.dataset == Dataset::AnnualReportAmendment
+                    && payload.subject.as_deref() == Some(issuer.id.as_str())
+                    && successful_attribution(
+                        data,
+                        Dataset::AnnualReportAmendment,
+                        &issuer.id,
+                        &payload.hash,
+                        &payload.source,
+                    )
+                    && archive_source_matches(&payload.source, cik, filing)
+            })
+            .collect();
+        if matches.len() != 1 {
+            return Err(Error::NotFound(format!(
+                "indexed annual amendment {} body is missing or not uniquely attributed",
+                filing.accession
+            )));
+        }
+        let Some(payload) = matches.first().copied() else {
+            return Err(Error::Integrity(
+                "annual amendment payload binding disappeared".into(),
+            ));
+        };
+        amendments.push(AnnualReportAmendmentEvidence {
+            reference: format!(
+                "{}/{} ({} filed {}; report period {})",
+                filing.accession, filing.primary_document, filing.form, filing.filing_date, period
+            ),
+            filing_date: filing.filing_date.clone(),
+            hash: payload.hash.clone(),
+            html: store.payload_bytes(&payload.hash)?,
+            chronology_ambiguous,
+        });
+    }
+    Ok(amendments)
+}
+
+fn annual_filing_for_source<'a>(
+    source: &str,
+    filings: &'a [FilingEvidence],
+    cik: Option<&str>,
+) -> Option<&'a FilingEvidence> {
+    let cik = cik?;
+    filings.iter().find(|filing| {
+        annual_form_base(&filing.form).is_some() && archive_source_matches(source, cik, filing)
+    })
+}
+
+fn annual_form_base(form: &str) -> Option<&str> {
+    match form {
+        "10-K" | "10-K/A" => Some("10-K"),
+        "20-F" | "20-F/A" => Some("20-F"),
+        "40-F" | "40-F/A" => Some("40-F"),
+        _ => None,
+    }
+}
+
+fn archive_source_matches(source: &str, cik: &str, filing: &FilingEvidence) -> bool {
+    let cik_path = cik.trim_start_matches('0');
+    let accession = filing.accession.replace('-', "");
+    if cik_path.is_empty() {
+        return false;
+    }
+    let components: Vec<&str> = source.split('/').collect();
+    components.windows(4).any(|window| {
+        window.first() == Some(&"data")
+            && window.get(1) == Some(&cik_path)
+            && window.get(2) == Some(&accession.as_str())
+            && window.get(3) == Some(&filing.primary_document.as_str())
+    })
+}
+
 fn extraction_groups(registry: &QuestionRegistry) -> Vec<(String, Vec<u8>)> {
     let mut groups = Vec::new();
     let light: BTreeSet<u8> = registry
@@ -712,12 +965,6 @@ fn load_snapshot_policy(store: &Store, data: &Snapshot) -> Result<Policy> {
     let policy: Policy = toml::from_str(text)?;
     policy.validate()?;
     Ok(policy)
-}
-fn latest_annual(filings: &[FilingEvidence]) -> Option<&FilingEvidence> {
-    filings
-        .iter()
-        .filter(|filing| is_annual_filing(filing))
-        .max_by(|a, b| (&a.filing_date, &a.accession).cmp(&(&b.filing_date, &b.accession)))
 }
 fn is_annual_filing(filing: &FilingEvidence) -> bool {
     matches!(
@@ -858,6 +1105,7 @@ fn check_references(
                     Dataset::SecCompanyFacts,
                     &entry.issuer_id,
                     &payload.hash,
+                    &payload.source,
                 )
         });
         let Some(source) = source else {
@@ -1042,8 +1290,9 @@ fn roles_complete(entries: &[ReferenceEntryResult]) -> bool {
 
 #[cfg(test)]
 mod extraction_diagnostic_tests {
-    use super::diagnose_source_extraction;
+    use super::{archive_source_matches, diagnose_source_extraction};
     use crate::error::Error;
+    use crate::model::FilingEvidence;
 
     #[test]
     fn annual_success_does_not_mask_headingless_proxy_failure() {
@@ -1062,5 +1311,39 @@ mod extraction_diagnostic_tests {
             diagnose_source_extraction("proxy", Some(proxy), true, None, &terms, 4096);
         assert!(annual_result.is_ok());
         assert!(matches!(proxy_result, Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn annual_source_binding_requires_cik_accession_and_primary_document() {
+        let filing = FilingEvidence {
+            form: "10-K".into(),
+            accession: "0000000001-26-000001".into(),
+            filing_date: "2026-02-01".into(),
+            report_date: Some("2025-12-31".into()),
+            primary_document: "annual.htm".into(),
+            items: None,
+            amended_annual: false,
+            non_reliance: false,
+        };
+        assert!(archive_source_matches(
+            "sec/Archives/edgar/data/1/000000000126000001/annual.htm",
+            "0000000001",
+            &filing
+        ));
+        assert!(!archive_source_matches(
+            "sec/Archives/edgar/data/2/000000000126000001/annual.htm",
+            "0000000001",
+            &filing
+        ));
+        assert!(!archive_source_matches(
+            "sec/Archives/edgar/data/1/000000000126000002/annual.htm",
+            "0000000001",
+            &filing
+        ));
+        assert!(!archive_source_matches(
+            "sec/Archives/edgar/data/1/000000000126000001/other.htm",
+            "0000000001",
+            &filing
+        ));
     }
 }

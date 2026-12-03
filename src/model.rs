@@ -36,6 +36,7 @@ pub enum Dataset {
     SecSubmissionHistory,
     ShareBasisMetadata,
     AnnualReport,
+    AnnualReportAmendment,
     Proxy,
 }
 

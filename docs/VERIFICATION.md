@@ -47,6 +47,12 @@ Separately, the SEC submissions parser bound is raised from 5,000 to 30,000 rows
 
 Candidate per-position outcomes are preserved in [candidate filing coverage](../evidence/live-2026-12-02/filing-coverage-candidate.csv). They supplement, and do not replace, the final reviewed 383/504 artifact above.
 
+### Prospective annual amendment selection
+
+The frozen filing index contains 13 amendment-only annual captures: each captured body is a 10-K/A, and each has an indexed same-CIK, same-form, exact-report-period original that was not captured in that snapshot. AMD (CIK 0000002488) demonstrates why accession and period binding matter: its 10-K and 10-K/A share a filing date, but have distinct accession numbers. The selector now chooses a unique original for the latest `reportDate`, captures matching amendments as separate sources, and keeps amendment-backed research Unknown when an applicable excerpt is missing or ordering is ambiguous. Older-period amendments cannot displace a newer annual original. No fresh acquisition or uncaptured body was added; the frozen snapshot and prior 383/504 and 396/504 evidence artifacts were not replaced by this acquisition-path change.
+
+Regression tests cover same-day original/amendment pairs, a later-filed older-period amendment, missing or duplicate originals, later undated annual filings, an amendment predating its original, separate amendment source references, missing amendment sections, and original-only answers in a managed amended pack. Resolution remains within the ordinary pack/answer workflow: cite an applicable excerpt from the latest ordered amendment when it establishes scope; otherwise preserve Unknown. Legacy snapshots without amendment attempts or annual-period gap records retain their existing stamp path. Failed amendment attempts and unresolved annual-period selection gaps are included in the new managed stamp and cannot reuse an answer from the earlier context.
+
 | Candidate receipt | SHA-256 |
 | --- | --- |
 | Follow-up release executable | `f749c065fb2f2ded4799d6521bbbd891c5a7a9ea1606418cdc507a1d2c2a2ab9` |
