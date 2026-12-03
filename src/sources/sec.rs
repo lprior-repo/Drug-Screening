@@ -15,7 +15,10 @@ use crate::model::{Dataset, FilingEvidence, RawPayload, validate_date};
 use super::parse;
 use super::transport::{Request, Service};
 
-const MAX_RECENT_FILINGS: usize = 5_000;
+// The SEC recent list can grow above 5,000 for frequent filers. Keep the
+// parser bound above the largest captured current-list (26,505 rows) while
+// remaining bounded by the 32 MiB payload ceiling.
+const MAX_RECENT_FILINGS: usize = 30_000;
 const MAX_HISTORY_FILES: usize = 1_000;
 const MAX_TICKER_ROWS: usize = 20_000;
 
@@ -528,7 +531,22 @@ fn validate_document(accession: &str, document: &str) -> Result<()> {
 mod ticker_map_tests {
     use crate::model::{Dataset, RawPayload};
 
-    use super::{TickerResolution, resolve_ticker, ticker_map};
+    use super::{MAX_RECENT_FILINGS, TickerResolution, column, resolve_ticker, ticker_map};
+
+    #[test]
+    fn recent_filing_columns_accept_the_observed_bounded_size() {
+        let accepted = serde_json::Value::Array(vec![serde_json::Value::Null; MAX_RECENT_FILINGS]);
+        let rejected = serde_json::Value::Array(vec![
+            serde_json::Value::Null;
+            MAX_RECENT_FILINGS.saturating_add(1)
+        ]);
+
+        assert!(column(&serde_json::json!({"rows": accepted}), "rows").is_ok());
+        assert!(matches!(
+            column(&serde_json::json!({"rows": rejected}), "rows"),
+            Err(crate::error::Error::Limit(_))
+        ));
+    }
 
     #[test]
     fn class_punctuation_maps_only_through_a_unique_sec_symbol() {
