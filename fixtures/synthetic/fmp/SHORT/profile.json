@@ -1,0 +1,16 @@
+[
+  {
+    "symbol": "SHORT",
+    "companyName": "Synthetic Short History Labs",
+    "cik": null,
+    "sector": "Technology",
+    "industry": null,
+    "exchange": "NASDAQ",
+    "exchangeShortName": "NASDAQ",
+    "exchangeFullName": "Synthetic Nasdaq-shaped listing",
+    "currency": "USD",
+    "isEtf": false,
+    "isActivelyTrading": true,
+    "description": "Synthetic fixture. This is not a real issuer or security."
+  }
+]

@@ -1,0 +1,80 @@
+# Versioned defaults from docs/BUILD_SPEC.md. Decimal values are strings.
+# Snapshot slice stores these values; investment calculations are the next slice.
+version = 1
+circle_of_competence = []
+
+[normalization]
+tax_rate = "0.25"
+earnings_base = "average_margin_times_latest_revenue"
+
+[valuation]
+operating_discount_rate = "0.09"
+sector_discount_rate = "0.10"
+growth_years = 10
+growth_cap = "0.08"
+reinvestment_min = "0"
+reinvestment_max = "0.9"
+book_multiple_cap = "2.0"
+reit_maintenance_allowance = "0.15"
+pe_anchor = "15"
+pe_book_anchor = "22.5"
+required_ig_spread = "0.02"
+
+[margin]
+tier_a = "0.66"
+tier_b = "0.60"
+tier_c = "0.50"
+provisional_cap = "0.66"
+value_shock = "0.25"
+research_band = "1.25"
+
+[research]
+unknown_share = "0.25"
+audit_sample_size = 10
+light_pack_token_cap = 12000
+near_anchor_fraction = "0.10"
+
+[data]
+requested_annual_years = 11
+minimum_annual_years = 7
+target_annual_years = 10
+max_attempts = 3
+timeout_seconds = 30
+feed_spacing_ms = 250
+sec_spacing_ms = 200
+reconciliation_tolerance = "0.01"
+oldest_price_trading_days = 5
+# Source choice is explicit. CPI annualization/current-dollar convention is not
+# settled in slice 1; monthly observations are preserved without conversion.
+cpi_series = "CPIAUCSL"
+
+[quality]
+low_return_years = 6
+loss_years = 2
+revenue_decline = "0.20"
+dilution_rate = "0.02"
+dilution_years = 5
+restatement_years = 5
+goodwill_equity_fraction = "0.10"
+capex_depreciation_multiple = "1.5"
+high_capex_years = 6
+stressed_interest_coverage = "2"
+stressed_income_fraction = "0.60"
+
+[sector_groups]
+"Banks - Diversified" = "bank"
+"Banks - Regional" = "bank"
+"Financial - Credit Services" = "classification_required"
+"Financial - Capital Markets" = "classification_required"
+"Insurance - Life" = "insurer"
+"Insurance - Property & Casualty" = "insurer"
+"Insurance - Diversified" = "insurer"
+"Insurance - Reinsurance" = "insurer"
+"REIT - Industrial" = "equity_reit"
+"REIT - Office" = "equity_reit"
+"REIT - Residential" = "equity_reit"
+"REIT - Retail" = "equity_reit"
+"REIT - Healthcare Facilities" = "equity_reit"
+"REIT - Hotel & Motel" = "equity_reit"
+"REIT - Specialty" = "equity_reit"
+"REIT - Diversified" = "equity_reit"

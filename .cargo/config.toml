@@ -1,0 +1,4 @@
+[build]
+# Keep dependency build-script feature probes under the same nightly allowlist
+# as normal rustc invocations. No source feature currently needs either entry.
+rustflags = ["-Zallow-features=portable_simd,try_blocks"]

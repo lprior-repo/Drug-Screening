@@ -1,0 +1,792 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+
+use rust_decimal::Decimal;
+use screener::error::{Error, Result};
+use screener::model::{
+    AnnualRecord, AttemptState, Dataset, DatedObservation, FailedRefresh, FetchAttempt, Gap,
+    Issuer, MAX_PAYLOAD_BYTES, MAX_SECURITIES, MacroSeries, Observation, Provenance, RawPayload,
+    SCHEMA_VERSION, Security, Snapshot, SnapshotDraft, SnapshotMode, Split, Universe, sha256,
+};
+use screener::store::Store;
+
+const CAPTURE: &str = "2026-12-02T12:00:00Z";
+const DATE: &str = "2026-12-02";
+const ISSUER: &str = "cik:0000000001";
+
+fn raw(dataset: Dataset, subject: Option<&str>, bytes: &[u8]) -> Result<RawPayload> {
+    let source = if dataset == Dataset::Policy {
+        "local:policy.toml"
+    } else {
+        "synthetic:test"
+    };
+    RawPayload::new(
+        source,
+        dataset,
+        subject.map(str::to_owned),
+        CAPTURE,
+        bytes.to_vec(),
+    )
+}
+
+fn observed(payload: &RawPayload, amount: i64, date: &str, location: &str) -> Observation {
+    Observation::Value {
+        amount: Decimal::from(amount),
+        provenance: Provenance {
+            payload_hash: payload.reference.hash.clone(),
+            source: payload.reference.source.clone(),
+            location: location.into(),
+            fiscal_period: Some(date.into()),
+            unit: "USD".into(),
+            retrieved_at: CAPTURE.into(),
+            transformations: Vec::new(),
+        },
+    }
+}
+
+fn attempt(payload: &RawPayload) -> FetchAttempt {
+    FetchAttempt {
+        source: payload.reference.source.clone(),
+        dataset: payload.reference.dataset.clone(),
+        subject: payload.reference.subject.clone(),
+        state: AttemptState::Success,
+        payload_hash: Some(payload.reference.hash.clone()),
+        detail: String::new(),
+    }
+}
+
+fn annual(payload: &RawPayload, year: i32, date: &str, amount: i64) -> AnnualRecord {
+    AnnualRecord {
+        fiscal_year: year,
+        period_end: date.into(),
+        currency: "USD".into(),
+        fields: BTreeMap::from([(
+            "revenue".into(),
+            observed(payload, amount, date, "/0/revenue"),
+        )]),
+    }
+}
+
+fn draft() -> Result<SnapshotDraft> {
+    let policy = raw(Dataset::Policy, None, b"schema_version = 1\n")?;
+    let universe = raw(
+        Dataset::Constituents,
+        None,
+        br#"[{"symbol":"AAA"},{"symbol":"AAA.B"}]"#,
+    )?;
+    let income = raw(
+        Dataset::Income,
+        Some("AAA"),
+        br#"[{"revenue":100},{"revenue":90}]"#,
+    )?;
+    let price_a = raw(Dataset::Prices, Some("AAA"), br#"[{"close":50}]"#)?;
+    let price_b = raw(Dataset::Prices, Some("AAA.B"), br#"[{"close":60}]"#)?;
+    let splits = raw(
+        Dataset::Splits,
+        Some("AAA"),
+        br#"[{"numerator":2,"denominator":1}]"#,
+    )?;
+    let cpi = raw(
+        Dataset::Cpi,
+        Some("CPIAUCSL"),
+        br#"{"observations":[{"value":"300"}]}"#,
+    )?;
+    let yields = raw(
+        Dataset::IgYield,
+        Some("BAMLC0A0CMEY"),
+        br#"{"observations":[{"value":"5"}]}"#,
+    )?;
+    let securities = vec![
+        Security {
+            ticker: "AAA".into(),
+            issuer_id: ISSUER.into(),
+            exchange: Some("NYSE".into()),
+            price: observed(&price_a, 50, DATE, "/0/close"),
+            price_date: Some(DATE.into()),
+            splits: vec![
+                Split {
+                    date: "2020-06-01".into(),
+                    numerator: observed(&splits, 2, "2020-06-01", "/0/numerator"),
+                    denominator: observed(&splits, 1, "2020-06-01", "/0/denominator"),
+                },
+                Split {
+                    date: "2022-06-01".into(),
+                    numerator: observed(&splits, 3, "2022-06-01", "/1/numerator"),
+                    denominator: observed(&splits, 1, "2022-06-01", "/1/denominator"),
+                },
+            ],
+            share_basis: Some("reported".into()),
+        },
+        Security {
+            ticker: "AAA.B".into(),
+            issuer_id: ISSUER.into(),
+            exchange: Some("NYSE".into()),
+            price: observed(&price_b, 60, DATE, "/0/close"),
+            price_date: Some(DATE.into()),
+            splits: Vec::new(),
+            share_basis: Some("reported".into()),
+        },
+    ];
+    let macro_series = vec![
+        MacroSeries {
+            series_id: "CPIAUCSL".into(),
+            observations: vec![
+                DatedObservation {
+                    date: "2026-10-01".into(),
+                    value: observed(&cpi, 300, "2026-10-01", "/observations/0/value"),
+                },
+                DatedObservation {
+                    date: "2026-11-01".into(),
+                    value: observed(&cpi, 301, "2026-11-01", "/observations/1/value"),
+                },
+            ],
+        },
+        MacroSeries {
+            series_id: "BAMLC0A0CMEY".into(),
+            observations: vec![DatedObservation {
+                date: DATE.into(),
+                value: observed(&yields, 5, DATE, "/observations/0/value"),
+            }],
+        },
+    ];
+    let policy_hash = policy.reference.hash.clone();
+    let issuers = vec![Issuer {
+        id: ISSUER.into(),
+        cik: Some("0000000001".into()),
+        name: "Synthetic dual-class issuer".into(),
+        sector: Some("Industrials".into()),
+        industry: Some("Test fixtures".into()),
+        annuals: vec![
+            annual(&income, 2024, "2024-12-31", 90),
+            annual(&income, 2025, "2025-12-31", 100),
+        ],
+    }];
+    let payloads = vec![
+        policy, universe, income, price_a, price_b, splits, cpi, yields,
+    ];
+    let snapshot = Snapshot {
+        schema_version: SCHEMA_VERSION,
+        producer_version: screener::ENGINE_VERSION.into(),
+        as_of: DATE.into(),
+        captured_at: CAPTURE.into(),
+        mode: SnapshotMode::Fixture,
+        policy_hash,
+        universe: Universe {
+            source: "synthetic:test".into(),
+            membership_complete: false,
+            cross_check: "synthetic fixture only".into(),
+            etf_only: vec!["XAA".into(), "XBB".into()],
+            feed_only: vec!["YAA".into(), "YBB".into()],
+        },
+        issuers,
+        securities,
+        macro_series,
+        payloads: payloads
+            .iter()
+            .map(|value| value.reference.clone())
+            .collect(),
+        attempts: payloads.iter().map(attempt).collect(),
+        gaps: vec![
+            Gap {
+                subject: Some(ISSUER.into()),
+                dataset: Dataset::AnnualReport,
+                code: "not_implemented".into(),
+                detail: "Text extraction is a later slice".into(),
+            },
+            Gap {
+                subject: Some(ISSUER.into()),
+                dataset: Dataset::Proxy,
+                code: "not_implemented".into(),
+                detail: "Proxy parsing is a later slice".into(),
+            },
+        ],
+    };
+    Ok(SnapshotDraft { snapshot, payloads })
+}
+
+fn reverse_collections(draft: &mut SnapshotDraft) {
+    draft.snapshot.issuers.reverse();
+    draft.snapshot.securities.reverse();
+    draft.snapshot.macro_series.reverse();
+    draft.snapshot.payloads.reverse();
+    draft.snapshot.attempts.reverse();
+    draft.snapshot.gaps.reverse();
+    draft.snapshot.universe.etf_only.reverse();
+    draft.snapshot.universe.feed_only.reverse();
+    draft.payloads.reverse();
+    for issuer in &mut draft.snapshot.issuers {
+        issuer.annuals.reverse();
+    }
+    for security in &mut draft.snapshot.securities {
+        security.splits.reverse();
+    }
+    for series in &mut draft.snapshot.macro_series {
+        series.observations.reverse();
+    }
+}
+
+fn first_security(draft: &mut SnapshotDraft) -> Result<&mut Security> {
+    draft
+        .snapshot
+        .securities
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("test has no security".into()))
+}
+
+fn price_provenance(draft: &mut SnapshotDraft) -> Result<&mut Provenance> {
+    match &mut first_security(draft)?.price {
+        Observation::Value { provenance, .. } => Ok(provenance),
+        _ => Err(Error::Invalid("test price has no provenance".into())),
+    }
+}
+
+fn entry_count(path: &Path) -> Result<usize> {
+    Ok(fs::read_dir(path)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .len())
+}
+
+fn tamper(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[test]
+fn round_trip_is_hashed_immutable_and_idempotent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let original = draft()?;
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(original.clone())?;
+    let loaded = store.load(&id)?;
+    assert_eq!(loaded.securities.len(), 2);
+    assert_eq!(loaded.issuers.len(), 1);
+    assert_eq!(
+        loaded
+            .securities
+            .first()
+            .and_then(|security| security.price.amount()),
+        Some(Decimal::from(50))
+    );
+    assert_eq!(
+        loaded
+            .securities
+            .get(1)
+            .and_then(|security| security.price.amount()),
+        Some(Decimal::from(60))
+    );
+    assert_eq!(
+        id,
+        sha256(&fs::read(temp.path().join("manifests").join(&id))?)
+    );
+    for payload in &original.payloads {
+        assert_eq!(
+            fs::read(temp.path().join("payloads").join(&payload.reference.hash))?,
+            payload.bytes
+        );
+    }
+    assert_eq!(store.publish(original)?, id);
+    assert_eq!(store.list(10)?, vec![id.clone()]);
+    let read_only = Store::open_read_only(temp.path())?;
+    assert_eq!(read_only.verify(&id)?, loaded);
+    Ok(())
+}
+
+#[test]
+fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut original = draft()?;
+    original.snapshot.issuers.push(Issuer {
+        id: "cik:0000000002".into(),
+        cik: Some("0000000002".into()),
+        name: "Second synthetic issuer".into(),
+        sector: None,
+        industry: None,
+        annuals: Vec::new(),
+    });
+    original.snapshot.securities.push(Security {
+        ticker: "ZZZ".into(),
+        issuer_id: "cik:0000000002".into(),
+        exchange: None,
+        price: Observation::Missing {
+            reason: "unavailable fixture price".into(),
+        },
+        price_date: None,
+        splits: Vec::new(),
+        share_basis: None,
+    });
+    let mut reversed = original.clone();
+    reverse_collections(&mut reversed);
+    let mut store = Store::open(temp.path())?;
+    assert_eq!(store.publish(original)?, store.publish(reversed)?);
+    assert_eq!(store.list(10)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn transformation_order_is_preserved_in_the_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut original = draft()?;
+    price_provenance(&mut original)?.transformations =
+        vec!["convert_currency".into(), "round_display".into()];
+    let mut changed = original.clone();
+    price_provenance(&mut changed)?.transformations.reverse();
+    let mut store = Store::open(temp.path())?;
+    assert_ne!(store.publish(original)?, store.publish(changed)?);
+    Ok(())
+}
+
+#[test]
+fn malformed_drafts_are_rejected_before_any_object_or_index_write() -> Result<()> {
+    let mut invalid = Vec::new();
+    let mut missing_issuer = draft()?;
+    first_security(&mut missing_issuer)?.issuer_id = "cik:0000000099".into();
+    invalid.push(missing_issuer);
+    let mut bad_hash = draft()?;
+    price_provenance(&mut bad_hash)?.payload_hash = "0".repeat(64);
+    invalid.push(bad_hash);
+    let mut bad_source = draft()?;
+    price_provenance(&mut bad_source)?.source = "different-provider".into();
+    invalid.push(bad_source);
+    let mut bad_time = draft()?;
+    price_provenance(&mut bad_time)?.retrieved_at = "2026-12-02T13:00:00Z".into();
+    invalid.push(bad_time);
+    let mut bad_period = draft()?;
+    price_provenance(&mut bad_period)?.fiscal_period = Some("2026-12-01".into());
+    invalid.push(bad_period);
+    let mut bad_location = draft()?;
+    price_provenance(&mut bad_location)?.location.clear();
+    invalid.push(bad_location);
+    let mut empty = draft()?;
+    empty.snapshot.securities.clear();
+    invalid.push(empty);
+    let mut duplicate = draft()?;
+    duplicate
+        .snapshot
+        .securities
+        .push(first_security(&mut draft()?)?.clone());
+    invalid.push(duplicate);
+    let mut raw_mismatch = draft()?;
+    raw_mismatch
+        .payloads
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?
+        .bytes = b"broken\n".to_vec();
+    invalid.push(raw_mismatch);
+    let mut raw_hash_mismatch = draft()?;
+    let raw = raw_hash_mismatch
+        .payloads
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?;
+    if let Some(byte) = raw.bytes.first_mut() {
+        *byte = b'x';
+    }
+    invalid.push(raw_hash_mismatch);
+    let mut bad_payload_size = draft()?;
+    bad_payload_size
+        .snapshot
+        .payloads
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("missing ref".into()))?
+        .bytes = MAX_PAYLOAD_BYTES.saturating_add(1);
+    invalid.push(bad_payload_size);
+    let mut missing_attempt = draft()?;
+    missing_attempt.snapshot.attempts.clear();
+    invalid.push(missing_attempt);
+    let mut missing_policy = draft()?;
+    missing_policy.snapshot.policy_hash = "0".repeat(64);
+    invalid.push(missing_policy);
+    let mut missing_reason = draft()?;
+    first_security(&mut missing_reason)?.price = Observation::Missing {
+        reason: String::new(),
+    };
+    invalid.push(missing_reason);
+    let mut missing_producer = draft()?;
+    missing_producer.snapshot.producer_version.clear();
+    invalid.push(missing_producer);
+    let mut too_many = draft()?;
+    let security = first_security(&mut too_many)?.clone();
+    too_many.snapshot.securities = vec![security; MAX_SECURITIES.saturating_add(1)];
+    invalid.push(too_many);
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path())?;
+    for draft in invalid {
+        assert!(store.publish(draft).is_err());
+        assert!(store.list(10)?.is_empty());
+        assert_eq!(entry_count(&temp.path().join("payloads"))?, 0);
+        assert_eq!(entry_count(&temp.path().join("manifests"))?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_provenance_cannot_be_reassigned_to_another_share_class() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut candidate = draft()?;
+    let other = candidate
+        .snapshot
+        .securities
+        .get(1)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("missing other class".into()))?;
+    first_security(&mut candidate)?.price = other.price;
+    let mut store = Store::open(temp.path())?;
+    assert!(matches!(store.publish(candidate), Err(Error::Integrity(_))));
+    assert!(store.list(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn payload_corruption_is_detected_and_never_overwritten_by_republication() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let original = draft()?;
+    let hash = original
+        .payloads
+        .first()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?
+        .reference
+        .hash
+        .clone();
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(original.clone())?;
+    let path = temp.path().join("payloads").join(hash);
+    tamper(&path, b"tampered payload")?;
+    assert!(store.verify(&id).is_err());
+    assert!(store.load(&id).is_err());
+    assert!(store.publish(original).is_err());
+    assert_eq!(fs::read(path)?, b"tampered payload");
+    Ok(())
+}
+
+#[test]
+fn manifest_corruption_and_index_disagreement_are_detected() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(draft()?)?;
+    let path = temp.path().join("manifests").join(&id);
+    let original = fs::read(&path)?;
+    tamper(&path, b"{}")?;
+    assert!(matches!(store.verify(&id), Err(Error::Integrity(_))));
+    tamper(&path, &original)?;
+    let connection = rusqlite::Connection::open(temp.path().join("index.sqlite3"))?;
+    connection.execute(
+        "UPDATE snapshots SET as_of = '1999-01-01' WHERE id = ?1",
+        [&id],
+    )?;
+    assert!(matches!(store.verify(&id), Err(Error::Integrity(_))));
+    Ok(())
+}
+
+#[test]
+fn a_hash_matching_manifest_still_must_have_canonical_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(draft()?)?;
+    let snapshot = store.load(&id)?;
+    let noncanonical = serde_json::to_vec_pretty(&snapshot)?;
+    let forged_id = sha256(&noncanonical);
+    assert_ne!(forged_id, id);
+    fs::write(
+        temp.path().join("manifests").join(&forged_id),
+        &noncanonical,
+    )?;
+    let connection = rusqlite::Connection::open(temp.path().join("index.sqlite3"))?;
+    let size =
+        i64::try_from(noncanonical.len()).map_err(|_| Error::Limit("test manifest".into()))?;
+    connection.execute(
+        "INSERT INTO snapshots(id,as_of,captured_at,mode,policy_hash,manifest_bytes) VALUES(?1,?2,?3,'fixture',?4,?5)",
+        rusqlite::params![forged_id, snapshot.as_of, snapshot.captured_at, snapshot.policy_hash, size],
+    )?;
+    assert!(matches!(store.verify(&forged_id), Err(Error::Integrity(_))));
+    Ok(())
+}
+
+#[test]
+fn preexisting_wrong_bytes_block_publication_without_replacement() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let original = draft()?;
+    let hash = original
+        .payloads
+        .first()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?
+        .reference
+        .hash
+        .clone();
+    let mut store = Store::open(temp.path())?;
+    let path = temp.path().join("payloads").join(hash);
+    fs::write(&path, b"wrong content")?;
+    assert!(store.publish(original).is_err());
+    assert!(store.list(10)?.is_empty());
+    assert_eq!(fs::read(path)?, b"wrong content");
+    Ok(())
+}
+
+#[test]
+fn hash_parameters_cannot_escape_the_store() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path())?;
+    for id in ["../outside", "/tmp/outside", "A", "", "..\\outside"] {
+        assert!(matches!(store.load(id), Err(Error::Invalid(_))));
+        assert!(matches!(store.verify(id), Err(Error::Invalid(_))));
+    }
+    assert!(store.load(&"g".repeat(64)).is_err());
+    assert!(store.load(&"A".repeat(64)).is_err());
+    assert!(store.list(10_001).is_err());
+    Ok(())
+}
+
+type FileState = Vec<(String, u64, std::time::SystemTime, String)>;
+
+fn file_state(root: &Path) -> Result<FileState> {
+    let mut state = Vec::new();
+    for directory in [
+        root.to_path_buf(),
+        root.join("payloads"),
+        root.join("manifests"),
+        root.join("failures"),
+    ] {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let metadata = entry.metadata()?;
+                state.push((
+                    entry.path().to_string_lossy().into_owned(),
+                    metadata.len(),
+                    metadata.modified()?,
+                    sha256(&fs::read(entry.path())?),
+                ));
+            }
+        }
+    }
+    state.sort();
+    Ok(state)
+}
+
+#[test]
+fn read_only_commands_create_no_files_or_content_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let absent = temp.path().join("absent");
+    assert!(Store::open_read_only(&absent).is_err());
+    assert!(!absent.exists());
+    let mut writer = Store::open(temp.path())?;
+    let id = writer.publish(draft()?)?;
+    drop(writer);
+    let before = file_state(temp.path())?;
+    let mut reader = Store::open_read_only(temp.path())?;
+    assert_eq!(reader.list(10)?, vec![id.clone()]);
+    reader.load(&id)?;
+    reader.verify(&id)?;
+    assert!(reader.publish(draft()?).is_err());
+    assert!(reader.record_failure(failed_refresh()?).is_err());
+    drop(reader);
+    assert_eq!(file_state(temp.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn read_only_refuses_wal_before_sqlite_can_create_shared_memory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    drop(Store::open(temp.path())?);
+    let connection = rusqlite::Connection::open(temp.path().join("index.sqlite3"))?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection
+        .close()
+        .map_err(|(_, error)| Error::Sqlite(error))?;
+    let before = file_state(temp.path())?;
+    assert!(matches!(
+        Store::open_read_only(temp.path()),
+        Err(Error::Integrity(_))
+    ));
+    assert_eq!(file_state(temp.path())?, before);
+    assert!(!temp.path().join("index.sqlite3-shm").exists());
+    Ok(())
+}
+
+#[test]
+fn an_unindexed_manifest_is_not_a_published_snapshot() -> Result<()> {
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let mut publisher = Store::open(first.path())?;
+    let id = publisher.publish(draft()?)?;
+    let reader = Store::open(second.path())?;
+    fs::copy(
+        first.path().join("manifests").join(&id),
+        second.path().join("manifests").join(&id),
+    )?;
+    assert!(matches!(reader.load(&id), Err(Error::NotFound(_))));
+    assert!(reader.list(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn competing_publishers_return_complete_identical_snapshots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    drop(Store::open(temp.path())?);
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let root = temp.path().to_path_buf();
+        let barrier = Arc::clone(&barrier);
+        let input = draft()?;
+        handles.push(std::thread::spawn(move || -> Result<String> {
+            let mut store = Store::open(&root)?;
+            barrier.wait();
+            let id = store.publish(input)?;
+            store.verify(&id)?;
+            Ok(id)
+        }));
+    }
+    let mut ids = Vec::new();
+    for handle in handles {
+        ids.push(
+            handle
+                .join()
+                .map_err(|_| Error::Invalid("publisher thread failed".into()))??,
+        );
+    }
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|id| Some(id) == ids.first()));
+    let store = Store::open_read_only(temp.path())?;
+    assert_eq!(store.list(10)?.len(), 1);
+    assert_eq!(
+        entry_count(&temp.path().join("payloads"))?,
+        draft()?.payloads.len()
+    );
+    assert_eq!(entry_count(&temp.path().join("manifests"))?, 1);
+    Ok(())
+}
+
+fn failed_refresh() -> Result<FailedRefresh> {
+    let policy = raw(Dataset::Policy, None, b"schema_version = 1\n")?;
+    let rejected = raw(
+        Dataset::Constituents,
+        None,
+        br#"{"error":"entitlement required"}"#,
+    )?;
+    let mut failed = attempt(&rejected);
+    failed.state = AttemptState::Failed;
+    failed.detail = "Membership endpoint could not be normalized".into();
+    let attempts = vec![attempt(&policy), failed];
+    Ok(FailedRefresh {
+        as_of: DATE.into(),
+        captured_at: CAPTURE.into(),
+        policy_hash: policy.reference.hash.clone(),
+        reason: "No usable constituent universe".into(),
+        payloads: vec![policy, rejected],
+        attempts,
+        gaps: vec![Gap {
+            subject: None,
+            dataset: Dataset::Constituents,
+            code: "universe_unavailable".into(),
+            detail: "No usable constituent universe".into(),
+        }],
+    })
+}
+
+#[test]
+fn failed_refresh_retains_received_evidence_without_publishing_a_snapshot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let failure = failed_refresh()?;
+    let mut store = Store::open(temp.path())?;
+    let id = store.record_failure(failure.clone())?;
+    let bytes = fs::read(temp.path().join("failures").join(format!("{id}.json")))?;
+    assert_eq!(id, sha256(&bytes));
+    let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        record.get("kind").and_then(serde_json::Value::as_str),
+        Some("blocked_refresh")
+    );
+    for payload in &failure.payloads {
+        assert_eq!(
+            fs::read(temp.path().join("payloads").join(&payload.reference.hash))?,
+            payload.bytes
+        );
+    }
+    let mut reversed = failure;
+    reversed.payloads.reverse();
+    reversed.attempts.reverse();
+    assert_eq!(store.record_failure(reversed)?, id);
+    assert!(store.list(10)?.is_empty());
+    assert!(matches!(store.load(&id), Err(Error::NotFound(_))));
+    assert_eq!(entry_count(&temp.path().join("manifests"))?, 0);
+    Ok(())
+}
+
+#[test]
+fn invalid_failure_evidence_is_rejected_before_archiving() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut failure = failed_refresh()?;
+    failure
+        .payloads
+        .first_mut()
+        .ok_or_else(|| Error::Invalid("missing failure raw".into()))?
+        .reference
+        .hash = "0".repeat(64);
+    let mut store = Store::open(temp.path())?;
+    assert!(store.record_failure(failure).is_err());
+    assert_eq!(entry_count(&temp.path().join("failures"))?, 0);
+    assert_eq!(entry_count(&temp.path().join("payloads"))?, 0);
+    assert!(store.list(10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn distinct_attributions_can_share_identical_raw_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut candidate = draft()?;
+    let original = candidate
+        .payloads
+        .iter()
+        .find(|payload| payload.reference.dataset == Dataset::Constituents)
+        .cloned()
+        .ok_or_else(|| Error::Invalid("missing universe raw".into()))?;
+    let mut copy = original;
+    copy.reference.source = "synthetic:other-provider".into();
+    candidate.snapshot.payloads.push(copy.reference.clone());
+    candidate.snapshot.attempts.push(attempt(&copy));
+    candidate.payloads.push(copy);
+    let attribution_count = candidate.payloads.len();
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(candidate)?;
+    assert_eq!(store.verify(&id)?.payloads.len(), attribution_count);
+    assert_eq!(
+        entry_count(&temp.path().join("payloads"))?.saturating_add(1),
+        attribution_count
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_content_is_rejected_on_publication_and_read() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let original = draft()?;
+    let first = original
+        .payloads
+        .first()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?;
+    let external = outside.path().join("payload");
+    fs::write(&external, &first.bytes)?;
+    let mut store = Store::open(temp.path())?;
+    let object = temp.path().join("payloads").join(&first.reference.hash);
+    symlink(&external, &object)?;
+    assert!(matches!(
+        store.publish(original.clone()),
+        Err(Error::Integrity(_))
+    ));
+    assert!(store.list(10)?.is_empty());
+    fs::remove_file(&object)?;
+    let id = store.publish(original)?;
+    fs::remove_file(&object)?;
+    symlink(&external, &object)?;
+    assert!(matches!(store.verify(&id), Err(Error::Integrity(_))));
+    Ok(())
+}

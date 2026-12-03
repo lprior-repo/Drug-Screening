@@ -1,0 +1,501 @@
+//! Bounded blocking transport. Credentials are never included in persisted metadata.
+//!
+//! FMP stable endpoints: <https://site.financialmodelingprep.com/developer/docs>.
+//! FRED observations: <https://fred.stlouisfed.org/docs/api/fred/series_observations.html>.
+//! SEC identity, request rate, and archive paths:
+//! <https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data>.
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::model::{Dataset, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, validate_timestamp};
+use crate::policy::Policy;
+
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
+const BUFFER_BYTES: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Service {
+    Fmp,
+    Fred,
+    Sec,
+    LocalEtf,
+}
+
+pub(super) struct Request {
+    pub dataset: Dataset,
+    pub subject: Option<String>,
+    pub service: Service,
+    pub endpoint: String,
+    pub query: Vec<(&'static str, String)>,
+}
+
+impl Request {
+    pub fn source(&self, synthetic: bool) -> String {
+        let prefix = if synthetic { "synthetic:" } else { "" };
+        let provider = match self.service {
+            Service::Fmp => "fmp:stable",
+            Service::Fred => "fred",
+            Service::Sec => "sec",
+            Service::LocalEtf => "local:etf",
+        };
+        format!("{prefix}{provider}/{}", self.endpoint)
+    }
+}
+
+pub(super) enum ReadState {
+    Complete,
+    Truncated,
+    Interrupted,
+}
+
+pub(super) struct ReadBody {
+    pub bytes: Vec<u8>,
+    pub state: ReadState,
+}
+
+/// At most `limit + 1` successful reads: every nonterminal read consumes a byte.
+/// Only the first `limit` bytes are retained when an oversized response arrives.
+pub(super) fn read_bounded(mut reader: impl Read, limit: u64) -> Result<ReadBody> {
+    if limit > MAX_PAYLOAD_BYTES {
+        return Err(Error::Limit("reader limit exceeds payload bound".into()));
+    }
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; BUFFER_BYTES];
+    for _ in 0..MAX_READ_STEPS {
+        let used = u64::try_from(bytes.len()).map_err(|_| Error::Limit("body length".into()))?;
+        let remaining = limit
+            .checked_sub(used)
+            .ok_or_else(|| Error::Limit("body length".into()))?;
+        if remaining == 0 {
+            let mut extra = [0_u8; 1];
+            let state = match reader.read(&mut extra) {
+                Ok(0) => ReadState::Complete,
+                Ok(_) => ReadState::Truncated,
+                Err(_) => ReadState::Interrupted,
+            };
+            return Ok(ReadBody { bytes, state });
+        }
+        let count =
+            usize::try_from(remaining.min(8192)).map_err(|_| Error::Limit("read length".into()))?;
+        let target = buffer
+            .get_mut(..count)
+            .ok_or_else(|| Error::Limit("read buffer".into()))?;
+        match reader.read(target) {
+            Ok(0) => {
+                return Ok(ReadBody {
+                    bytes,
+                    state: ReadState::Complete,
+                });
+            }
+            Ok(received) => {
+                let chunk = target
+                    .get(..received)
+                    .ok_or_else(|| Error::Limit("reader returned invalid length".into()))?;
+                bytes
+                    .try_reserve(chunk.len())
+                    .map_err(|_| Error::Limit("body allocation".into()))?;
+                bytes.extend_from_slice(chunk);
+            }
+            Err(_) => {
+                return Ok(ReadBody {
+                    bytes,
+                    state: ReadState::Interrupted,
+                });
+            }
+        }
+    }
+    Err(Error::Limit("bounded reader exhausted".into()))
+}
+
+pub(super) struct Received {
+    pub bytes: Vec<u8>,
+    pub retrieved_at: String,
+}
+
+pub(super) enum Delivery {
+    Received {
+        body: Received,
+        status: u16,
+    },
+    Failed {
+        body: Option<Received>,
+        code: &'static str,
+        detail: String,
+        retry: Retry,
+    },
+    NotConfigured {
+        detail: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Retry {
+    Stop,
+    Allowed,
+}
+
+pub(super) enum Provider {
+    Fixture(FixtureProvider),
+    Live(Box<LiveProvider>),
+}
+
+impl Provider {
+    pub fn fixture(path: &Path) -> Result<Self> {
+        Ok(Self::Fixture(FixtureProvider::load(path)?))
+    }
+
+    pub fn live(policy: &Policy) -> Self {
+        Self::Live(Box::new(LiveProvider::new(policy)))
+    }
+
+    pub fn synthetic(&self) -> bool {
+        matches!(self, Self::Fixture(_))
+    }
+
+    pub fn fetch(&mut self, request: &Request) -> Result<Delivery> {
+        match self {
+            Self::Fixture(provider) => provider.fetch(request),
+            Self::Live(provider) => provider.fetch(request),
+        }
+    }
+
+    pub fn fixture_has(&self, dataset: &Dataset) -> bool {
+        match self {
+            Self::Fixture(provider) => provider
+                .entries
+                .iter()
+                .any(|entry| &entry.dataset == dataset),
+            Self::Live(_) => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureManifest {
+    synthetic: bool,
+    description: String,
+    payloads: Vec<FixtureEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureEntry {
+    source: String,
+    dataset: Dataset,
+    subject: Option<String>,
+    path: PathBuf,
+    retrieved_at: String,
+    status: u16,
+}
+
+pub(super) struct FixtureProvider {
+    root: PathBuf,
+    entries: Vec<FixtureEntry>,
+}
+
+impl FixtureProvider {
+    fn load(path: &Path) -> Result<Self> {
+        let root = path.canonicalize()?;
+        let body = read_bounded(File::open(root.join("manifest.json"))?, MAX_MANIFEST_BYTES)?;
+        if !matches!(body.state, ReadState::Complete) {
+            return Err(Error::Limit(
+                "fixture manifest exceeds limit or is unreadable".into(),
+            ));
+        }
+        let manifest: FixtureManifest = serde_json::from_slice(&body.bytes)?;
+        if !manifest.synthetic
+            || !manifest
+                .description
+                .to_ascii_lowercase()
+                .contains("synthetic")
+        {
+            return Err(Error::Invalid(
+                "fixture manifest must explicitly identify synthetic data".into(),
+            ));
+        }
+        if manifest.payloads.len() > MAX_PAYLOADS {
+            return Err(Error::Limit("fixture payload count".into()));
+        }
+        let mut keys = BTreeSet::new();
+        for entry in &manifest.payloads {
+            validate_entry(&root, entry)?;
+            if !keys.insert((entry.dataset.clone(), entry.subject.clone())) {
+                return Err(Error::Invalid("duplicate fixture dataset/subject".into()));
+            }
+        }
+        Ok(Self {
+            root,
+            entries: manifest.payloads,
+        })
+    }
+
+    fn fetch(&self, request: &Request) -> Result<Delivery> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.dataset == request.dataset && entry.subject == request.subject);
+        let Some(entry) = entry else {
+            return Ok(Delivery::NotConfigured {
+                detail: "synthetic fixture has no payload for this dataset and subject".into(),
+            });
+        };
+        let expected = match request.service {
+            Service::Fmp => "fmp",
+            Service::Fred => "fred",
+            Service::Sec => "sec",
+            Service::LocalEtf => "local_etf",
+        };
+        if entry.source != expected {
+            return Ok(Delivery::Failed {
+                body: None,
+                code: "fixture_source_mismatch",
+                detail: "fixture provider does not match requested dataset".into(),
+                retry: Retry::Stop,
+            });
+        }
+        let path = self.root.join(&entry.path).canonicalize()?;
+        if !path.starts_with(&self.root) {
+            return Err(Error::Invalid(
+                "fixture payload escapes fixture root".into(),
+            ));
+        }
+        let read = read_bounded(File::open(path)?, MAX_PAYLOAD_BYTES)?;
+        classify_body(read, &entry.retrieved_at, entry.status, Retry::Stop)
+    }
+}
+
+fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
+    if entry.path.as_os_str().is_empty()
+        || !entry
+            .path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(Error::Invalid(
+            "fixture paths must be relative normal components".into(),
+        ));
+    }
+    if !matches!(entry.source.as_str(), "fmp" | "fred" | "sec" | "local_etf") {
+        return Err(Error::Invalid("unsupported fixture source".into()));
+    }
+    if !(100..=599).contains(&entry.status)
+        || entry
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.len() > 128)
+    {
+        return Err(Error::Invalid("invalid fixture status or subject".into()));
+    }
+    validate_timestamp(&entry.retrieved_at)?;
+    let resolved = root.join(&entry.path).canonicalize()?;
+    if !resolved.starts_with(root) {
+        return Err(Error::Invalid(
+            "fixture payload escapes fixture root".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Credentials {
+    fmp: Option<String>,
+    fred: Option<String>,
+    sec: Option<String>,
+}
+
+impl Credentials {
+    fn from_env() -> Self {
+        Self {
+            fmp: env_value("FMP_API_KEY"),
+            fred: env_value("FRED_API_KEY"),
+            sec: env_value("SEC_USER_AGENT"),
+        }
+    }
+
+    fn get(&self, service: Service) -> Option<&str> {
+        match service {
+            Service::Fmp => self.fmp.as_deref(),
+            Service::Fred => self.fred.as_deref(),
+            Service::Sec => self.sec.as_deref(),
+            Service::LocalEtf => None,
+        }
+    }
+}
+
+fn env_value(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value)
+            if !value.trim().is_empty()
+                && value.len() <= 1024
+                && !value.chars().any(char::is_control) =>
+        {
+            Some(value)
+        }
+        Ok(_) | Err(_) => None,
+    }
+}
+
+pub(super) struct LiveProvider {
+    agent: ureq::Agent,
+    credentials: Credentials,
+    feed_spacing: Duration,
+    sec_spacing: Duration,
+    last_feed: Option<Instant>,
+    last_sec: Option<Instant>,
+}
+
+impl LiveProvider {
+    fn new(policy: &Policy) -> Self {
+        let config = ureq::Agent::config_builder()
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_global(Some(Duration::from_secs(policy.data.timeout_seconds)))
+            .build();
+        Self {
+            agent: config.into(),
+            credentials: Credentials::from_env(),
+            feed_spacing: Duration::from_millis(policy.data.feed_spacing_ms),
+            sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
+            last_feed: None,
+            last_sec: None,
+        }
+    }
+
+    fn fetch(&mut self, request: &Request) -> Result<Delivery> {
+        if self.credentials.get(request.service).is_none() {
+            let name = match request.service {
+                Service::Fmp => "FMP_API_KEY",
+                Service::Fred => "FRED_API_KEY",
+                Service::Sec => "SEC_USER_AGENT",
+                Service::LocalEtf => "local ETF path",
+            };
+            return Ok(Delivery::NotConfigured {
+                detail: format!("{name} is missing or invalid; no request sent"),
+            });
+        }
+        self.throttle(request.service);
+        let response = self.call(request);
+        let timestamp = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| Error::Invalid("failed to format retrieval time".into()))?;
+        match response {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
+                classify_body(read, &timestamp, status, Retry::Allowed)
+            }
+            Err(_) => Ok(Delivery::Failed {
+                body: None,
+                code: "fetch_error",
+                detail: "transport or timeout failure; sensitive request details suppressed".into(),
+                retry: Retry::Allowed,
+            }),
+        }
+    }
+
+    fn call(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let url = match request.service {
+            Service::Fmp => format!(
+                "https://financialmodelingprep.com/stable/{}",
+                request.endpoint
+            ),
+            Service::Fred => format!("https://api.stlouisfed.org/{}", request.endpoint),
+            Service::Sec if request.dataset == Dataset::SecSubmissions => {
+                format!("https://data.sec.gov/{}", request.endpoint)
+            }
+            Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
+            Service::LocalEtf => String::new(),
+        };
+        let mut builder = self
+            .agent
+            .get(&url)
+            .header("Accept", "application/json, text/html, text/plain")
+            .header("Accept-Encoding", "identity");
+        if let Some(secret) = self.credentials.get(request.service) {
+            builder = match request.service {
+                Service::Fmp => builder.query("apikey", secret),
+                Service::Fred => builder.query("api_key", secret),
+                Service::Sec => builder.header("User-Agent", secret),
+                Service::LocalEtf => builder,
+            };
+        }
+        for (key, value) in request.query.iter().take(8) {
+            builder = builder.query(*key, value);
+        }
+        builder.call()
+    }
+
+    fn throttle(&mut self, service: Service) {
+        let (last, spacing) = if service == Service::Sec {
+            (&mut self.last_sec, self.sec_spacing)
+        } else {
+            (&mut self.last_feed, self.feed_spacing)
+        };
+        if let Some(previous) = last
+            && let Some(remaining) = spacing.checked_sub(previous.elapsed())
+        {
+            std::thread::sleep(remaining);
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+fn classify_body(read: ReadBody, timestamp: &str, status: u16, retry: Retry) -> Result<Delivery> {
+    validate_timestamp(timestamp)?;
+    let body = Received {
+        bytes: read.bytes,
+        retrieved_at: timestamp.into(),
+    };
+    match read.state {
+        ReadState::Truncated => Ok(Delivery::Failed {
+            body: Some(body),
+            code: "response_too_large",
+            detail: "response exceeds 32 MiB; retained bounded prefix, never parsed as complete"
+                .into(),
+            retry: Retry::Stop,
+        }),
+        ReadState::Interrupted => Ok(Delivery::Failed {
+            body: Some(body),
+            code: "incomplete_response",
+            detail: "response interrupted; received prefix retained, never parsed as complete"
+                .into(),
+            retry,
+        }),
+        ReadState::Complete if (200..=299).contains(&status) => {
+            Ok(Delivery::Received { body, status })
+        }
+        ReadState::Complete => {
+            let code = if matches!(status, 401..=403) {
+                "entitlement_or_auth"
+            } else {
+                "http_status"
+            };
+            let retry = if status == 429 || status >= 500 {
+                retry
+            } else {
+                Retry::Stop
+            };
+            Ok(Delivery::Failed {
+                body: Some(body),
+                code,
+                detail: format!(
+                    "HTTP {status}; body retained; credential and entitlement access unverified"
+                ),
+                retry,
+            })
+        }
+    }
+}

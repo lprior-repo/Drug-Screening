@@ -1,0 +1,202 @@
+use std::collections::BTreeMap;
+
+use crate::error::{Error, Result};
+use crate::model::{Dataset, Issuer, MAX_ISSUERS, MAX_SECURITIES, Observation, Security};
+
+use super::collect::Collector;
+use super::fmp::{self, Member, Profile};
+use super::fmp_request;
+use super::parse::add_gap;
+use super::transport::Provider;
+
+pub(super) struct IssuerWork {
+    pub issuer: Issuer,
+    pub representative: String,
+    classes: usize,
+}
+
+pub(super) struct SecurityWork {
+    pub security: Security,
+    pub currency: Option<String>,
+}
+
+pub(super) struct Entities {
+    pub issuers: BTreeMap<String, IssuerWork>,
+    pub securities: Vec<SecurityWork>,
+}
+
+pub(super) fn collect(
+    members: Vec<Member>,
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<Entities> {
+    if members.len() > MAX_SECURITIES {
+        return Err(Error::Limit("security member count".into()));
+    }
+    let mut entities = Entities {
+        issuers: BTreeMap::new(),
+        securities: Vec::new(),
+    };
+    entities
+        .securities
+        .try_reserve(members.len())
+        .map_err(|_| Error::Limit("security allocation".into()))?;
+    for member in members {
+        let profile = collect_profile(&member.ticker, provider, collector)?;
+        let issuer = identify(&member, profile.as_ref(), collector)?;
+        let issuer_id = issuer.id.clone();
+        let currency = profile
+            .as_ref()
+            .and_then(|profile| profile.currency.clone());
+        let exchange = profile
+            .as_ref()
+            .and_then(|profile| profile.exchange.clone());
+        insert_issuer(&mut entities, issuer, &member.ticker, collector)?;
+        if currency.is_none() {
+            add_gap(
+                &mut collector.gaps,
+                Some(&member.ticker),
+                Dataset::Prices,
+                "price_currency_unavailable",
+                "profile quote currency absent; no currency conversion or currency identity assumed",
+            )?;
+        }
+        entities.securities.push(SecurityWork {
+            security: Security {
+                ticker: member.ticker, issuer_id, exchange,
+                price: Observation::Missing { reason: "closing price not received".into() }, price_date: None, splits: Vec::new(),
+                share_basis: Some("unadjusted EOD close; issuer diluted shares retained as reported; economic allocation not validated".into()),
+            }, currency,
+        });
+    }
+    for work in entities.issuers.values() {
+        if work.classes > 1 {
+            add_gap(
+                &mut collector.gaps,
+                Some(&work.issuer.id),
+                Dataset::Profile,
+                "share_class_allocation_unverified",
+                "multiple listed classes share issuer statements; economic rights and issuer equity-to-class allocation require later reconciliation",
+            )?;
+        }
+    }
+    Ok(entities)
+}
+
+fn collect_profile(
+    ticker: &str,
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<Option<Profile>> {
+    let request = fmp_request(Dataset::Profile, ticker, "profile");
+    match collector.fetch(provider, &request)? {
+        Some(index) => match fmp::profile(collector.payload(index)?, ticker) {
+            Ok(profile) => Ok(Some(profile)),
+            Err(error) => {
+                collector.parse_gap(&request, &error)?;
+                Ok(None)
+            }
+        },
+        None => Ok(None),
+    }
+}
+
+fn identify(
+    member: &Member,
+    profile: Option<&Profile>,
+    collector: &mut Collector,
+) -> Result<Issuer> {
+    let profile_cik = profile.and_then(|profile| profile.cik.clone());
+    let cik = match (&member.cik, profile_cik) {
+        (Some(member_cik), Some(profile_cik)) if member_cik != &profile_cik => {
+            add_gap(
+                &mut collector.gaps,
+                Some(&member.ticker),
+                Dataset::Profile,
+                "issuer_identity_conflict",
+                "constituents and profile CIK disagree; security receives a provisional identity",
+            )?;
+            None
+        }
+        (Some(cik), _) => Some(cik.clone()),
+        (None, profile_cik) => profile_cik,
+    };
+    let id = cik.as_ref().map_or_else(
+        || format!("provisional:{}", member.ticker),
+        |cik| format!("cik:{cik}"),
+    );
+    if cik.is_none() {
+        add_gap(
+            &mut collector.gaps,
+            Some(&id),
+            Dataset::Profile,
+            "provisional_issuer_identity",
+            "CIK absent, invalid or conflicting; issuer identity is provisional and never grouped by company name",
+        )?;
+    }
+    let sector = profile
+        .and_then(|profile| profile.sector.clone())
+        .or_else(|| member.sector.clone());
+    let industry = profile.and_then(|profile| profile.industry.clone());
+    if sector.is_none() || industry.is_none() {
+        add_gap(
+            &mut collector.gaps,
+            Some(&id),
+            Dataset::Profile,
+            "missing_classification",
+            "sector or provider industry absent; no inferred sector group",
+        )?;
+    }
+    let name = profile.map_or_else(|| member.name.clone(), |profile| profile.name.clone());
+    Ok(Issuer {
+        id,
+        cik,
+        name,
+        sector,
+        industry,
+        annuals: Vec::new(),
+    })
+}
+
+fn insert_issuer(
+    entities: &mut Entities,
+    issuer: Issuer,
+    ticker: &str,
+    collector: &mut Collector,
+) -> Result<()> {
+    if let Some(existing) = entities.issuers.get_mut(&issuer.id) {
+        existing.classes = existing
+            .classes
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("share class count".into()))?;
+        if existing.issuer.sector != issuer.sector || existing.issuer.industry != issuer.industry {
+            add_gap(
+                &mut collector.gaps,
+                Some(&issuer.id),
+                Dataset::Profile,
+                "issuer_profile_conflict",
+                "share-class profiles disagree on sector or industry; first ticker's issuer classification retained with conflict",
+            )?;
+        }
+        return Ok(());
+    }
+    if entities.issuers.len() >= MAX_ISSUERS {
+        return Err(Error::Limit("issuer count".into()));
+    }
+    let key = issuer.id.clone();
+    if entities
+        .issuers
+        .insert(
+            key,
+            IssuerWork {
+                issuer,
+                representative: ticker.into(),
+                classes: 1,
+            },
+        )
+        .is_some()
+    {
+        return Err(Error::Integrity("issuer insertion conflict".into()));
+    }
+    Ok(())
+}

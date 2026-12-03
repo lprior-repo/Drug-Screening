@@ -1,0 +1,272 @@
+use std::collections::BTreeMap;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_SECURITIES: usize = 2_000;
+pub const MAX_ISSUERS: usize = 2_000;
+pub const MAX_YEARS: usize = 40;
+pub const MAX_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PAYLOADS: usize = 20_000;
+pub const MAX_GAPS: usize = 100_000;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Dataset {
+    Policy,
+    Constituents,
+    EtfHoldings,
+    Profile,
+    Income,
+    Balance,
+    CashFlow,
+    Prices,
+    Splits,
+    IgYield,
+    Cpi,
+    SecSubmissions,
+    AnnualReport,
+    Proxy,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotMode {
+    Fixture,
+    Live,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PayloadRef {
+    pub hash: String,
+    pub source: String,
+    pub dataset: Dataset,
+    pub subject: Option<String>,
+    pub retrieved_at: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RawPayload {
+    pub reference: PayloadRef,
+    pub bytes: Vec<u8>,
+}
+
+impl RawPayload {
+    pub fn new(
+        source: &str,
+        dataset: Dataset,
+        subject: Option<String>,
+        retrieved_at: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Self> {
+        let size = u64::try_from(bytes.len()).map_err(|_| Error::Limit("payload length".into()))?;
+        if size > MAX_PAYLOAD_BYTES {
+            return Err(Error::Limit("payload exceeds 32 MiB".into()));
+        }
+        let reference = PayloadRef {
+            hash: sha256(&bytes),
+            source: source.into(),
+            dataset,
+            subject,
+            retrieved_at: retrieved_at.into(),
+            bytes: size,
+        };
+        Ok(Self { reference, bytes })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Provenance {
+    pub payload_hash: String,
+    pub source: String,
+    pub location: String,
+    pub fiscal_period: Option<String>,
+    pub unit: String,
+    pub retrieved_at: String,
+    pub transformations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Observation {
+    Value {
+        amount: Decimal,
+        provenance: Provenance,
+    },
+    Missing {
+        reason: String,
+    },
+    NotApplicable {
+        reason: String,
+    },
+}
+
+impl Observation {
+    pub fn amount(&self) -> Option<Decimal> {
+        match self {
+            Self::Value { amount, .. } => Some(*amount),
+            Self::Missing { .. } | Self::NotApplicable { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AnnualRecord {
+    pub fiscal_year: i32,
+    pub period_end: String,
+    pub currency: String,
+    pub fields: BTreeMap<String, Observation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Issuer {
+    pub id: String,
+    pub cik: Option<String>,
+    pub name: String,
+    pub sector: Option<String>,
+    pub industry: Option<String>,
+    pub annuals: Vec<AnnualRecord>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Split {
+    pub date: String,
+    pub numerator: Observation,
+    pub denominator: Observation,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Security {
+    pub ticker: String,
+    pub issuer_id: String,
+    pub exchange: Option<String>,
+    pub price: Observation,
+    pub price_date: Option<String>,
+    pub splits: Vec<Split>,
+    pub share_basis: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DatedObservation {
+    pub date: String,
+    pub value: Observation,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MacroSeries {
+    pub series_id: String,
+    pub observations: Vec<DatedObservation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gap {
+    pub subject: Option<String>,
+    pub dataset: Dataset,
+    pub code: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Success,
+    Failed,
+    NotConfigured,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FetchAttempt {
+    pub source: String,
+    pub dataset: Dataset,
+    pub subject: Option<String>,
+    pub state: AttemptState,
+    pub payload_hash: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Universe {
+    pub source: String,
+    pub membership_complete: bool,
+    pub cross_check: String,
+    pub etf_only: Vec<String>,
+    pub feed_only: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Snapshot {
+    pub schema_version: u32,
+    pub producer_version: String,
+    pub as_of: String,
+    pub captured_at: String,
+    pub mode: SnapshotMode,
+    pub policy_hash: String,
+    pub universe: Universe,
+    pub issuers: Vec<Issuer>,
+    pub securities: Vec<Security>,
+    pub macro_series: Vec<MacroSeries>,
+    pub payloads: Vec<PayloadRef>,
+    pub attempts: Vec<FetchAttempt>,
+    pub gaps: Vec<Gap>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnapshotDraft {
+    pub snapshot: Snapshot,
+    pub payloads: Vec<RawPayload>,
+}
+
+/// Forensic evidence for an acquisition that never became a usable universe.
+/// This is not a snapshot and cannot be submitted for snapshot publication.
+#[derive(Clone, Debug)]
+pub struct FailedRefresh {
+    pub as_of: String,
+    pub captured_at: String,
+    pub policy_hash: String,
+    pub reason: String,
+    pub payloads: Vec<RawPayload>,
+    pub attempts: Vec<FetchAttempt>,
+    pub gaps: Vec<Gap>,
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn canonical_bytes(snapshot: &Snapshot) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(snapshot)?)
+}
+
+pub fn validate_date(value: &str) -> Result<()> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    time::Date::parse(value, &format)
+        .map_err(|_| Error::Invalid(format!("invalid date: {value}")))?;
+    Ok(())
+}
+
+pub fn validate_timestamp(value: &str) -> Result<()> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::Invalid(format!("invalid timestamp: {value}")))?;
+    Ok(())
+}
+
+pub fn validate_hash(value: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::Invalid(
+            "expected a lowercase SHA-256 identifier".into(),
+        ));
+    }
+    Ok(())
+}

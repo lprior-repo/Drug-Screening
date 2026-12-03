@@ -1,0 +1,51 @@
+SHORT — Synthetic Short History Labs
+Snapshot 51d8974a3de46e663c4c0df6eb2ea4c7865d9c22beecf4cdcf9d86f19ee704bb | SYNTHETIC FIXTURE
+Issuer provisional:SHORT | CIK missing
+Price: 8.5 USD_per_share | date 2026-12-02
+Sector: Technology | industry: missing
+Annual observations: 2 | split events: 0
+Share basis: unadjusted EOD close; issuer diluted shares retained as reported; economic allocation not validated
+Latest fiscal period: 2025-12-31 (USD)
+  acquisitionsNet: MISSING (2025-12-31 acquisitionsNet: absent)
+  capitalExpenditure: -5000000 USD
+  capitalLeaseObligations: MISSING (2025-12-31 capitalLeaseObligations: absent)
+  cashAndCashEquivalents: MISSING (2025-12-31 cashAndCashEquivalents: null)
+  depreciationAndAmortization: 4000000 USD
+  goodwill: 3000000 USD
+  intangibleAssets: 2000000 USD
+  interestExpense: MISSING (2025-12-31 interestExpense: absent)
+  minorityInterest: 0 USD
+  netIncome: 17000000 USD
+  operatingIncome: 28000000 USD
+  preferredStock: 0 USD
+  revenue: 150000000 USD
+  shortTermInvestments: 5000000 USD
+  stockBasedCompensation: 500000 USD
+  totalCurrentAssets: 35000000 USD
+Source gaps (including run-wide gaps):
+  synthetic_fixture: synthetic data validates parsers only; paid entitlement and live whole-index coverage are untested
+  holdings_effective_date_unverified: holdings CSV lacks a single as_of date equal to the requested date; current membership is unverified
+  point_in_time_history_not_supported: feed figures are current reported/restated observations; as_of filters periods and prices, not historical information av
+  sec_fact_reconciliation_not_implemented: SEC companyfacts reconciliation is a later stage; retained feed numbers are not independently reconciled filing facts
+  trading_day_freshness_not_implemented: closing date retained; exchange holiday calendar and five-trading-day freshness check belong to the deterministic screen
+  missing_classification: sector or provider industry absent; no inferred sector group
+  provisional_issuer_identity: CIK absent, invalid or conflicting; issuer identity is provisional and never grouped by company name
+  goodwill_impairment_not_implemented: separate goodwill impairment amounts are not mapped from source filings
+  insufficient_history: 2 years with revenue, operating income and net income; minimum 7 required
+  missing_field: 2024-12-31 interestExpense: absent
+  missing_field: 2025-12-31 interestExpense: absent
+  missing_ten_year_growth_endpoint: true ten-year growth requires eleven comparable annual endpoints; none is synthesized
+  share_basis_unverified: diluted shares are as reported by the provider; split basis and economic share-class allocation are not reconciled
+  finance_lease_scope_unverified: capitalLeaseObligations is retained when supplied; finance-only lease scope and overlap with totalDebt require filing re
+  missing_field: 2024-12-31 capitalLeaseObligations: absent
+  missing_field: 2024-12-31 cashAndCashEquivalents: null
+  missing_field: 2025-12-31 capitalLeaseObligations: absent
+  missing_field: 2025-12-31 cashAndCashEquivalents: null
+  preferred_equity_scope_unverified: preferredStock is retained when supplied; redemption/liquidation preferences are not extracted
+  funds_from_operations_not_implemented: REIT funds from operations and maintenance allowance inputs are not collected by a dedicated adapter
+  missing_field: 2024-12-31 acquisitionsNet: absent
+  missing_field: 2025-12-31 acquisitionsNet: absent
+  sec_identity_unavailable: SEC acquisition requires a verified CIK
+  sec_identity_unavailable: SEC acquisition requires a verified CIK
+  sec_identity_unavailable: SEC acquisition requires a verified CIK
+No value, price trigger, investment status, or research verdict is implied by this snapshot.

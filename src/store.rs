@@ -1,0 +1,1404 @@
+//! Bounded, content-addressed snapshots with a durable SQLite visibility boundary.
+//!
+//! The root directory is a trusted local workspace. Detected symbolic links are
+//! rejected; this is not an isolation boundary against a hostile process that
+//! can replace directories while this process is using them.
+
+use std::cmp::Ordering;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::model::{
+    AnnualRecord, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, Issuer, MAX_GAPS,
+    MAX_ISSUERS, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, MAX_SECURITIES,
+    MAX_SNAPSHOT_PAYLOAD_BYTES, MAX_YEARS, Observation, PayloadRef, Provenance, RawPayload,
+    SCHEMA_VERSION, Security, Snapshot, SnapshotDraft, SnapshotMode, sha256, validate_date,
+    validate_hash, validate_timestamp,
+};
+
+const MAX_ATTEMPTS: usize = 60_000;
+const MAX_FIELDS: usize = 128;
+const MAX_SPLITS: usize = 1_000;
+const MAX_SERIES: usize = 32;
+const MAX_DATED_OBSERVATIONS: usize = 20_000;
+const MAX_TRANSFORMATIONS: usize = 32;
+const MAX_LIST: usize = 10_000;
+const MAX_IDENTIFIER: usize = 128;
+const MAX_TEXT: usize = 4_096;
+const MAX_TEMP_ATTEMPTS: usize = 16;
+const MAX_PATH_COMPONENTS: usize = 128;
+const DATABASE_VERSION: u32 = 1;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS snapshots (
+    id TEXT PRIMARY KEY NOT NULL CHECK(length(id) = 64),
+    as_of TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    policy_hash TEXT NOT NULL CHECK(length(policy_hash) = 64),
+    manifest_bytes INTEGER NOT NULL CHECK(manifest_bytes > 0)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS snapshots_capture ON snapshots(captured_at DESC, id ASC);
+PRAGMA user_version = 1;";
+
+/// An opened snapshot store. Only `open` grants a private write capability.
+pub struct Store {
+    root: PathBuf,
+    connection: Connection,
+    access: Access,
+}
+
+enum Access {
+    ReadOnly,
+    ReadWrite(WriteCapability),
+}
+
+struct WriteCapability;
+
+/// Only parsed or computed hashes can be used as object path components.
+struct ContentHash(String);
+
+impl ContentHash {
+    fn parse(value: &str) -> Result<Self> {
+        validate_hash(value)?;
+        Ok(Self(value.to_owned()))
+    }
+
+    fn of(bytes: &[u8]) -> Self {
+        Self(sha256(bytes))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+struct PreparedPayload {
+    hash: ContentHash,
+    bytes: Vec<u8>,
+}
+
+/// Constructed once, without I/O, before publication can perform a mutation.
+struct ValidatedDraft {
+    snapshot: Snapshot,
+    payloads: Vec<PreparedPayload>,
+    manifest: Vec<u8>,
+    id: ContentHash,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FailureRecord {
+    schema_version: u32,
+    producer_version: String,
+    kind: String,
+    as_of: String,
+    captured_at: String,
+    policy_hash: String,
+    reason: String,
+    payloads: Vec<PayloadRef>,
+    attempts: Vec<FetchAttempt>,
+    gaps: Vec<Gap>,
+}
+
+struct ValidatedFailure {
+    payloads: Vec<RawPayload>,
+    manifest: Vec<u8>,
+    id: ContentHash,
+}
+
+impl ValidatedFailure {
+    fn new(mut failure: FailedRefresh) -> Result<Self> {
+        validate_raw_bounds(&failure.payloads)?;
+        validate_fetch_metadata(&failure.attempts, &failure.gaps)?;
+        date(&failure.as_of)?;
+        timestamp(&failure.captured_at)?;
+        validate_hash(&failure.policy_hash)?;
+        text(&failure.reason, MAX_TEXT, false, "refresh failure reason")?;
+        failure
+            .payloads
+            .sort_unstable_by(|a, b| compare_payload(&a.reference, &b.reference));
+        failure.attempts.sort_unstable_by(compare_attempt);
+        failure.gaps.sort_unstable();
+        let record = failure_record(&failure)?;
+        validate_attribution_graph(&record.payloads, &record.attempts, &record.policy_hash)?;
+        validate_unique_evidence(&record.payloads, &record.attempts, &record.gaps)?;
+        for raw in &failure.payloads {
+            if sha256(&raw.bytes) != raw.reference.hash {
+                return Err(Error::Integrity("failure payload hash mismatch".into()));
+            }
+        }
+        let manifest = encode_manifest(&record)?;
+        Ok(Self {
+            payloads: failure.payloads,
+            id: ContentHash::of(&manifest),
+            manifest,
+        })
+    }
+}
+
+fn failure_record(failure: &FailedRefresh) -> Result<FailureRecord> {
+    let mut payloads = Vec::new();
+    reserve(&mut payloads, failure.payloads.len())?;
+    for payload in &failure.payloads {
+        payloads.push(payload.reference.clone());
+    }
+    Ok(FailureRecord {
+        schema_version: SCHEMA_VERSION,
+        producer_version: crate::ENGINE_VERSION.into(),
+        kind: "blocked_refresh".into(),
+        as_of: failure.as_of.clone(),
+        captured_at: failure.captured_at.clone(),
+        policy_hash: failure.policy_hash.clone(),
+        reason: failure.reason.clone(),
+        payloads,
+        attempts: failure.attempts.clone(),
+        gaps: failure.gaps.clone(),
+    })
+}
+
+impl ValidatedDraft {
+    fn new(mut draft: SnapshotDraft) -> Result<Self> {
+        validate_bounds(&draft.snapshot)?;
+        validate_raw_bounds(&draft.payloads)?;
+        canonicalize(&mut draft.snapshot);
+        draft
+            .payloads
+            .sort_unstable_by(|a, b| compare_payload(&a.reference, &b.reference));
+        validate_snapshot(&draft.snapshot)?;
+        validate_raw_references(&draft.snapshot, &draft.payloads)?;
+        let manifest = encode_manifest(&draft.snapshot)?;
+        let id = ContentHash::of(&manifest);
+        let mut payloads = Vec::new();
+        reserve(&mut payloads, draft.payloads.len())?;
+        for raw in draft.payloads {
+            payloads.push(PreparedPayload {
+                hash: ContentHash::parse(&raw.reference.hash)?,
+                bytes: raw.bytes,
+            });
+        }
+        Ok(Self {
+            snapshot: draft.snapshot,
+            payloads,
+            manifest,
+            id,
+        })
+    }
+}
+
+impl Store {
+    /// Opens or creates a writable store with strict, synchronous publication.
+    pub fn open(root: &Path) -> Result<Self> {
+        let capability = WriteCapability;
+        let root = prepare_root(root, &capability)?;
+        let database = root.join("index.sqlite3");
+        reject_existing_non_file(&database)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let mut connection = Connection::open_with_flags(database, flags)?;
+        configure_writer(&mut connection, &capability)?;
+        sync_directory(&root, &capability)?;
+        Ok(Self {
+            root,
+            connection,
+            access: Access::ReadWrite(capability),
+        })
+    }
+
+    /// Opens an existing rollback-journal store without creating files or schema.
+    pub fn open_read_only(root: &Path) -> Result<Self> {
+        require_directory(root)?;
+        let root = fs::canonicalize(root)?;
+        require_directory(&root.join("payloads"))?;
+        require_directory(&root.join("manifests"))?;
+        let database = root.join("index.sqlite3");
+        validate_read_only_header(&database)?;
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        validate_database_version(&connection)?;
+        Ok(Self {
+            root,
+            connection,
+            access: Access::ReadOnly,
+        })
+    }
+
+    /// Publishes only after all evidence and the manifest are validated and synced.
+    pub fn publish(&mut self, draft: SnapshotDraft) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let prepared = ValidatedDraft::new(draft)?;
+        for payload in &prepared.payloads {
+            write_object(
+                &self.root.join("payloads"),
+                &payload.hash,
+                &payload.bytes,
+                capability,
+            )?;
+        }
+        write_object(
+            &self.root.join("manifests"),
+            &prepared.id,
+            &prepared.manifest,
+            capability,
+        )?;
+        index_snapshot(&mut self.connection, &prepared, capability)?;
+        sync_directory(&self.root, capability)?;
+        Ok(prepared.id.0)
+    }
+
+    /// Archives a blocked refresh without adding it to the publication index.
+    pub fn record_failure(&mut self, failure: FailedRefresh) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let prepared = ValidatedFailure::new(failure)?;
+        for payload in &prepared.payloads {
+            let hash = ContentHash::parse(&payload.reference.hash)?;
+            write_object(
+                &self.root.join("payloads"),
+                &hash,
+                &payload.bytes,
+                capability,
+            )?;
+        }
+        let directory = self.root.join("failures");
+        let destination = directory.join(format!("{}.json", prepared.id.as_str()));
+        write_immutable_at(&directory, &destination, &prepared.manifest, capability)?;
+        sync_directory(&self.root, capability)?;
+        Ok(prepared.id.0)
+    }
+
+    /// Returns a verified snapshot; loading never bypasses integrity checks.
+    pub fn load(&self, snapshot_id: &str) -> Result<Snapshot> {
+        self.verify(snapshot_id)
+    }
+
+    /// Checks publication, canonical identity, attribution, and every payload hash.
+    pub fn verify(&self, snapshot_id: &str) -> Result<Snapshot> {
+        let id = ContentHash::parse(snapshot_id)?;
+        let index = read_index(&self.connection, &id)?;
+        let bytes = read_object(&self.root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
+        if sha256(&bytes) != id.as_str() {
+            return Err(Error::Integrity("manifest hash mismatch".into()));
+        }
+        let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        if encode_manifest(&snapshot)? != bytes {
+            return Err(Error::Integrity("manifest is not canonical".into()));
+        }
+        index.check(&snapshot, bytes.len())?;
+        verify_payload_files(&self.root, &snapshot.payloads)?;
+        Ok(snapshot)
+    }
+
+    /// Lists at most 10,000 IDs by capture timestamp, then ID, deterministically.
+    pub fn list(&self, limit: usize) -> Result<Vec<String>> {
+        bounded(limit, MAX_LIST, "snapshot listing")?;
+        let sql_limit = i64::try_from(limit).map_err(|_| Error::Limit("listing limit".into()))?;
+        let mut statement = self
+            .connection
+            .prepare("SELECT id FROM snapshots ORDER BY captured_at DESC, id ASC LIMIT ?1")?;
+        let rows = statement.query_map([sql_limit], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        reserve(&mut ids, limit)?;
+        for row in rows.take(limit) {
+            let id = row?;
+            validate_hash(&id)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
+fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
+    values
+        .try_reserve_exact(additional)
+        .map_err(|_| Error::Limit("allocation failed".into()))
+}
+
+fn bounded(length: usize, maximum: usize, label: &str) -> Result<()> {
+    if length > maximum {
+        return Err(Error::Limit(format!("{label} exceeds {maximum}")));
+    }
+    Ok(())
+}
+
+fn text(value: &str, maximum: usize, allow_empty: bool, label: &str) -> Result<()> {
+    bounded(value.len(), maximum, label)?;
+    if value.contains('\0') || (!allow_empty && value.trim().is_empty()) {
+        return Err(Error::Invalid(format!("invalid {label}")));
+    }
+    Ok(())
+}
+
+fn identifier(value: &str) -> Result<()> {
+    text(value, MAX_IDENTIFIER, false, "identifier")?;
+    if matches!(value, "." | "..")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return Err(Error::Invalid("invalid identifier characters".into()));
+    }
+    Ok(())
+}
+
+fn optional_identifier(value: Option<&str>) -> Result<()> {
+    match value {
+        Some(value) => identifier(value),
+        None => Ok(()),
+    }
+}
+
+fn date(value: &str) -> Result<()> {
+    if value.len() != 10 {
+        return Err(Error::Invalid("date must be YYYY-MM-DD".into()));
+    }
+    validate_date(value)
+}
+
+fn timestamp(value: &str) -> Result<()> {
+    text(value, 40, false, "timestamp")?;
+    validate_timestamp(value)
+}
+
+fn validate_bounds(snapshot: &Snapshot) -> Result<()> {
+    bounded(snapshot.issuers.len(), MAX_ISSUERS, "issuers")?;
+    bounded(snapshot.securities.len(), MAX_SECURITIES, "securities")?;
+    bounded(snapshot.payloads.len(), MAX_PAYLOADS, "payloads")?;
+    bounded(snapshot.attempts.len(), MAX_ATTEMPTS, "attempts")?;
+    bounded(snapshot.gaps.len(), MAX_GAPS, "gaps")?;
+    bounded(snapshot.macro_series.len(), MAX_SERIES, "macro series")?;
+    bounded(
+        snapshot.universe.etf_only.len(),
+        MAX_SECURITIES,
+        "ETF-only tickers",
+    )?;
+    bounded(
+        snapshot.universe.feed_only.len(),
+        MAX_SECURITIES,
+        "feed-only tickers",
+    )?;
+    for issuer in &snapshot.issuers {
+        identifier(&issuer.id)?;
+        bounded(issuer.annuals.len(), MAX_YEARS, "annual records")?;
+        for annual in &issuer.annuals {
+            bounded(annual.fields.len(), MAX_FIELDS, "annual fields")?;
+            date(&annual.period_end)?;
+        }
+    }
+    for security in &snapshot.securities {
+        identifier(&security.ticker)?;
+        bounded(security.splits.len(), MAX_SPLITS, "splits")?;
+        for split in &security.splits {
+            date(&split.date)?;
+        }
+    }
+    validate_series_bounds(snapshot)
+}
+
+fn validate_series_bounds(snapshot: &Snapshot) -> Result<()> {
+    for series in &snapshot.macro_series {
+        identifier(&series.series_id)?;
+        bounded(
+            series.observations.len(),
+            MAX_DATED_OBSERVATIONS,
+            "series observations",
+        )?;
+        for observation in &series.observations {
+            date(&observation.date)?;
+        }
+    }
+    for payload in &snapshot.payloads {
+        validate_payload_ref(payload)?;
+    }
+    validate_fetch_metadata(&snapshot.attempts, &snapshot.gaps)?;
+    validate_identifiers(&snapshot.universe.etf_only)?;
+    validate_identifiers(&snapshot.universe.feed_only)
+}
+
+fn validate_fetch_metadata(attempts: &[FetchAttempt], gaps: &[Gap]) -> Result<()> {
+    bounded(attempts.len(), MAX_ATTEMPTS, "attempts")?;
+    bounded(gaps.len(), MAX_GAPS, "gaps")?;
+    for attempt in attempts {
+        text(&attempt.source, MAX_IDENTIFIER, false, "attempt source")?;
+        optional_identifier(attempt.subject.as_deref())?;
+        text(&attempt.detail, MAX_TEXT, true, "attempt detail")?;
+        if let Some(hash) = &attempt.payload_hash {
+            validate_hash(hash)?;
+        }
+    }
+    for gap in gaps {
+        optional_identifier(gap.subject.as_deref())?;
+        identifier(&gap.code)?;
+        text(&gap.detail, MAX_TEXT, false, "gap detail")?;
+    }
+    Ok(())
+}
+
+fn validate_identifiers(values: &[String]) -> Result<()> {
+    for value in values {
+        identifier(value)?;
+    }
+    Ok(())
+}
+
+fn canonicalize(snapshot: &mut Snapshot) {
+    snapshot.issuers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    snapshot
+        .securities
+        .sort_unstable_by(|a, b| (&a.ticker, &a.issuer_id).cmp(&(&b.ticker, &b.issuer_id)));
+    snapshot
+        .macro_series
+        .sort_unstable_by(|a, b| a.series_id.cmp(&b.series_id));
+    snapshot.payloads.sort_unstable_by(compare_payload);
+    snapshot.attempts.sort_unstable_by(compare_attempt);
+    snapshot.gaps.sort_unstable();
+    snapshot.universe.etf_only.sort_unstable();
+    snapshot.universe.feed_only.sort_unstable();
+    for issuer in &mut snapshot.issuers {
+        issuer.annuals.sort_unstable_by(|a, b| {
+            (a.fiscal_year, &a.period_end).cmp(&(b.fiscal_year, &b.period_end))
+        });
+        for annual in &mut issuer.annuals {
+            for observation in annual.fields.values_mut() {
+                normalize(observation);
+            }
+        }
+    }
+    for security in &mut snapshot.securities {
+        normalize(&mut security.price);
+        security.splits.sort_unstable_by(|a, b| a.date.cmp(&b.date));
+        for split in &mut security.splits {
+            normalize(&mut split.numerator);
+            normalize(&mut split.denominator);
+        }
+    }
+    for series in &mut snapshot.macro_series {
+        series
+            .observations
+            .sort_unstable_by(|a, b| a.date.cmp(&b.date));
+        for observation in &mut series.observations {
+            normalize(&mut observation.value);
+        }
+    }
+}
+
+fn normalize(observation: &mut Observation) {
+    if let Observation::Value { amount, .. } = observation {
+        *amount = amount.normalize();
+    }
+}
+
+fn compare_payload(a: &PayloadRef, b: &PayloadRef) -> Ordering {
+    (
+        &a.hash,
+        &a.source,
+        &a.dataset,
+        &a.subject,
+        &a.retrieved_at,
+        a.bytes,
+    )
+        .cmp(&(
+            &b.hash,
+            &b.source,
+            &b.dataset,
+            &b.subject,
+            &b.retrieved_at,
+            b.bytes,
+        ))
+}
+
+fn attempt_rank(state: &AttemptState) -> u8 {
+    match state {
+        AttemptState::Success => 0,
+        AttemptState::Failed => 1,
+        AttemptState::NotConfigured => 2,
+    }
+}
+
+fn compare_attempt(a: &FetchAttempt, b: &FetchAttempt) -> Ordering {
+    (
+        &a.payload_hash,
+        &a.source,
+        &a.dataset,
+        &a.subject,
+        attempt_rank(&a.state),
+        &a.detail,
+    )
+        .cmp(&(
+            &b.payload_hash,
+            &b.source,
+            &b.dataset,
+            &b.subject,
+            attempt_rank(&b.state),
+            &b.detail,
+        ))
+}
+
+fn unique_by<T, F>(items: &[T], equal: F, label: &str) -> Result<()>
+where
+    F: Fn(&T, &T) -> bool,
+{
+    for (left, right) in items.iter().zip(items.iter().skip(1)) {
+        if equal(left, right) {
+            return Err(Error::Invalid(format!("duplicate {label}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
+    if snapshot.schema_version != SCHEMA_VERSION {
+        return Err(Error::Invalid("unsupported snapshot schema".into()));
+    }
+    if snapshot.securities.is_empty() || snapshot.issuers.is_empty() {
+        return Err(Error::Invalid("snapshot universe must not be empty".into()));
+    }
+    date(&snapshot.as_of)?;
+    timestamp(&snapshot.captured_at)?;
+    text(
+        &snapshot.producer_version,
+        MAX_IDENTIFIER,
+        false,
+        "producer version",
+    )?;
+    validate_hash(&snapshot.policy_hash)?;
+    text(
+        &snapshot.universe.source,
+        MAX_IDENTIFIER,
+        false,
+        "universe source",
+    )?;
+    text(
+        &snapshot.universe.cross_check,
+        MAX_TEXT,
+        false,
+        "universe cross-check",
+    )?;
+    validate_unique_collections(snapshot)?;
+    validate_attribution_graph(
+        &snapshot.payloads,
+        &snapshot.attempts,
+        &snapshot.policy_hash,
+    )?;
+    for issuer in &snapshot.issuers {
+        validate_issuer(issuer, snapshot)?;
+    }
+    for security in &snapshot.securities {
+        validate_security(security, snapshot)?;
+    }
+    validate_macro_series(snapshot)
+}
+
+fn validate_unique_collections(snapshot: &Snapshot) -> Result<()> {
+    unique_by(&snapshot.issuers, |a, b| a.id == b.id, "issuer ID")?;
+    unique_by(&snapshot.securities, |a, b| a.ticker == b.ticker, "ticker")?;
+    unique_by(
+        &snapshot.macro_series,
+        |a, b| a.series_id == b.series_id,
+        "macro series",
+    )?;
+    validate_unique_evidence(&snapshot.payloads, &snapshot.attempts, &snapshot.gaps)?;
+    unique_by(
+        &snapshot.universe.etf_only,
+        |a, b| a == b,
+        "ETF-only ticker",
+    )?;
+    unique_by(
+        &snapshot.universe.feed_only,
+        |a, b| a == b,
+        "feed-only ticker",
+    )
+}
+
+fn validate_unique_evidence(
+    payloads: &[PayloadRef],
+    attempts: &[FetchAttempt],
+    gaps: &[Gap],
+) -> Result<()> {
+    unique_by(payloads, |a, b| a == b, "payload attribution")?;
+    unique_by(attempts, |a, b| a == b, "fetch attempt")?;
+    unique_by(gaps, |a, b| a == b, "gap")
+}
+
+fn validate_payload_ref(payload: &PayloadRef) -> Result<()> {
+    validate_hash(&payload.hash)?;
+    text(&payload.source, MAX_IDENTIFIER, false, "payload source")?;
+    optional_identifier(payload.subject.as_deref())?;
+    timestamp(&payload.retrieved_at)?;
+    if payload.bytes > MAX_PAYLOAD_BYTES {
+        return Err(Error::Limit("payload exceeds 32 MiB".into()));
+    }
+    Ok(())
+}
+
+fn add_payload_size(total: u64, bytes: u64) -> Result<u64> {
+    let next = total
+        .checked_add(bytes)
+        .ok_or_else(|| Error::Limit("payload byte total".into()))?;
+    if next > MAX_SNAPSHOT_PAYLOAD_BYTES {
+        return Err(Error::Limit("snapshot payloads exceed 512 MiB".into()));
+    }
+    Ok(next)
+}
+
+fn payload_group<'a>(payloads: &'a [PayloadRef], hash: &str) -> Result<&'a [PayloadRef]> {
+    let start = payloads.partition_point(|payload| payload.hash.as_str() < hash);
+    let end = payloads.partition_point(|payload| payload.hash.as_str() <= hash);
+    payloads
+        .get(start..end)
+        .ok_or_else(|| Error::Integrity("payload range".into()))
+}
+
+fn validate_attribution_graph(
+    payloads: &[PayloadRef],
+    attempts: &[FetchAttempt],
+    policy_hash: &str,
+) -> Result<()> {
+    let mut total = 0_u64;
+    let mut policy_count = 0_usize;
+    for payload in payloads {
+        total = add_payload_size(total, payload.bytes)?;
+        validate_payload_attempt(payload, attempts)?;
+        if payload.dataset == Dataset::Policy {
+            policy_count = policy_count
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("policy count".into()))?;
+            if payload.hash != policy_hash || payload.subject.is_some() {
+                return Err(Error::Integrity("policy attribution mismatch".into()));
+            }
+        }
+    }
+    if policy_count != 1 {
+        return Err(Error::Integrity(
+            "exactly one policy payload is required".into(),
+        ));
+    }
+    for attempt in attempts {
+        validate_attempt(attempt, payloads)?;
+    }
+    unique_by(
+        payloads,
+        |a, b| a.hash == b.hash && a.bytes != b.bytes,
+        "inconsistent payload size",
+    )
+}
+
+fn same_attribution(attempt: &FetchAttempt, payload: &PayloadRef) -> bool {
+    attempt.payload_hash.as_deref() == Some(payload.hash.as_str())
+        && attempt.source == payload.source
+        && attempt.dataset == payload.dataset
+        && attempt.subject == payload.subject
+}
+
+fn validate_payload_attempt(payload: &PayloadRef, attempts: &[FetchAttempt]) -> Result<()> {
+    let hash = Some(payload.hash.as_str());
+    let start = attempts.partition_point(|attempt| attempt.payload_hash.as_deref() < hash);
+    let candidates = attempts
+        .get(start..)
+        .ok_or_else(|| Error::Integrity("attempt range".into()))?;
+    if !candidates
+        .iter()
+        .take_while(|attempt| attempt.payload_hash.as_deref() == hash)
+        .any(|attempt| same_attribution(attempt, payload))
+    {
+        return Err(Error::Integrity(
+            "payload has no matching fetch attribution".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_attempt(attempt: &FetchAttempt, payloads: &[PayloadRef]) -> Result<()> {
+    match (&attempt.state, &attempt.payload_hash) {
+        (AttemptState::Success, None) | (AttemptState::NotConfigured, Some(_)) => {
+            return Err(Error::Integrity(
+                "fetch outcome and payload disagree".into(),
+            ));
+        }
+        (AttemptState::Failed | AttemptState::NotConfigured, _)
+            if attempt.detail.trim().is_empty() =>
+        {
+            return Err(Error::Invalid(
+                "unsuccessful fetch requires a reason".into(),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(hash) = &attempt.payload_hash
+        && !payload_group(payloads, hash)?
+            .iter()
+            .any(|payload| same_attribution(attempt, payload))
+    {
+        return Err(Error::Integrity(
+            "fetch references an absent or differently attributed payload".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_raw_bounds(payloads: &[RawPayload]) -> Result<()> {
+    bounded(payloads.len(), MAX_PAYLOADS, "raw payloads")?;
+    let mut total = 0_u64;
+    for payload in payloads {
+        validate_payload_ref(&payload.reference)?;
+        let bytes = u64::try_from(payload.bytes.len())
+            .map_err(|_| Error::Limit("raw payload length".into()))?;
+        if bytes != payload.reference.bytes {
+            return Err(Error::Integrity("raw payload length mismatch".into()));
+        }
+        total = add_payload_size(total, bytes)?;
+    }
+    Ok(())
+}
+
+fn validate_raw_references(snapshot: &Snapshot, raw: &[RawPayload]) -> Result<()> {
+    if raw.len() != snapshot.payloads.len() {
+        return Err(Error::Integrity(
+            "raw payload and manifest attribution counts differ".into(),
+        ));
+    }
+    for (reference, payload) in snapshot.payloads.iter().zip(raw) {
+        if reference != &payload.reference || sha256(&payload.bytes) != reference.hash {
+            return Err(Error::Integrity(
+                "raw payload attribution or hash mismatch".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
+    identifier(&issuer.id)?;
+    text(&issuer.name, 1_024, false, "issuer name")?;
+    for value in [&issuer.sector, &issuer.industry].into_iter().flatten() {
+        text(value, 1_024, false, "issuer classification")?;
+    }
+    validate_issuer_identity(issuer, snapshot)?;
+    unique_by(
+        &issuer.annuals,
+        |a, b| a.fiscal_year == b.fiscal_year,
+        "fiscal year",
+    )?;
+    for annual in &issuer.annuals {
+        validate_annual(annual, issuer, snapshot)?;
+    }
+    if !snapshot
+        .securities
+        .iter()
+        .any(|security| security.issuer_id == issuer.id)
+    {
+        return Err(Error::Integrity("issuer has no listed security".into()));
+    }
+    Ok(())
+}
+
+fn validate_issuer_identity(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
+    match &issuer.cik {
+        Some(cik) => {
+            if cik.len() != 10
+                || !cik.bytes().all(|byte| byte.is_ascii_digit())
+                || issuer.id != format!("cik:{cik}")
+            {
+                return Err(Error::Integrity("issuer ID and CIK disagree".into()));
+            }
+        }
+        None => {
+            let gap = snapshot.gaps.iter().any(|gap| {
+                gap.subject.as_deref() == Some(issuer.id.as_str())
+                    && gap.code == "provisional_issuer_identity"
+            });
+            if !issuer.id.starts_with("provisional:") || !gap {
+                return Err(Error::Integrity(
+                    "missing CIK requires a provisional identity and gap".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_annual(annual: &AnnualRecord, issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
+    if !(1800..=3000).contains(&annual.fiscal_year) {
+        return Err(Error::Invalid(
+            "fiscal year is outside supported range".into(),
+        ));
+    }
+    text(&annual.currency, 16, false, "annual currency")?;
+    date(&annual.period_end)?;
+    let context = ObservationContext::Annual {
+        issuer: &issuer.id,
+        date: &annual.period_end,
+    };
+    for (field, observation) in &annual.fields {
+        identifier(field)?;
+        validate_observation(observation, &context, snapshot)?;
+    }
+    Ok(())
+}
+
+fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
+    identifier(&security.issuer_id)?;
+    if snapshot
+        .issuers
+        .binary_search_by(|issuer| issuer.id.cmp(&security.issuer_id))
+        .is_err()
+    {
+        return Err(Error::Integrity(
+            "security references an absent issuer".into(),
+        ));
+    }
+    for value in [&security.exchange, &security.share_basis]
+        .into_iter()
+        .flatten()
+    {
+        text(value, MAX_TEXT, false, "security metadata")?;
+    }
+    if let Some(value) = &security.price_date {
+        date(value)?;
+    }
+    let context = ObservationContext::Price {
+        ticker: &security.ticker,
+        date: security.price_date.as_deref(),
+    };
+    validate_observation(&security.price, &context, snapshot)?;
+    unique_by(&security.splits, |a, b| a.date == b.date, "split date")?;
+    for split in &security.splits {
+        let context = ObservationContext::Split {
+            ticker: &security.ticker,
+            date: &split.date,
+        };
+        validate_observation(&split.numerator, &context, snapshot)?;
+        validate_observation(&split.denominator, &context, snapshot)?;
+        for value in [&split.numerator, &split.denominator] {
+            if value
+                .amount()
+                .is_some_and(|amount| amount <= rust_decimal::Decimal::ZERO)
+            {
+                return Err(Error::Invalid("split ratio must be positive".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_macro_series(snapshot: &Snapshot) -> Result<()> {
+    for series in &snapshot.macro_series {
+        unique_by(
+            &series.observations,
+            |a, b| a.date == b.date,
+            "macro observation date",
+        )?;
+        for observation in &series.observations {
+            let context = ObservationContext::Macro {
+                series: &series.series_id,
+                date: &observation.date,
+            };
+            validate_observation(&observation.value, &context, snapshot)?;
+        }
+    }
+    Ok(())
+}
+
+enum ObservationContext<'a> {
+    Annual {
+        issuer: &'a str,
+        date: &'a str,
+    },
+    Price {
+        ticker: &'a str,
+        date: Option<&'a str>,
+    },
+    Split {
+        ticker: &'a str,
+        date: &'a str,
+    },
+    Macro {
+        series: &'a str,
+        date: &'a str,
+    },
+}
+
+impl ObservationContext<'_> {
+    fn date(&self) -> Option<&str> {
+        match self {
+            Self::Annual { date, .. } | Self::Split { date, .. } | Self::Macro { date, .. } => {
+                Some(date)
+            }
+            Self::Price { date, .. } => *date,
+        }
+    }
+
+    fn matches(&self, payload: &PayloadRef, snapshot: &Snapshot) -> bool {
+        match self {
+            Self::Annual { issuer, .. } => {
+                matches!(
+                    payload.dataset,
+                    Dataset::Income | Dataset::Balance | Dataset::CashFlow
+                ) && payload.subject.as_deref().is_some_and(|subject| {
+                    subject == *issuer || security_belongs_to(snapshot, subject, issuer)
+                })
+            }
+            Self::Price { ticker, .. } => {
+                payload.dataset == Dataset::Prices && payload.subject.as_deref() == Some(*ticker)
+            }
+            Self::Split { ticker, .. } => {
+                payload.dataset == Dataset::Splits && payload.subject.as_deref() == Some(*ticker)
+            }
+            Self::Macro { series, .. } => {
+                matches!(payload.dataset, Dataset::IgYield | Dataset::Cpi)
+                    && payload.subject.as_deref() == Some(*series)
+            }
+        }
+    }
+}
+
+fn security_belongs_to(snapshot: &Snapshot, ticker: &str, issuer: &str) -> bool {
+    match snapshot
+        .securities
+        .binary_search_by(|security| security.ticker.as_str().cmp(ticker))
+    {
+        Ok(index) => snapshot
+            .securities
+            .get(index)
+            .is_some_and(|security| security.issuer_id == issuer),
+        Err(_) => false,
+    }
+}
+
+fn validate_observation(
+    observation: &Observation,
+    context: &ObservationContext<'_>,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let provenance = match observation {
+        Observation::Value { provenance, .. } => provenance,
+        Observation::Missing { reason } | Observation::NotApplicable { reason } => {
+            return text(reason, MAX_TEXT, false, "missing/not-applicable reason");
+        }
+    };
+    validate_provenance(provenance)?;
+    if context.date().is_none() || provenance.fiscal_period.as_deref() != context.date() {
+        return Err(Error::Integrity(
+            "observation period does not match its record".into(),
+        ));
+    }
+    if !payload_group(&snapshot.payloads, &provenance.payload_hash)?
+        .iter()
+        .any(|payload| {
+            payload.source == provenance.source
+                && payload.retrieved_at == provenance.retrieved_at
+                && context.matches(payload, snapshot)
+        })
+    {
+        return Err(Error::Integrity(
+            "numeric provenance has no matching payload attribution".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_provenance(provenance: &Provenance) -> Result<()> {
+    validate_hash(&provenance.payload_hash)?;
+    text(
+        &provenance.source,
+        MAX_IDENTIFIER,
+        false,
+        "provenance source",
+    )?;
+    text(&provenance.location, MAX_TEXT, false, "provenance location")?;
+    text(&provenance.unit, MAX_IDENTIFIER, false, "provenance unit")?;
+    timestamp(&provenance.retrieved_at)?;
+    if let Some(period) = &provenance.fiscal_period {
+        date(period)?;
+    }
+    bounded(
+        provenance.transformations.len(),
+        MAX_TRANSFORMATIONS,
+        "transformations",
+    )?;
+    for transformation in &provenance.transformations {
+        text(transformation, MAX_TEXT, false, "transformation")?;
+    }
+    Ok(())
+}
+
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let size = self
+            .bytes
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("manifest length overflow"))?;
+        if size > self.limit {
+            return Err(std::io::Error::other("manifest exceeds size limit"));
+        }
+        if size > self.bytes.capacity() {
+            let doubled = match self.bytes.capacity().checked_mul(2) {
+                Some(value) => value,
+                None => self.limit,
+            };
+            let capacity = doubled.max(size).min(self.limit);
+            let additional = capacity
+                .checked_sub(self.bytes.len())
+                .ok_or_else(|| std::io::Error::other("manifest capacity"))?;
+            self.bytes
+                .try_reserve_exact(additional)
+                .map_err(|_| std::io::Error::other("manifest allocation failed"))?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_manifest<T: Serialize>(snapshot: &T) -> Result<Vec<u8>> {
+    let limit =
+        usize::try_from(MAX_MANIFEST_BYTES).map_err(|_| Error::Limit("manifest limit".into()))?;
+    let mut buffer = BoundedBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    match serde_json::to_writer(&mut buffer, snapshot) {
+        Ok(()) => Ok(buffer.bytes),
+        Err(error) if error.is_io() => Err(Error::Limit(
+            "manifest exceeds memory or size budget".into(),
+        )),
+        Err(error) => Err(Error::Json(error)),
+    }
+}
+
+fn require_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(Error::Integrity(
+            "store directory is not a regular directory".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_file(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(Error::Integrity(
+            "store object is not a regular file".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_existing_non_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(Error::Integrity("database is not a regular file".into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn prepare_root(root: &Path, capability: &WriteCapability) -> Result<PathBuf> {
+    bounded(
+        root.components().count(),
+        MAX_PATH_COMPONENTS,
+        "store path depth",
+    )?;
+    fs::create_dir_all(root)?;
+    require_directory(root)?;
+    let root = fs::canonicalize(root)?;
+    bounded(
+        root.components().count(),
+        MAX_PATH_COMPONENTS,
+        "canonical store path depth",
+    )?;
+    for name in ["payloads", "manifests", "failures"] {
+        let directory = root.join(name);
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+        require_directory(&directory)?;
+        sync_directory(&directory, capability)?;
+    }
+    for ancestor in root.ancestors().take(MAX_PATH_COMPONENTS) {
+        sync_directory(ancestor, capability)?;
+    }
+    Ok(root)
+}
+
+fn sync_directory(directory: &Path, _capability: &WriteCapability) -> Result<()> {
+    require_directory(directory)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) -> Result<()> {
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "journal_mode", "DELETE")?;
+    connection.pragma_update(None, "synchronous", "EXTRA")?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: u32 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != 0 && version != DATABASE_VERSION {
+        return Err(Error::Invalid("unsupported store database version".into()));
+    }
+    transaction.execute_batch(SCHEMA)?;
+    transaction.commit()?;
+    validate_database_version(connection)
+}
+
+fn validate_database_version(connection: &Connection) -> Result<()> {
+    let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != DATABASE_VERSION {
+        return Err(Error::Invalid("unsupported store database version".into()));
+    }
+    Ok(())
+}
+
+fn validate_read_only_header(database: &Path) -> Result<()> {
+    require_file(database)?;
+    let mut file = File::open(database)?;
+    let mut header = [0_u8; 100];
+    file.read_exact(&mut header)?;
+    if header.get(..16) != Some(b"SQLite format 3\0")
+        || header.get(18) != Some(&1)
+        || header.get(19) != Some(&1)
+    {
+        return Err(Error::Integrity(
+            "read-only store requires a SQLite rollback-journal database".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    require_file(path)?;
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length > limit {
+        return Err(Error::Limit("stored object exceeds size limit".into()));
+    }
+    let size =
+        usize::try_from(length).map_err(|_| Error::Limit("object allocation length".into()))?;
+    let mut bytes = Vec::new();
+    reserve(&mut bytes, size)?;
+    bytes.resize(size, 0);
+    file.read_exact(&mut bytes)?;
+    let mut extra = [0_u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(Error::Integrity("object changed while reading".into()));
+    }
+    Ok(bytes)
+}
+
+fn read_object(directory: &Path, hash: &ContentHash, limit: u64) -> Result<Vec<u8>> {
+    require_directory(directory)?;
+    read_regular_file(&directory.join(hash.as_str()), limit)
+}
+
+fn verify_payload_files(root: &Path, payloads: &[PayloadRef]) -> Result<()> {
+    let mut previous: Option<&str> = None;
+    for payload in payloads {
+        if previous == Some(payload.hash.as_str()) {
+            continue;
+        }
+        let hash = ContentHash::parse(&payload.hash)?;
+        let bytes = read_object(&root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)?;
+        let length = u64::try_from(bytes.len())
+            .map_err(|_| Error::Limit("payload verification length".into()))?;
+        if length != payload.bytes || sha256(&bytes) != hash.as_str() {
+            return Err(Error::Integrity(
+                "stored payload size or hash mismatch".into(),
+            ));
+        }
+        previous = Some(payload.hash.as_str());
+    }
+    Ok(())
+}
+
+fn temporary_file(directory: &Path, _capability: &WriteCapability) -> Result<(PathBuf, File)> {
+    for _attempt in 0..MAX_TEMP_ATTEMPTS {
+        let sequence = next_temporary_sequence()?;
+        let path = directory.join(format!(".pending-{}-{sequence}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    Err(Error::Limit("temporary file retry limit".into()))
+}
+
+fn next_temporary_sequence() -> Result<u64> {
+    for _attempt in 0..MAX_TEMP_ATTEMPTS {
+        let current = TEMP_SEQUENCE.load(AtomicOrdering::Relaxed);
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("temporary file sequence exhausted".into()))?;
+        if TEMP_SEQUENCE
+            .compare_exchange(
+                current,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+        {
+            return Ok(current);
+        }
+    }
+    Err(Error::Limit(
+        "temporary file sequence contention limit".into(),
+    ))
+}
+
+fn existing_object_matches(path: &Path, bytes: &[u8], capability: &WriteCapability) -> Result<()> {
+    let limit = u64::try_from(bytes.len()).map_err(|_| Error::Limit("object length".into()))?;
+    if read_regular_file(path, limit)? != bytes {
+        return Err(Error::Integrity(
+            "existing content-addressed object differs".into(),
+        ));
+    }
+    File::open(path)?.sync_all()?;
+    if let Some(parent) = path.parent() {
+        sync_directory(parent, capability)?;
+    }
+    Ok(())
+}
+
+fn link_object(
+    file: &mut File,
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    capability: &WriteCapability,
+) -> Result<()> {
+    file.write_all(bytes)?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)?;
+    file.sync_all()?;
+    match fs::hard_link(temporary, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            existing_object_matches(destination, bytes, capability)
+        }
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn write_object(
+    directory: &Path,
+    hash: &ContentHash,
+    bytes: &[u8],
+    capability: &WriteCapability,
+) -> Result<()> {
+    let destination = directory.join(hash.as_str());
+    write_immutable_at(directory, &destination, bytes, capability)
+}
+
+fn write_immutable_at(
+    directory: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    capability: &WriteCapability,
+) -> Result<()> {
+    require_directory(directory)?;
+    match fs::symlink_metadata(destination) {
+        Ok(_) => return existing_object_matches(destination, bytes, capability),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let (temporary, mut file) = temporary_file(directory, capability)?;
+    let result = link_object(&mut file, &temporary, destination, bytes, capability);
+    drop(file);
+    let cleanup = fs::remove_file(&temporary);
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => sync_directory(directory, capability),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(error)) => Err(Error::Io(error)),
+        (Err(error), Err(cleanup)) => Err(Error::Io(std::io::Error::other(format!(
+            "{error}; temporary cleanup failed: {cleanup}"
+        )))),
+    }
+}
+
+struct IndexRecord {
+    as_of: String,
+    captured_at: String,
+    mode: String,
+    policy_hash: String,
+    manifest_bytes: i64,
+}
+
+impl IndexRecord {
+    fn check(&self, snapshot: &Snapshot, size: usize) -> Result<()> {
+        let size = i64::try_from(size).map_err(|_| Error::Limit("manifest index size".into()))?;
+        if self.as_of != snapshot.as_of
+            || self.captured_at != snapshot.captured_at
+            || self.mode != mode_name(&snapshot.mode)
+            || self.policy_hash != snapshot.policy_hash
+            || self.manifest_bytes != size
+        {
+            return Err(Error::Integrity(
+                "publication index and manifest disagree".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn mode_name(mode: &SnapshotMode) -> &'static str {
+    match mode {
+        SnapshotMode::Fixture => "fixture",
+        SnapshotMode::Live => "live",
+    }
+}
+
+fn read_index(connection: &Connection, id: &ContentHash) -> Result<IndexRecord> {
+    let result = connection.query_row(
+        "SELECT as_of, captured_at, mode, policy_hash, manifest_bytes FROM snapshots WHERE id = ?1",
+        [id.as_str()],
+        |row| Ok(IndexRecord { as_of: row.get(0)?, captured_at: row.get(1)?, mode: row.get(2)?, policy_hash: row.get(3)?, manifest_bytes: row.get(4)? }),
+    ).optional()?;
+    result.ok_or_else(|| Error::NotFound(format!("published snapshot {}", id.as_str())))
+}
+
+fn index_snapshot(
+    connection: &mut Connection,
+    prepared: &ValidatedDraft,
+    _capability: &WriteCapability,
+) -> Result<()> {
+    let size = i64::try_from(prepared.manifest.len())
+        .map_err(|_| Error::Limit("manifest index length".into()))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "INSERT INTO snapshots(id, as_of, captured_at, mode, policy_hash, manifest_bytes) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
+        params![prepared.id.as_str(), prepared.snapshot.as_of, prepared.snapshot.captured_at,
+            mode_name(&prepared.snapshot.mode), prepared.snapshot.policy_hash, size],
+    )?;
+    read_index(&transaction, &prepared.id)?.check(&prepared.snapshot, prepared.manifest.len())?;
+    transaction.commit()?;
+    Ok(())
+}

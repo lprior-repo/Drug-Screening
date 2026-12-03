@@ -1,0 +1,4 @@
+    Checking bitflags v2.13.2
+    Checking rusqlite v0.41.1
+    Checking seven-filter-screener v0.1.0 (/workspace/scratch/d57a39758a2c/screener)
+    Finished `dev` profile [unoptimized + partial debuginfo] target(s) in 2.47s

@@ -1,0 +1,40 @@
+{
+  "cik": "0000000002",
+  "entityType": "operating",
+  "name": "Synthetic Complete Industrial",
+  "tickers": [
+    "FULL"
+  ],
+  "exchanges": [
+    "Nasdaq"
+  ],
+  "filings": {
+    "recent": {
+      "accessionNumber": [
+        "0000000002-26-000001",
+        "0000000002-26-000002"
+      ],
+      "filingDate": [
+        "2026-02-15",
+        "2026-04-15"
+      ],
+      "reportDate": [
+        "2025-12-31",
+        "2026-04-15"
+      ],
+      "form": [
+        "10-K",
+        "DEF 14A"
+      ],
+      "primaryDocument": [
+        "synthetic-annual.htm",
+        "synthetic-proxy.htm"
+      ],
+      "items": [
+        "",
+        ""
+      ]
+    },
+    "files": []
+  }
+}
