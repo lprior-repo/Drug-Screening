@@ -2,7 +2,11 @@
 
 Attach the GitHub repository `lprior-repo/Drug-Screening` to the new session. Select branch `implementation/seven-filter`. The base `main` is the original uploaded Rust slice. The implementation PR contains the completed offline workflow. GitHub stores the source and the handoff. Each Codex environment controls its own credentials.
 
-## Paste into the new session
+## Current qualification status
+
+A live screen and offline replay have been recorded for the December 2, 2026 SPY holdings. Start with the measured coverage, input gaps and outstanding human evidence in the [live verification report](VERIFICATION.md#live-qualification-on-december-3-2026). FMP constituent and history entitlements and a sufficient request quota remain prerequisites for a verified financial screen. The SEC contact is private to the operator.
+
+## Original continuation instructions
 
 > Continue the Rust seven-filter S&P 500 investment screener in lprior-repo/Drug-Screening. Check out implementation/seven-filter or the open implementation PR. Read docs/VERIFICATION.md, docs/BUILD_SPEC.md and docs/FRAMEWORK.txt, then check the PR head and any later commits. Treat existing user work as authoritative and preserve it. Start by running cargo test --locked and cargo build --release --locked, then python3 tests/acceptance_cli.py target/release/screener. Use Linux with unshare support. Use the latest available Luna for implementation and Sol for independent review. Keep the owner informed of blockers.
 >
