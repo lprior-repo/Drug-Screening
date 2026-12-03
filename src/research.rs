@@ -273,24 +273,50 @@ pub fn extract_sections(
         return Err(Error::Limit("source or excerpt size outside bounds".into()));
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut headings: Vec<(usize, String)> = Vec::new();
-    let mut skip_toc = false;
+    let mut candidates: Vec<(usize, String)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         if let Some(title) = heading(line) {
-            let normalized = title.to_ascii_lowercase();
-            if normalized.contains("table of contents") {
-                skip_toc = true;
-                continue;
-            }
-            if skip_toc {
-                if normalized.starts_with("part i") || normalized.starts_with("part 1") {
-                    skip_toc = false;
-                } else {
+            candidates.push((i, title));
+        }
+    }
+    let mut headings: Vec<(usize, String)> = Vec::new();
+    let mut skip_toc = false;
+    for (candidate_index, (line_index, title)) in candidates.iter().enumerate() {
+        let normalized = title.to_ascii_lowercase();
+        if normalized.contains("table of contents") {
+            skip_toc = true;
+            continue;
+        }
+        if skip_toc {
+            if normalized.starts_with("part i") || normalized.starts_with("part 1") {
+                skip_toc = false;
+            } else {
+                let is_relevant = terms
+                    .iter()
+                    .any(|term| normalized.contains(&term.to_ascii_lowercase()));
+                let next_candidate = candidates
+                    .get(candidate_index.saturating_add(1))
+                    .map_or(lines.len(), |candidate| candidate.0);
+                let has_prose_body = lines
+                    .iter()
+                    .take(next_candidate)
+                    .skip(line_index.saturating_add(1))
+                    .any(|line| {
+                        let words = line.split_whitespace().count();
+                        let letters = line.chars().filter(|ch| ch.is_alphabetic()).count();
+                        let dot_leader_page = line.contains("...")
+                            && line.split_whitespace().last().is_some_and(|suffix| {
+                                !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit())
+                            });
+                        words >= 20 && letters >= 80 && !dot_leader_page
+                    });
+                if !is_relevant || !has_prose_body {
                     continue;
                 }
+                skip_toc = false;
             }
-            headings.push((i, title));
         }
+        headings.push((*line_index, title.clone()));
     }
     let mut out = Vec::new();
     let mut total_bytes = 0usize;

@@ -26,15 +26,18 @@ The first refresh was stopped after FMP throttled profile collection. The comple
 | Sponsor positions / distinct SEC issuers | 504 positions, 499 distinct verified CIKs |
 | SEC annual report downloaded | 494/504 positions |
 | SEC proxy downloaded | 490/504 positions |
-| All required filing groups extracted | **200/504 (39.7%)** against a 95% target |
-| Filing groups extracted | 1,718/2,520 (68.2%) |
+| Initial qualification before extraction repairs | 200/504 positions; 1,718/2,520 groups |
+| Final qualification: all five groups extracted | **383/504 (76.0%)** against a 95% target |
+| Final filing groups extracted | 2,324/2,520 (92.2%) |
 | Run status | 504 data_incomplete |
 | Seeded rejection audit | 0 eligible entries |
 | Overall live filing qualification | **false** |
 
-The completed snapshot had zero closing prices and zero issuers with seven years of annual statements. FMP returned 15 HTTP 429 responses during this refresh. The cooldown recorded the skipped requests across constituents, profiles, statements, prices and splits. Both FRED series were captured, with one missing monthly CPI observation and nine missing yield observations. EDGAR returned 499 Company Facts and 499 submissions payloads. Five submissions exceeded the 5,000-row parser limit, and 52 issuer records lacked verified five-year filing histories. The full snapshot retains 5,127 named acquisition gaps.
+The final qualification uses the same completed snapshot as the initial qualification. It attributes failures to each filing source independently while keeping a group pass conditional on canonical assembly of all required sources. Per-source extraction was 1,938/2,016 annual-report groups, 1,374/1,512 proxy groups, and 0/504 optional web sources. The remaining document failures were 74 annual source-or-section-missing, four annual extraction-limit, and 138 proxy source-or-section-missing outcomes. Compared with the initial qualification, 608 group outcomes changed from fail to pass and two changed from pass to fail. An independent offline check confirmed that the two reversals contained only encoded-whitespace lines where body text was required; they are no longer counted as extracted sections. The extractor now decodes common SEC HTML entities and can leave a table-of-contents lockout at a relevant heading followed by a prose line, while still skipping fragment-linked TOC entries and rejecting page-number dot leaders as the prose signal.
 
-A position passes extraction when the screener assembles every filing-backed group with the required annual or proxy excerpts. The per-position file lists document receipt, each group outcome, screen status and acquisition gap codes. [Filing coverage by holding](../evidence/live-2026-12-02/filing-coverage.csv)
+The completed snapshot had zero closing prices and zero issuers with seven years of annual statements. FMP returned 15 HTTP 429 responses during this refresh. The cooldown recorded the skipped requests across constituents, profiles, statements, prices and splits. Both FRED series were captured, with one missing monthly CPI observation and nine missing yield observations. EDGAR returned 499 Company Facts and 499 submissions payloads. Five submissions exceeded the 5,000-row parser limit, and 52 issuer records lacked verified five-year filing histories. The full snapshot retains 5,127 named acquisition gaps. Full-index membership remains unverified, all 504 companies remain `data_incomplete`, and the seeded rejection audit has no eligible entries. Ten initial pilot pack hashes match their private local pack objects; they are not external usage receipts. Regeneration with the final release produced eight private light packs; AFL and AIZ exceeded the conservative byte ceiling. No external Claude usage receipts or independent filing attestations were supplied.
+
+A position passes extraction when the screener assembles every filing-backed group with the required annual or proxy excerpts. The per-position files list document receipt, each group outcome, screen status and acquisition gap codes. The initial qualification is preserved at [initial filing coverage](../evidence/live-2026-12-02/filing-coverage.csv); the final reviewed extraction is at [final filing coverage](../evidence/live-2026-12-02/filing-coverage-final.csv).
 
 Two invocations of `run` on the same snapshot produced the same run ID. With the network namespace isolated using `unshare -Urn`, `replay --run` reproduced the exported result byte for byte. `coverage`, `audit` and `qualify` ran in the same isolated mode. Zero human-attested field checks and zero Claude usage receipts were supplied. The raw payloads and run store stayed on the acquisition machine. The SEC contact was used only for EDGAR requests.
 
@@ -43,12 +46,14 @@ Two invocations of `run` on the same snapshot produced the same run ID. With the
 | Sponsor workbook | `af15c6611b717f68547129a760c21454a2c5d61b1cb30906d8cc01cf65453a9c` |
 | Normalized `ticker,name,as_of` CSV | `676787b42910b6a3bb98af0285f76778057183583d7e493e8ec3f93e1ba439a4` |
 | Live acquisition binary | `b451e09a926b63e1f0c826af1e15f0007f37e5ac887a1bcffc412a1d299795cd` |
-| Final release used for screen, replay and qualification | `183de910b45e6c9eda0eab6830e4c7edf81588da8a234b10a36a3ac9ed0ae01f` |
+| Initial release used for the first screen and replay | `183de910b45e6c9eda0eab6830e4c7edf81588da8a234b10a36a3ac9ed0ae01f` |
+| Final reviewed release used for repeat run, replay and qualification | `c8cbdf671bb823c20dbc2344cab3e06703a01559fa279ca6b636f550467322ba` |
 | Snapshot | `e49014ce480d74f8b0b2a7838631f5f95be30fbac4041aca2a793a370699ceab` |
 | Run | `97e4c88ae166b9cce2e03c1d1e3639e783a482299dfe4bf205c4d83f2630f4a5` |
 | Export and replay | `ad103b5ed6eb0f729ceb1b690a674402c171ea680e8d5d2b3d0f55ebe328805d` |
+| Final per-holding coverage CSV | `9902ec2b2164d3799fe6312460034a21b2a7862e9ad34c5eefff6e22c24d8ee7` |
 
-Luna implemented the qualification fixes. Sol independently reviewed them and passed the Linux acceptance harness on the final release. The pinned toolchain passed formatting, all-target checks, strict library/binary Clippy and all 91 Rust tests. The capture and final release used the same fully dated holdings and provider cooldown behavior.
+Luna implemented the source attribution, filing accession, and HTML extraction fixes. Sol independently reviewed the final per-holding counts and verified that the two pass-to-fail reversals were heading-plus-encoded-whitespace false positives. The final release repeated `run` and offline `replay` under `unshare -Urn`; replay matched the saved export byte for byte. The pinned toolchain passed formatting, all-target checks, strict library/binary Clippy, and all 96 Rust tests. The capture and final release used the same fully dated holdings and provider cooldown behavior.
 
 ### Evidence still needed
 
@@ -70,19 +75,9 @@ The Rust implementation review consulted `nasa-jpl-standards.md`, `latency-throu
 
 | Command | Result |
 | --- | --- |
-| `cargo fmt --all -- --check` | Passed |
-| `cargo check --locked --all-targets --all-features` | Passed |
-| `cargo clippy --locked --lib --bins --all-features -- -D warnings` | Passed |
-| `cargo test --locked --all-features` | Passed |
-| `cargo nextest run --locked --all-features` | 84 passed, 0 skipped |
-| `cargo doc --locked --no-deps` | Passed |
-| `cargo hack check --feature-powerset --locked` | Passed |
-| `cargo audit` against the downloaded RustSec database | 1,597 advisories checked against 168 locked dependencies. No vulnerability finding. |
-| `cargo machete` | Passed |
+| `cargo fmt --all -- --check` | Passed on the final tree |
+| `cargo check --locked --all-targets` | Passed on the final tree |
+| `cargo clippy --locked --lib --bin screener -- -D warnings` | Passed on the final tree |
+| `cargo test --locked --all-targets` | 96 passed, 0 failed |
 
-Sol independently ran the full Python acceptance harness against the optimized Linux release after the transport and audit repairs and accepted the fixture workflow. The reviewed executable SHA-256 was `5e75c3847eca9769b565d9e8d34d5c4b20f1713c9859e07a58fe54803b801bb2`. The test invokes the real binary, verifies published run hashes, and checks an offline qualification report. To repeat it from the project root:
-
-```sh
-cargo build --release --locked
-python3 -u tests/acceptance_cli.py target/release/screener
-```
+The earlier `84 passed` nextest run and `5e75c384...` acceptance executable belong to the previous review revision and are retained in the repository history; they are not final-revision claims.

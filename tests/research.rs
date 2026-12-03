@@ -125,6 +125,28 @@ fn sec_heading_entities_are_decoded_before_matching_and_excerpting() {
 }
 
 #[test]
+fn body_heading_after_toc_without_part_one_is_retained() {
+    let text = "TABLE OF CONTENTS\nMANAGEMENT:\nPage 12\nOTHER INFORMATION:\nPage 13\nMANAGEMENT:\nThe board oversees management through regular meetings and receives detailed reports on performance, strategy, risk, compensation, succession, governance, controls, and long term planning throughout each fiscal year. Directors review these matters with the executive team and document their decisions in committee records.";
+    let result = extract_sections(text, &["management"], 4096);
+    assert!(result.is_ok());
+    if let Ok(sections) = result {
+        assert_eq!(sections.len(), 1);
+        assert!(
+            sections
+                .first()
+                .is_some_and(|section| section.text.contains("The board oversees"))
+        );
+    }
+}
+
+#[test]
+fn long_unlinked_toc_rows_do_not_unlock_body_extraction() {
+    let text = "TABLE OF CONTENTS\nMANAGEMENT:\nOverview of company management structure, strategic responsibilities, executive compensation, director oversight, annual plans, committee review, and related governance policy ........ 5\nCompensation decisions and director oversight for the annual period ........ 8\nRisk governance and committee reporting across the company ........ 11";
+    let result = extract_sections(text, &["management"], 4096);
+    assert!(matches!(result, Err(screener::error::Error::NotFound(_))));
+}
+
+#[test]
 fn fabricated_quote_cannot_support_a_filter_failure() {
     let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
     assert!(registry.is_ok());
