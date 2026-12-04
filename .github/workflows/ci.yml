@@ -1,0 +1,49 @@
+name: Rust CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify pinned Linux build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install nightly-2026-12-02 \
+            --profile minimal \
+            --component rustfmt \
+            --component clippy \
+            --component rust-src \
+            --component llvm-tools-preview \
+            --target x86_64-unknown-linux-gnu
+
+      - name: Check formatting
+        run: cargo +nightly-2026-12-02 fmt --all -- --check
+
+      - name: Check all targets
+        run: cargo +nightly-2026-12-02 check --locked --all-targets
+
+      - name: Run strict library and binary Clippy
+        run: cargo +nightly-2026-12-02 clippy --locked --lib --bin screener -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo +nightly-2026-12-02 test --locked --all-targets
+
+      - name: Build release executable
+        run: cargo +nightly-2026-12-02 build --locked --release
+
+      - name: Check user and network namespace support
+        run: unshare -Urn true
+
+      - name: Run synthetic CLI acceptance
+        run: python3 tests/acceptance_cli.py target/release/screener
