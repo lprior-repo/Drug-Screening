@@ -140,8 +140,10 @@ pub fn build_run(
         metrics,
         research,
         reconciliations,
-        run_note,
-        false,
+        RunSemantics {
+            run_note,
+            legacy: false,
+        },
     )
 }
 
@@ -161,9 +163,16 @@ pub fn build_run_legacy(
         metrics,
         research,
         reconciliations,
-        run_note,
-        true,
+        RunSemantics {
+            run_note,
+            legacy: true,
+        },
     )
+}
+
+struct RunSemantics {
+    run_note: Option<String>,
+    legacy: bool,
 }
 
 fn build_run_with_semantics(
@@ -173,8 +182,7 @@ fn build_run_with_semantics(
     metrics: &[Metrics],
     research: &BTreeMap<String, ResearchRecord>,
     reconciliations: &BTreeMap<String, Reconciliation>,
-    run_note: Option<String>,
-    legacy: bool,
+    RunSemantics { run_note, legacy }: RunSemantics,
 ) -> Result<RunResult> {
     if metrics.len() > crate::model::MAX_SECURITIES || snapshot.securities.len() != metrics.len() {
         return Err(Error::Limit(
