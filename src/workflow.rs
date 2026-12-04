@@ -17,6 +17,25 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 const LEGACY_ENGINE_VERSION: &str = "0.2.0";
+const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayEngine {
+    Legacy,
+    Previous,
+    Current,
+}
+
+fn replay_engine(version: &str) -> Result<ReplayEngine> {
+    match version {
+        LEGACY_ENGINE_VERSION => Ok(ReplayEngine::Legacy),
+        PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
+        ENGINE_VERSION => Ok(ReplayEngine::Current),
+        _ => Err(Error::Invalid(format!(
+            "run requires binary version {version}"
+        ))),
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Frozen {
@@ -198,12 +217,7 @@ fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
 
 fn get_run(a: &Archive, id: &str) -> Result<Saved> {
     let record: Saved = serde_json::from_slice(&a.get_by_hash(id)?)?;
-    if record.inputs.engine != ENGINE_VERSION && record.inputs.engine != LEGACY_ENGINE_VERSION {
-        return Err(Error::Invalid(format!(
-            "run requires binary version {}",
-            record.inputs.engine
-        )));
-    }
+    replay_engine(&record.inputs.engine)?;
     Ok(record)
 }
 
@@ -286,6 +300,23 @@ mod amendment_stamp_tests {
         if let Ok(unresolved_stamp) = unresolved_stamp {
             assert_ne!(unresolved_stamp, legacy_stamp);
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_engine_tests {
+    use super::{ReplayEngine, replay_engine};
+    use screener::ENGINE_VERSION;
+
+    #[test]
+    fn frozen_versions_keep_their_numeric_and_decision_routes() {
+        assert_eq!(replay_engine("0.2.0").ok(), Some(ReplayEngine::Legacy));
+        assert_eq!(replay_engine("0.2.1").ok(), Some(ReplayEngine::Previous));
+        assert_eq!(
+            replay_engine(ENGINE_VERSION).ok(),
+            Some(ReplayEngine::Current)
+        );
+        assert!(replay_engine("0.1.9").is_err());
     }
 }
 
@@ -562,10 +593,12 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         } => {
             let saved = get_run(&a, &run)?;
             let snap = store.verify(&saved.inputs.snapshot)?;
-            let result = if saved.inputs.engine == LEGACY_ENGINE_VERSION {
-                engine::compute_legacy(store, &a, &snap, &saved.inputs)?
-            } else {
-                engine::compute(store, &a, &snap, &saved.inputs)?
+            let result = match replay_engine(&saved.inputs.engine)? {
+                ReplayEngine::Legacy => engine::compute_legacy(store, &a, &snap, &saved.inputs)?,
+                ReplayEngine::Previous => {
+                    engine::compute_previous(store, &a, &snap, &saved.inputs)?
+                }
+                ReplayEngine::Current => engine::compute(store, &a, &snap, &saved.inputs)?,
             };
             let out = decision::export_json(&result)?;
             if out != decision::export_json(&saved.result)? {

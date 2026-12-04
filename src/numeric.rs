@@ -154,6 +154,25 @@ pub struct Metrics {
 /// Calculate issuer-level measures once per listed security. Output order follows
 /// the already-canonical security order in the snapshot.
 pub fn screen(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics>> {
+    screen_with_semantics(snapshot, policy, NumericSemantics::Current)
+}
+
+/// Recomputes archived 0.2.0/0.2.1 runs with their published numeric behavior.
+pub fn screen_legacy(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics>> {
+    screen_with_semantics(snapshot, policy, NumericSemantics::Legacy)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NumericSemantics {
+    Legacy,
+    Current,
+}
+
+fn screen_with_semantics(
+    snapshot: &Snapshot,
+    policy: &Policy,
+    semantics: NumericSemantics,
+) -> Result<Vec<Metrics>> {
     policy.validate()?;
     if snapshot.issuers.len() > crate::model::MAX_ISSUERS
         || snapshot.securities.len() > crate::model::MAX_SECURITIES
@@ -175,7 +194,7 @@ pub fn screen(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics>> {
                 security.ticker
             )));
         };
-        let row = match screen_one(issuer, security, snapshot, policy) {
+        let row = match screen_one(issuer, security, snapshot, policy, semantics) {
             Ok(row) => row,
             Err(error) => failed_metrics(security, &error.to_string()),
         };
@@ -277,7 +296,9 @@ fn screen_one(
     security: &Security,
     snapshot: &Snapshot,
     policy: &Policy,
+    semantics: NumericSemantics,
 ) -> Result<Metrics> {
+    let legacy = semantics == NumericSemantics::Legacy;
     let years = issuer.annuals.len();
     let mut gaps = Vec::new();
     let class_count = snapshot
@@ -293,7 +314,9 @@ fn screen_one(
         .is_some_and(|group| group != "standard");
     let valuation_currency_supported = issuer.has_supported_usd_annual_currency();
     let unsupported_currency = !valuation_currency_supported;
-    let valuation_price = if valuation_currency_supported {
+    let valuation_price = if legacy {
+        security.price.amount()
+    } else if valuation_currency_supported {
         security.usd_price_per_share()
     } else {
         None
@@ -427,7 +450,7 @@ fn screen_one(
         latest,
         &normalized,
         security,
-        valuation_price,
+        semantics,
         policy,
     )?;
     let revenue_history = revenue_history(issuer, snapshot, policy)?;
@@ -445,16 +468,17 @@ fn screen_one(
         _ => NumericValue::Missing("real revenue CAGRs unavailable".into()),
     };
     let reinvestment_rate = median_reinvestment(issuer, policy)?;
-    let (sector_value, simple_sector_value) = if unsupported_currency && sector_classified {
-        (
-            NumericValue::Missing(
-                "annual reporting currency is not USD; no FX-normalized sector value".into(),
-            ),
-            true,
-        )
-    } else {
-        sector::calculate(issuer, latest, security, snapshot, policy)?
-    };
+    let (sector_value, simple_sector_value) =
+        if !legacy && unsupported_currency && sector_classified {
+            (
+                NumericValue::Missing(
+                    "annual reporting currency is not USD; no FX-normalized sector value".into(),
+                ),
+                true,
+            )
+        } else {
+            sector::calculate(issuer, latest, security, snapshot, policy)?
+        };
     let sector_lens = match sector_value.amount() {
         Some(value) => lens_from_value(
             value,
@@ -562,7 +586,15 @@ fn screen_one(
         flags.push("stressed interest coverage below policy threshold".into());
     }
     let net_debt = net_debt_to_ebitda(latest, &normalized)?;
-    if let Some(reason) = issuer.price_comparison_gap(security) {
+    if legacy {
+        if security
+            .price
+            .amount()
+            .is_none_or(|price| price <= Decimal::ZERO)
+        {
+            gaps.push("positive current price unavailable".into());
+        }
+    } else if let Some(reason) = issuer.price_comparison_gap(security) {
         gaps.push(reason.into());
     } else if security.usd_price_per_share().is_none() {
         gaps.push("positive current price unavailable".into());
@@ -592,7 +624,14 @@ fn screen_one(
         matches!(no_growth.value_per_share, NumericValue::Amount(value) if value > Decimal::ZERO)
             || matches!(growth.value_per_share, NumericValue::Amount(value) if value > Decimal::ZERO)
     };
-    if !active_value_available {
+    let standard_value_available = matches!(no_growth.value_per_share, NumericValue::Amount(_))
+        || matches!(growth.value_per_share, NumericValue::Amount(_));
+    let active_value_unavailable = if legacy {
+        !standard_value_available
+    } else {
+        !active_value_available
+    };
+    if active_value_unavailable {
         let detail = if simple_sector_value {
             numeric_state(&sector_value)
         } else {
@@ -604,7 +643,20 @@ fn screen_one(
             numeric_state(&growth.value_per_share)
         ));
     }
-    let complete = gaps.is_empty() && active_value_available && valuation_price.is_some();
+    let complete = if legacy {
+        let sector_complete =
+            simple_sector_value && matches!(sector_value, NumericValue::Amount(_));
+        let standard_value_available = matches!(no_growth.value_per_share, NumericValue::Amount(_))
+            || matches!(growth.value_per_share, NumericValue::Amount(_));
+        gaps.is_empty()
+            && (sector_complete || standard_value_available)
+            && security
+                .price
+                .amount()
+                .is_some_and(|price| price > Decimal::ZERO)
+    } else {
+        gaps.is_empty() && active_value_available && valuation_price.is_some()
+    };
     let worst_year = worst_margin_year.map(|entry| entry.0);
     Ok(Metrics {
         ticker: security.ticker.clone(),
@@ -1083,10 +1135,20 @@ fn growth_lens(
     latest: Option<&crate::model::AnnualRecord>,
     normalized: &NumericValue,
     security: &Security,
-    valuation_price: Option<Decimal>,
+    semantics: NumericSemantics,
     policy: &Policy,
 ) -> Result<ValueLens> {
-    if !annual_history_comparable(issuer) || !issuer.has_supported_usd_annual_currency() {
+    let legacy = semantics == NumericSemantics::Legacy;
+    let valuation_price = if legacy {
+        security.price.amount()
+    } else if issuer.has_supported_usd_annual_currency() {
+        security.usd_price_per_share()
+    } else {
+        None
+    };
+    if !annual_history_comparable(issuer)
+        || (!legacy && !issuer.has_supported_usd_annual_currency())
+    {
         return Ok(missing_lens("annual periods are noncomparable"));
     }
     let Some(latest) = latest else {
@@ -1146,7 +1208,9 @@ fn growth_lens(
                 .ok_or_else(|| Error::Integrity("ten-year offset".into()))?,
         )
         .ok_or_else(|| Error::Integrity("ten-year endpoint absent".into()))?;
-    if start5 <= Decimal::ZERO || start10 <= Decimal::ZERO || final_real <= Decimal::ZERO {
+    if !legacy
+        && (start5 <= Decimal::ZERO || start10 <= Decimal::ZERO || final_real <= Decimal::ZERO)
+    {
         return Ok(missing_lens(
             "positive real revenue endpoints unavailable for growth CAGR",
         ));

@@ -609,6 +609,17 @@ fn zero_or_negative_historic_revenue_does_not_erase_other_metrics() -> TestResul
                 .iter()
                 .any(|gap| gap.contains("numeric calculation failed"))
         );
+        let legacy = screener::numeric::screen_legacy(&snapshot, &policy)?;
+        let legacy_full = legacy
+            .iter()
+            .find(|row| row.ticker == "FULL")
+            .ok_or("legacy FULL metrics absent")?;
+        assert!(
+            legacy_full
+                .gaps
+                .iter()
+                .any(|gap| gap.contains("numeric calculation failed"))
+        );
     }
     Ok(())
 }
@@ -685,6 +696,17 @@ fn valid_sector_lens_is_not_blocked_by_missing_standard_lenses() -> TestResult {
             .iter()
             .any(|gap| gap.contains("no usable valuation lens"))
     );
+    let legacy = screener::numeric::screen_legacy(&snapshot, &policy)?;
+    let legacy_full = legacy
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("legacy FULL metrics absent")?;
+    assert!(
+        legacy_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("no usable valuation lens"))
+    );
     Ok(())
 }
 
@@ -751,6 +773,36 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
             full.anchors.cycle_average_pe,
             NumericValue::NotApplicable(_)
         ));
+        let legacy_metrics = screener::numeric::screen_legacy(&snapshot, &policy)?;
+        let legacy_full = legacy_metrics
+            .iter()
+            .find(|row| row.ticker == "FULL")
+            .ok_or("legacy FULL metrics absent")?;
+        assert!(
+            !legacy_full
+                .gaps
+                .iter()
+                .any(|gap| gap.contains("quote currency is unknown or mismatched"))
+        );
+        assert!(matches!(
+            legacy_full.anchors.cycle_average_pe,
+            NumericValue::Amount(_)
+        ));
+        let legacy_run = decision::build_run_previous(
+            &sha256(&bytes),
+            &snapshot,
+            &policy,
+            &legacy_metrics,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+        )?;
+        let legacy_company = legacy_run
+            .companies
+            .iter()
+            .find(|company| company.ticker == "FULL")
+            .ok_or("legacy FULL decision absent")?;
+        assert!(matches!(legacy_company.price, NumericValue::Amount(_)));
         let run = decision::build_run(
             &sha256(&bytes),
             &snapshot,

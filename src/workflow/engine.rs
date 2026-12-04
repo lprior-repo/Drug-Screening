@@ -14,7 +14,7 @@ pub(super) fn compute(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, false)
+    compute_with_semantics(store, archive, snap, frozen, false, false)
 }
 
 pub(super) fn compute_legacy(
@@ -23,7 +23,16 @@ pub(super) fn compute_legacy(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, true)
+    compute_with_semantics(store, archive, snap, frozen, true, true)
+}
+
+pub(super) fn compute_previous(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, false, true)
 }
 
 fn compute_with_semantics(
@@ -32,11 +41,16 @@ fn compute_with_semantics(
     snap: &Snapshot,
     frozen: &Frozen,
     legacy: bool,
+    legacy_numeric: bool,
 ) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
     let registry = QuestionRegistry::from_toml(&frozen.registry)?;
-    let metrics = numeric::screen(snap, &policy)?;
+    let metrics = if legacy_numeric {
+        numeric::screen_legacy(snap, &policy)?
+    } else {
+        numeric::screen(snap, &policy)?
+    };
     let mut cards = BTreeMap::new();
     let mut audits = BTreeMap::new();
     let accepted = load_answers(archive, &frozen.answers)?;
@@ -74,6 +88,16 @@ fn compute_with_semantics(
     }
     let preview = if legacy {
         decision::build_run_legacy(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    } else if legacy_numeric {
+        decision::build_run_previous(
             &frozen.snapshot,
             snap,
             &policy,
@@ -121,6 +145,16 @@ fn compute_with_semantics(
     }
     let mut run = if legacy {
         decision::build_run_legacy(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    } else if legacy_numeric {
+        decision::build_run_previous(
             &frozen.snapshot,
             snap,
             &policy,

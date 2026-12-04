@@ -143,6 +143,7 @@ pub fn build_run(
         RunSemantics {
             run_note,
             legacy: false,
+            price_currency_guard: true,
         },
     )
 }
@@ -166,6 +167,31 @@ pub fn build_run_legacy(
         RunSemantics {
             run_note,
             legacy: true,
+            price_currency_guard: false,
+        },
+    )
+}
+
+pub fn build_run_previous(
+    snapshot_id: &str,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    metrics: &[Metrics],
+    research: &BTreeMap<String, ResearchRecord>,
+    reconciliations: &BTreeMap<String, Reconciliation>,
+    run_note: Option<String>,
+) -> Result<RunResult> {
+    build_run_with_semantics(
+        snapshot_id,
+        snapshot,
+        policy,
+        metrics,
+        research,
+        reconciliations,
+        RunSemantics {
+            run_note,
+            legacy: false,
+            price_currency_guard: false,
         },
     )
 }
@@ -173,6 +199,12 @@ pub fn build_run_legacy(
 struct RunSemantics {
     run_note: Option<String>,
     legacy: bool,
+    price_currency_guard: bool,
+}
+
+struct PriceContext {
+    amount: Option<Decimal>,
+    missing_reason: String,
 }
 
 fn build_run_with_semantics(
@@ -182,7 +214,11 @@ fn build_run_with_semantics(
     metrics: &[Metrics],
     research: &BTreeMap<String, ResearchRecord>,
     reconciliations: &BTreeMap<String, Reconciliation>,
-    RunSemantics { run_note, legacy }: RunSemantics,
+    RunSemantics {
+        run_note,
+        legacy,
+        price_currency_guard,
+    }: RunSemantics,
 ) -> Result<RunResult> {
     if metrics.len() > crate::model::MAX_SECURITIES || snapshot.securities.len() != metrics.len() {
         return Err(Error::Limit(
@@ -209,7 +245,9 @@ fn build_run_with_semantics(
             .iter()
             .find(|issuer| issuer.id == security.issuer_id)
             .ok_or_else(|| Error::Integrity(format!("issuer absent for {}", security.ticker)))?;
-        let price = if issuer.has_supported_usd_annual_currency() {
+        let price = if !price_currency_guard {
+            security.price.amount()
+        } else if issuer.has_supported_usd_annual_currency() {
             security.usd_price_per_share()
         } else {
             None
@@ -224,8 +262,10 @@ fn build_run_with_semantics(
         };
         companies.push(decide(
             m,
-            price,
-            price_missing_reason,
+            PriceContext {
+                amount: price,
+                missing_reason: price_missing_reason,
+            },
             evidence,
             reconciliation,
             policy,
@@ -268,8 +308,10 @@ fn build_run_with_semantics(
 
 fn decide(
     m: &Metrics,
-    price: Option<Decimal>,
-    price_missing_reason: String,
+    PriceContext {
+        amount: price,
+        missing_reason: price_missing_reason,
+    }: PriceContext,
     e: Option<&ResearchRecord>,
     r: Option<&Reconciliation>,
     p: &Policy,
