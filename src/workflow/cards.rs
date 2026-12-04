@@ -539,7 +539,11 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             "pack belongs to a different registry or snapshot".into(),
         ));
     }
-    if r.pack.source_refs.iter().any(|source| source.kind == "proxy") {
+    if r.pack
+        .source_refs
+        .iter()
+        .any(|source| source.kind == "proxy")
+    {
         let snapshot = store.verify_manifest(&saved.inputs.snapshot)?;
         let proxy = snapshot
             .issuers
