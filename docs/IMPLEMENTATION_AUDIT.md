@@ -1,6 +1,6 @@
 # Implementation audit ledger
 
-This ledger maps the pinned build requirements to code and verification evidence. It distinguishes technical extraction/replay behavior from live-data, human-review, and external-research requirements. The seven filter definitions in `docs/FRAMEWORK.txt` are unchanged; this ledger does not relax them.
+This ledger maps the pinned build requirements to code and verification evidence. It distinguishes technical extraction/replay behavior from live-data, human-review, and external-research requirements. The audited baseline was `e2e49d3a5adb27901cce555d3547e39ce573f19ec4bddab3035418a571431ac8`. The seven filter definitions in `docs/FRAMEWORK.txt` are unchanged; this ledger does not relax them.
 
 ## Requirement map
 
@@ -21,7 +21,9 @@ This ledger maps the pinned build requirements to code and verification evidence
 
 Platform review reproduced order-dependent SEC reconciliation for duplicate rows sharing a filed date, skipped malformed CompanyFacts rows without `val`, a legacy 450-name snapshot mislabeled complete, non-exact source URL binding, loss of a reported-facts failure receipt, and CWD-dependent replay. Current code now rejects ambiguous current SEC values, has a separate historical selector, treats missing `val` as a skipped row in current reconciliation, requires exact primary-document URL binding, rechecks distinct issuer count, archives supplement failures, and parses frozen registries without consulting mutable framework paths.
 
-Finance review reproduced clamped-before-median reinvestment, capped historical CAGR display, erased outputs after zero historic revenue, cross-currency price comparisons, incomplete anchor states, an earnings-yield median that omitted losses/zero and depended on IG data, a light Filter 3 blind-audit miss, lost simultaneous hard-stop reasons, inclusive 10% near-misses, missing lens labels, stale deep answers after policy/ticker/light-answer changes, and a growth `complete_deep` count that ignored Filter 6. Those changes have focused tests and are routed only through engine `.2.3` where historical results could change.
+The first Astra review pass traced all 150 nonblank lines in `FRAMEWORK.txt`, including the 101 answer-required lines, against implementation and tests. The second pass audited the source paths implicated by reproduced findings and ran focused runtime checks against selected synthetic and archived cases. It was a source audit with targeted tests, not an exhaustive runtime or content review of every captured filing.
+
+Finance review reproduced clamped-before-median reinvestment, capped historical CAGR display, erased outputs after zero historic revenue, cross-currency price comparisons, incomplete anchor states, an earnings-yield median that omitted losses/zero and depended on IG data, a light Filter 3 blind-audit miss, lost simultaneous hard-stop reasons, inclusive 10% near-misses, missing lens labels, stale deep answers after policy/ticker/light-answer changes, and a growth `complete_deep` count that ignored Filter 6. Version attribution is intentionally distinct: quote-currency checks, zero-endpoint CAGR handling, and active-sector valuation protections are part of `.2.2` behavior and remain available on its replay route; the newer numerical corrections and answer/decision behavior are current `.2.3` semantics. `.2.0` and `.2.1` retain their respective published behaviors. Focused regressions and the archived-run hash checks cover these routes; findings were not all routed exclusively through `.2.3`.
 
 ## Final verification receipts
 
@@ -32,7 +34,7 @@ Finance review reproduced clamped-before-median reinvestment, capped historical 
 - `cargo +nightly-2026-12-02 test --locked --all-targets`: passed, 153 tests.
 - `cargo +nightly-2026-12-02 build --locked --release`: passed.
 - `python3 tests/acceptance_cli.py /workspace/work/implementation-target/release/screener`: passed. Synthetic fixture acceptance does not count as live qualification.
-- Final executable SHA-256: `a9eb7e25fc064e35640c69b6753b5ea0db00e37448244453496afc369ac01018` at `/workspace/work/implementation-target/release/screener`.
+- Final executable SHA-256: `a9eb7e25fc064e35640c69b6753b5ea0db00e37448244453496afc369ac01018` (release executable at the local build target path, conventionally `target/release/screener`).
 - `unshare -Urn ... replay --run 1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` on the exact release: passed. Replayed JSON SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b` matches the saved run result and previous offline replay receipts; no source snapshot was changed.
 - Independent Platform replay of five saved `.2.0`, `.2.1`, and `.2.2` runs on that exact release: passed; each exported result matched its original hash. A fresh ambiguous-current-fact fixture returned `data_incomplete` with the named SEC revenue conflict.
 - Independent Finance verification on the exact release: nine archived exports matched; five current upgrade cases, two Deep4 invalidation cases, F3 near-miss and blind-audit cases, and growth Deep6 coverage transition all passed.
