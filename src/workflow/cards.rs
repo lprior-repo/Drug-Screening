@@ -1,6 +1,8 @@
 use super::*;
 use screener::{
-    research::{self, AnnualReportAmendmentEvidence, Assessment, PackAssemblyInput, WebEvidence},
+    research::{
+        self, AnnualReportAmendmentEvidence, Assessment, PackAssemblyInput, PackSource, WebEvidence,
+    },
     sources::proxy_filing_for_source,
 };
 
@@ -411,6 +413,20 @@ pub(super) fn captured_proxy<'a>(
     ))
 }
 
+pub(super) fn proxy_sources_match(
+    sources: &[PackSource],
+    proxy: Option<&(&model::PayloadRef, String)>,
+) -> bool {
+    sources
+        .iter()
+        .filter(|source| source.kind == "proxy")
+        .all(|source| {
+            proxy.is_some_and(|(payload, reference)| {
+                source.reference == *reference && source.hash == payload.hash
+            })
+        })
+}
+
 fn captured_annual_doc_id(data: &Snapshot, issuer: &model::Issuer) -> Option<String> {
     let payload = attachment(data, &Dataset::AnnualReport, &issuer.id)?;
     annual_doc_for_source(&payload.source, &issuer.filings)
@@ -444,8 +460,34 @@ fn annual_filing_for_source<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::annual_doc_for_source;
-    use screener::model::FilingEvidence;
+    use super::{annual_doc_for_source, proxy_sources_match};
+    use screener::{
+        model::{Dataset, FilingEvidence, PayloadRef},
+        research::PackSource,
+    };
+
+    #[test]
+    fn proxy_answers_require_the_captured_reference_and_hash() {
+        let payload = PayloadRef {
+            hash: "fixture-hash".into(),
+            source: "synthetic:sec/Archives/edgar/data/1/000000000126000010/proxy.htm".into(),
+            dataset: Dataset::Proxy,
+            subject: Some("cik:0000000001".into()),
+            retrieved_at: "2026-03-01T00:00:00Z".into(),
+            bytes: 1,
+        };
+        let capture = (&payload, "0000000001-26-000010/proxy.htm".into());
+        let mut source = PackSource {
+            kind: "proxy".into(),
+            reference: "0000000001-26-000020/other-proxy.htm".into(),
+            hash: payload.hash.clone(),
+        };
+        assert!(!proxy_sources_match(&[source.clone()], Some(&capture)));
+        source.reference = capture.1.clone();
+        assert!(proxy_sources_match(&[source.clone()], Some(&capture)));
+        source.hash = "other-hash".into();
+        assert!(!proxy_sources_match(&[source], Some(&capture)));
+    }
 
     #[test]
     fn captured_amendment_controls_annual_pack_label() {
@@ -481,7 +523,7 @@ mod tests {
     }
 }
 
-pub(super) fn ingest(root: &Path, id: &str, path: &Path) -> Result<()> {
+pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Result<()> {
     let mut a = Archive::open(root)?;
     let saved = get_run(&a, id)?;
     let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
@@ -496,6 +538,19 @@ pub(super) fn ingest(root: &Path, id: &str, path: &Path) -> Result<()> {
         return Err(Error::Integrity(
             "pack belongs to a different registry or snapshot".into(),
         ));
+    }
+    if r.pack.source_refs.iter().any(|source| source.kind == "proxy") {
+        let snapshot = store.verify_manifest(&saved.inputs.snapshot)?;
+        let proxy = snapshot
+            .issuers
+            .iter()
+            .find(|issuer| issuer.id == r.pack.subject_id)
+            .and_then(|issuer| captured_proxy(&snapshot, issuer));
+        if !proxy_sources_match(&r.pack.source_refs, proxy.as_ref()) {
+            return Err(Error::Invalid(
+                "proxy source no longer matches the captured filing; regenerate the pack".into(),
+            ));
+        }
     }
     let verified = research::verify_answers(&r.pack, &reg, answer.clone())?;
     if r.part == Part::Light && verified.certainty_tier.is_none() {

@@ -275,14 +275,7 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         ) {
             continue;
         }
-        if ctx.check_proxy
-            && p.source_refs.iter().any(|source| {
-                source.kind == "proxy"
-                    && ctx.proxy.as_ref().is_none_or(|(payload, reference)| {
-                        source.reference != *reference || source.hash != payload.hash
-                    })
-            })
-        {
+        if ctx.check_proxy && !cards::proxy_sources_match(&p.source_refs, ctx.proxy.as_ref()) {
             continue;
         }
         if research::carries_flags(&p.stage, &p.scope_filters)

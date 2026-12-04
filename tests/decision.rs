@@ -1,7 +1,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 use screener::{
-    decision::{Reconciliation, ResearchRecord, Status, VerifiedFilter, build_run, build_run_legacy},
+    decision::{
+        Reconciliation, ResearchRecord, Status, VerifiedFilter, build_run, build_run_legacy,
+    },
     model::{Observation, sha256},
     numeric::{NumericValue, screen},
     policy,

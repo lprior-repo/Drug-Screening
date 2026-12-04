@@ -435,7 +435,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
                 web: web_evidence.as_deref(),
             },
         ),
-        Command::Ingest { run, input } => cards::ingest(root, &run, &input),
+        Command::Ingest { run, input } => cards::ingest(root, store, &run, &input),
         Command::Qualify {
             snapshot,
             registry,

@@ -552,6 +552,13 @@ impl Store {
 
     /// Checks publication, canonical identity, attribution, and every payload hash.
     pub fn verify(&self, snapshot_id: &str) -> Result<Snapshot> {
+        let snapshot = self.verify_manifest(snapshot_id)?;
+        verify_payload_files(&self.root, &snapshot.payloads)?;
+        Ok(snapshot)
+    }
+
+    /// Checks the published manifest and its attributions without reading raw payloads.
+    pub fn verify_manifest(&self, snapshot_id: &str) -> Result<Snapshot> {
         let id = ContentHash::parse(snapshot_id)?;
         let index = read_index(&self.connection, &id)?;
         let bytes = read_object(&self.root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
@@ -566,7 +573,6 @@ impl Store {
             return Err(Error::Integrity("manifest is not canonical".into()));
         }
         index.check(&snapshot, bytes.len())?;
-        verify_payload_files(&self.root, &snapshot.payloads)?;
         Ok(snapshot)
     }
 
