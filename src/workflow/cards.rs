@@ -944,7 +944,10 @@ fn captured_light_answer_hash(
             .computed_facts
             .get("answer_context_version")
             .is_some_and(|version| version == ENGINE_VERSION);
-        let verified = if is_current {
+        // The verifier follows the frozen run's engine semantics. Pointer
+        // format determines precedence only; an old flat pointer on a current
+        // run still has to pass current validation before it can bind Deep4.
+        let verified = if saved.inputs.engine == ENGINE_VERSION {
             research::verify_answers(&registered.pack, registry, accepted.answer)
         } else {
             research::verify_answers_legacy(&registered.pack, registry, accepted.answer)
