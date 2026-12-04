@@ -133,6 +133,49 @@ pub fn build_run(
     reconciliations: &BTreeMap<String, Reconciliation>,
     run_note: Option<String>,
 ) -> Result<RunResult> {
+    build_run_with_semantics(
+        snapshot_id,
+        snapshot,
+        policy,
+        metrics,
+        research,
+        reconciliations,
+        run_note,
+        false,
+    )
+}
+
+pub fn build_run_legacy(
+    snapshot_id: &str,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    metrics: &[Metrics],
+    research: &BTreeMap<String, ResearchRecord>,
+    reconciliations: &BTreeMap<String, Reconciliation>,
+    run_note: Option<String>,
+) -> Result<RunResult> {
+    build_run_with_semantics(
+        snapshot_id,
+        snapshot,
+        policy,
+        metrics,
+        research,
+        reconciliations,
+        run_note,
+        true,
+    )
+}
+
+fn build_run_with_semantics(
+    snapshot_id: &str,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    metrics: &[Metrics],
+    research: &BTreeMap<String, ResearchRecord>,
+    reconciliations: &BTreeMap<String, Reconciliation>,
+    run_note: Option<String>,
+    legacy: bool,
+) -> Result<RunResult> {
     if metrics.len() > crate::model::MAX_SECURITIES || snapshot.securities.len() != metrics.len() {
         return Err(Error::Limit(
             "decision input count or metrics coverage".into(),
@@ -161,6 +204,7 @@ pub fn build_run(
             reconciliation,
             policy,
             run_note.as_deref(),
+            legacy,
         )?);
     }
     companies.sort_by(|a, b| a.ticker.cmp(&b.ticker).then(a.issuer_id.cmp(&b.issuer_id)));
@@ -203,6 +247,7 @@ fn decide(
     r: Option<&Reconciliation>,
     p: &Policy,
     note: Option<&str>,
+    legacy: bool,
 ) -> Result<CompanyResult> {
     let mut reasons = Vec::new();
     if !m.complete {
@@ -287,6 +332,8 @@ fn decide(
         for f in &rec.filters {
             let fresh = if f.filter <= 2 {
                 rec.light_fresh
+            } else if f.filter == 3 && !legacy {
+                rec.light_fresh || rec.deep_fresh
             } else {
                 rec.deep_fresh
             };
@@ -338,6 +385,9 @@ fn decide(
         || e.is_some_and(|x| !x.run_note_present)
     {
         reasons.push("run-level cycle note or owner decision missing".into());
+        Status::DeepReview
+    } else if !legacy && e.is_some_and(|x| !x.run_level_complete) {
+        reasons.push("run-level framework answers incomplete".into());
         Status::DeepReview
     } else if !selected.is_some_and(|c| c.eligible) {
         reasons.push("price is above every active trigger".into());

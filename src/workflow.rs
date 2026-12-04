@@ -16,6 +16,8 @@ use screener::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
+const LEGACY_ENGINE_VERSION: &str = "0.2.0";
+
 #[derive(Serialize, Deserialize)]
 struct Frozen {
     engine: String,
@@ -196,7 +198,7 @@ fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
 
 fn get_run(a: &Archive, id: &str) -> Result<Saved> {
     let record: Saved = serde_json::from_slice(&a.get_by_hash(id)?)?;
-    if record.inputs.engine != ENGINE_VERSION {
+    if record.inputs.engine != ENGINE_VERSION && record.inputs.engine != LEGACY_ENGINE_VERSION {
         return Err(Error::Invalid(format!(
             "run requires binary version {}",
             record.inputs.engine
@@ -560,7 +562,11 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         } => {
             let saved = get_run(&a, &run)?;
             let snap = store.verify(&saved.inputs.snapshot)?;
-            let result = engine::compute(store, &a, &snap, &saved.inputs)?;
+            let result = if saved.inputs.engine == LEGACY_ENGINE_VERSION {
+                engine::compute_legacy(store, &a, &snap, &saved.inputs)?
+            } else {
+                engine::compute(store, &a, &snap, &saved.inputs)?
+            };
             let out = decision::export_json(&result)?;
             if out != decision::export_json(&saved.result)? {
                 return Err(Error::Integrity(

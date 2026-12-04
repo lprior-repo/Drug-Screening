@@ -14,6 +14,25 @@ pub(super) fn compute(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, false)
+}
+
+pub(super) fn compute_legacy(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, true)
+}
+
+fn compute_with_semantics(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+    legacy: bool,
+) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
     let registry = QuestionRegistry::from_toml(&frozen.registry)?;
@@ -47,15 +66,27 @@ pub(super) fn compute(
             audits.insert(item.ticker.clone(), audit.filters);
         }
     }
-    let preview = decision::build_run(
-        &frozen.snapshot,
-        snap,
-        &policy,
-        &metrics,
-        &cards,
-        &BTreeMap::new(),
-        frozen.cycle_note.clone(),
-    )?;
+    let preview = if legacy {
+        decision::build_run_legacy(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    };
     let mut reconciliations = BTreeMap::new();
     let mut by_issuer = BTreeMap::new();
     for c in &preview.companies {
@@ -82,15 +113,27 @@ pub(super) fn compute(
             reconciliations.insert(c.ticker.clone(), check.clone());
         }
     }
-    let mut run = decision::build_run(
-        &frozen.snapshot,
-        snap,
-        &policy,
-        &metrics,
-        &cards,
-        &reconciliations,
-        frozen.cycle_note.clone(),
-    )?;
+    let mut run = if legacy {
+        decision::build_run_legacy(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    };
     run.policy_hash = model::sha256(frozen.policy.as_bytes());
     for (ticker, filters) in audits {
         if run.audit.iter().any(|x| x.ticker == ticker) {

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use screener::{
-    decision::{Reconciliation, ResearchRecord, Status, VerifiedFilter, build_run},
+    decision::{Reconciliation, ResearchRecord, Status, VerifiedFilter, build_run, build_run_legacy},
     model::{Observation, sha256},
     numeric::{NumericValue, screen},
     policy,
@@ -9,9 +9,9 @@ use screener::{
     sources::{RefreshOptions, SecTextMode, refresh},
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn fixture() -> TestResult {
+fn fixture(run_level_complete: bool, light_filter3_fail: bool, legacy: bool) -> TestResult<Status> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (policy, policy_bytes) = policy::load(&root.join("policy.toml"))?;
     let mut snapshot = refresh(
@@ -61,24 +61,27 @@ fn fixture() -> TestResult {
     let metrics = screen(&snapshot, &policy)?;
     let answer_filters = [1_u8, 2, 3, 5]
         .into_iter()
-        .map(|filter| VerifiedFilter {
-            filter,
-            verdict: Verdict::Pass,
-            verified_fail: false,
+        .map(|filter| {
+            let failed = filter == 3 && light_filter3_fail;
+            VerifiedFilter {
+                filter,
+                verdict: if failed { Verdict::Fail } else { Verdict::Pass },
+                verified_fail: failed,
+            }
         })
         .collect();
     let evidence = ResearchRecord {
         filing_hash: "f".repeat(64),
         light_complete: true,
         light_fresh: true,
-        light_pass: true,
+        light_pass: !light_filter3_fail,
         certainty_tier: Some("A".into()),
         filters: answer_filters,
         answers: Vec::new(),
-        deep_complete: true,
-        deep_fresh: true,
+        deep_complete: !light_filter3_fail,
+        deep_fresh: !light_filter3_fail,
         owner_filters: Vec::new(),
-        run_level_complete: true,
+        run_level_complete,
         run_note_present: true,
         answer_fingerprint: "a".repeat(64),
     };
@@ -90,7 +93,8 @@ fn fixture() -> TestResult {
             reasons: Vec::new(),
         },
     )]);
-    let run = build_run(
+    let build = if legacy { build_run_legacy } else { build_run };
+    let run = build(
         &"b".repeat(64),
         &snapshot,
         &policy,
@@ -104,22 +108,34 @@ fn fixture() -> TestResult {
         .iter()
         .find(|company| company.ticker == "FULL")
         .ok_or("FULL decision missing")?;
-    assert_eq!(
-        full_result.status,
-        Status::ReadyForDecision,
-        "reasons: {:?}; metric complete: {}; reconciliation: {:?}; price: {:?}; choices: {:?}",
-        full_result.reasons,
-        full_result.metrics.complete,
-        full_result.reconciliation,
-        full_result.price,
-        full_result.choices
-    );
-    assert_eq!(full_result.trigger, NumericValue::Amount(trigger));
-    assert_eq!(full_result.chosen_lens.as_deref(), Some("no_growth"));
-    Ok(())
+    if !light_filter3_fail {
+        assert_eq!(full_result.trigger, NumericValue::Amount(trigger));
+        assert_eq!(full_result.chosen_lens.as_deref(), Some("no_growth"));
+    }
+    Ok(full_result.status.clone())
 }
 
 #[test]
 fn confirmed_light_and_deep_answers_clear_exact_price_gate() -> TestResult {
-    fixture()
+    assert_eq!(fixture(true, false, false)?, Status::ReadyForDecision);
+    Ok(())
+}
+
+#[test]
+fn incomplete_run_level_answers_block_current_readiness() -> TestResult {
+    assert_eq!(fixture(false, false, false)?, Status::DeepReview);
+    Ok(())
+}
+
+#[test]
+fn verified_light_filter_three_failure_rejects_without_deep_answers() -> TestResult {
+    assert_eq!(fixture(true, true, false)?, Status::Rejected);
+    Ok(())
+}
+
+#[test]
+fn legacy_engine_keeps_its_historical_decision_semantics() -> TestResult {
+    assert_eq!(fixture(false, false, true)?, Status::ReadyForDecision);
+    assert_eq!(fixture(true, true, true)?, Status::NeedsResearch);
+    Ok(())
 }
