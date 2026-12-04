@@ -242,8 +242,8 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
     };
     let owners = engine::owners(&a, &saved.inputs.owners)?;
     let mut facts = BTreeMap::new();
-    if saved.inputs.engine == ENGINE_VERSION {
-        facts.insert("answer_context_version".into(), ENGINE_VERSION.into());
+    if let Some(version) = answer_context_marker(&saved.inputs.engine) {
+        facts.insert("answer_context_version".into(), version.into());
     }
     // Only Filter 4 asks for computed valuation answers. Keep these security-
     // specific facts out of issuer-level filing research packs so those parts
@@ -499,12 +499,21 @@ mod tests {
         annual_doc_for_source, answer_artifact_key, deep4_light_hash_matches,
         deep4_policy_matches_run, proxy_sources_match,
     };
-    use crate::Part;
+    use crate::{ENGINE_VERSION, Part};
     use screener::{
         model::{Dataset, FilingEvidence, PayloadRef},
         research::{EvidencePack, PackSource},
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn answer_context_marker_matches_run_version() {
+        assert_eq!(
+            super::answer_context_marker(ENGINE_VERSION),
+            Some(ENGINE_VERSION)
+        );
+        assert_eq!(super::answer_context_marker("0.2.2"), None);
+    }
 
     #[test]
     fn current_light_answer_precedes_legacy_fallback() {
@@ -850,6 +859,10 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
         emit(&format!("  {message}\n"))?;
     }
     Ok(())
+}
+
+fn answer_context_marker(run_engine: &str) -> Option<&'static str> {
+    (run_engine == ENGINE_VERSION).then_some(ENGINE_VERSION)
 }
 
 fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<String> {
