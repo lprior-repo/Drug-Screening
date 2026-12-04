@@ -242,7 +242,9 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
     };
     let owners = engine::owners(&a, &saved.inputs.owners)?;
     let mut facts = BTreeMap::new();
-    facts.insert("answer_context_version".into(), ENGINE_VERSION.into());
+    if saved.inputs.engine == ENGINE_VERSION {
+        facts.insert("answer_context_version".into(), ENGINE_VERSION.into());
+    }
     // Only Filter 4 asks for computed valuation answers. Keep these security-
     // specific facts out of issuer-level filing research packs so those parts
     // can be reused across share classes when their actual inputs still match.
