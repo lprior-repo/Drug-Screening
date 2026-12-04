@@ -183,10 +183,35 @@ pub fn screen_legacy(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics
     )
 }
 
+/// Replays archived 0.2.2 runs with the exact numeric behavior shipped there.
+pub fn screen_0_2_2(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics>> {
+    screen_with_semantics(
+        snapshot,
+        policy,
+        NumericSemantics::Version022,
+        &snapshot.policy_hash,
+    )
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NumericSemantics {
     Legacy,
+    Version022,
     Current,
+}
+
+impl NumericSemantics {
+    fn is_current(self) -> bool {
+        self == Self::Current
+    }
+
+    fn is_legacy(self) -> bool {
+        self == Self::Legacy
+    }
+
+    fn is_historic(self) -> bool {
+        !self.is_current()
+    }
 }
 
 fn screen_with_semantics(
@@ -361,7 +386,7 @@ fn screen_one(
     let sector_classified = policy
         .sector_group(&issuer.id, issuer.industry.as_deref())
         .is_some_and(|group| group != "standard");
-    let valuation_currency_supported = if legacy {
+    let valuation_currency_supported = if semantics.is_historic() {
         issuer.has_supported_usd_annual_currency()
     } else {
         annual_window_usd(issuer, normalization_years)
@@ -397,7 +422,7 @@ fn screen_one(
     {
         gaps.push("post-fiscal split requires a verified share-count basis override".into());
     }
-    let periods_comparable = if legacy {
+    let periods_comparable = if semantics.is_historic() {
         annual_window_comparable(issuer, years)
     } else {
         annual_window_comparable(issuer, normalization_years)
@@ -476,7 +501,8 @@ fn screen_one(
             field(annual, "depreciationAndAmortization"),
         ) {
             let spend = decimal_abs(capex)?;
-            if depreciation >= Decimal::ZERO
+            if (depreciation > Decimal::ZERO
+                || (semantics.is_current() && depreciation == Decimal::ZERO))
                 && spend
                     > mul(
                         depreciation,
@@ -485,10 +511,10 @@ fn screen_one(
                     )?
             {
                 high_capex_years = high_capex_years.saturating_add(1);
-            } else if depreciation < Decimal::ZERO && !legacy {
+            } else if depreciation < Decimal::ZERO && semantics.is_current() {
                 missing_capex_evidence = true;
             }
-        } else {
+        } else if semantics.is_current() {
             missing_capex_evidence = true;
         }
     }
@@ -548,7 +574,7 @@ fn screen_one(
                 true,
             )
         } else {
-            if legacy {
+            if semantics.is_historic() {
                 sector::calculate(issuer, latest, security, snapshot, policy)?
             } else {
                 sector::calculate_current(issuer, latest, security, snapshot, policy)?
@@ -598,19 +624,19 @@ fn screen_one(
     if high_capex_years >= policy.quality.high_capex_years {
         flags.push("capital spending materially exceeds depreciation".into());
     }
-    if !legacy && missing_loss_evidence {
+    if semantics.is_current() && missing_loss_evidence {
         flags.push("loss history incomplete; missing annual net income".into());
     }
-    if !legacy && missing_roic_evidence {
+    if semantics.is_current() && missing_roic_evidence {
         flags.push(
             "return on capital history incomplete; required annual inputs unavailable".into(),
         );
     }
-    if !legacy && missing_capex_evidence {
+    if semantics.is_current() && missing_capex_evidence {
         flags.push("capital spending history incomplete; capex or depreciation unavailable".into());
     }
     let mut goodwill_flagged = false;
-    let goodwill_window = if legacy {
+    let goodwill_window = if semantics.is_historic() {
         issuer.annuals.len()
     } else {
         normalization_years
@@ -632,21 +658,21 @@ fn screen_one(
     }
     if goodwill_flagged {
         flags.push("goodwill impairment exceeds policy fraction of equity".into());
-    } else if (!legacy
+    } else if (semantics.is_current()
         && issuer
             .annuals
             .iter()
             .rev()
             .take(goodwill_window)
             .any(|annual| field(annual, "goodwillImpairment").is_none()))
-        || (legacy
+        || (semantics.is_historic()
             && issuer
                 .annuals
                 .iter()
                 .all(|annual| field(annual, "goodwillImpairment").is_none()))
     {
         flags.push(
-            if legacy {
+            if semantics.is_historic() {
                 "goodwill impairment history unavailable"
             } else {
                 "goodwill impairment history incomplete"
@@ -664,7 +690,7 @@ fn screen_one(
     } else {
         flags.push("real revenue decline history unavailable".into());
     }
-    let restatement = if legacy {
+    let restatement = if semantics.is_historic() {
         has_recent_restatement_legacy(issuer, &snapshot.as_of, policy.quality.restatement_years)
     } else {
         has_recent_restatement(issuer, &snapshot.as_of, policy.quality.restatement_years)
@@ -672,20 +698,36 @@ fn screen_one(
     if restatement {
         flags.push("amended annual filing or non-reliance notice within policy window".into());
     }
-    let dilution_years = if legacy {
+    let dilution_years = if semantics.is_historic() {
         5
     } else {
         policy.quality.dilution_years
     };
-    match split_adjusted_dilution(issuer, security, &snapshot.as_of, dilution_years, legacy)? {
-        Some(rate) if rate > policy.quality.dilution_rate => flags.push(format!(
-            "diluted share count increased above policy rate over {} years",
-            policy.quality.dilution_years
-        )),
-        None => flags.push(format!(
-            "{}-year split-adjusted diluted share growth unavailable",
-            policy.quality.dilution_years
-        )),
+    match split_adjusted_dilution(
+        issuer,
+        security,
+        &snapshot.as_of,
+        dilution_years,
+        semantics.is_historic(),
+    )? {
+        Some(rate) if rate > policy.quality.dilution_rate => {
+            flags.push(if semantics.is_historic() {
+                "diluted share count increased above policy rate over five years".into()
+            } else {
+                format!(
+                    "diluted share count increased above policy rate over {} years",
+                    policy.quality.dilution_years
+                )
+            })
+        }
+        None => flags.push(if semantics.is_historic() {
+            "five-year split-adjusted diluted share growth unavailable".into()
+        } else {
+            format!(
+                "{}-year split-adjusted diluted share growth unavailable",
+                policy.quality.dilution_years
+            )
+        }),
         _ => {}
     }
     if let NumericValue::Amount(value) = anchors.cycle_average_pe
@@ -835,12 +877,12 @@ fn derivations(
     effective_policy_hash: &str,
     semantics: NumericSemantics,
 ) -> Vec<MetricDerivation> {
-    let sector_formula = if semantics == NumericSemantics::Legacy {
+    let sector_formula = if semantics.is_historic() {
         "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: reported FFO less maintenance allowance, divided by equity discount and diluted shares"
     } else {
         "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: real normalized FFO (historical flows restated to current dollars), less maintenance allowance, divided by equity discount and diluted shares"
     };
-    let sector_macro = if semantics == NumericSemantics::Legacy {
+    let sector_macro = if semantics.is_historic() {
         Vec::new()
     } else {
         vec![policy.data.cpi_series.as_str()]
@@ -905,7 +947,7 @@ fn worst_real_revenue_decline(
     policy: &Policy,
     semantics: NumericSemantics,
 ) -> Result<Option<(i32, Decimal)>> {
-    let comparable = if semantics == NumericSemantics::Legacy {
+    let comparable = if semantics.is_historic() {
         annual_window_comparable(issuer, issuer.annuals.len())
     } else {
         annual_window_comparable(issuer, 11)
@@ -1032,10 +1074,10 @@ fn revenue_growth(
     }
     match (start, end) {
         (Some(start), Some(end)) if start > Decimal::ZERO && end > Decimal::ZERO => {
-            let rate = if semantics == NumericSemantics::Legacy {
-                cagr(start, end, years, policy.valuation.growth_cap)?
-            } else {
+            let rate = if semantics.is_current() {
                 cagr_unbounded(start, end, years)?
+            } else {
+                cagr(start, end, years, policy.valuation.growth_cap)?
             };
             Ok(NumericValue::Amount(rate))
         }
@@ -1050,7 +1092,7 @@ fn median_reinvestment(
     policy: &Policy,
     semantics: NumericSemantics,
 ) -> Result<NumericValue> {
-    let legacy = semantics == NumericSemantics::Legacy;
+    let legacy = semantics.is_historic();
     let mut values = Vec::new();
     for annual in issuer.annuals.iter().rev().take(10) {
         let (Some(capex), Some(acquisitions), Some(depreciation), Some(operating)) = (
@@ -1408,17 +1450,22 @@ fn growth_lens(
     semantics: NumericSemantics,
     policy: &Policy,
 ) -> Result<ValueLens> {
-    let legacy = semantics == NumericSemantics::Legacy;
+    let legacy = semantics.is_legacy();
+    let historic = semantics.is_historic();
     let valuation_price = if legacy {
         security.price.amount()
-    } else if annual_window_usd(issuer, 11) {
+    } else if if semantics.is_current() {
+        annual_window_usd(issuer, 11)
+    } else {
+        issuer.has_supported_usd_annual_currency()
+    } {
         security.usd_price_per_share()
     } else {
         None
     };
-    let growth_window = if legacy { issuer.annuals.len() } else { 11 };
+    let growth_window = if historic { issuer.annuals.len() } else { 11 };
     if !annual_window_comparable(issuer, growth_window)
-        || (!legacy && !annual_window_usd(issuer, 11))
+        || (semantics.is_current() && !annual_window_usd(issuer, 11))
     {
         return Ok(missing_lens("annual periods are noncomparable"));
     }
@@ -1490,7 +1537,7 @@ fn growth_lens(
     // Keep the observed historical CAGRs intact; only the credited growth rate
     // is bounded by policy after selecting the lower of the two periods.
     let cagr_value = |start, years| {
-        if legacy {
+        if historic {
             cagr(start, final_real, years, policy.valuation.growth_cap)
         } else {
             cagr_unbounded(start, final_real, years)
@@ -1540,7 +1587,7 @@ fn growth_lens(
             after,
             "reinvestment rate",
         )?;
-        rates.push(if legacy {
+        rates.push(if historic {
             reinvestment
                 .max(policy.valuation.reinvestment_min)
                 .min(policy.valuation.reinvestment_max)
@@ -1565,7 +1612,7 @@ fn growth_lens(
         Decimal::TWO,
         "median",
     )?;
-    let median = if legacy {
+    let median = if historic {
         median
     } else {
         median
@@ -1881,7 +1928,6 @@ fn anchors(
     policy: &Policy,
     semantics: NumericSemantics,
 ) -> Result<Anchors> {
-    let legacy = semantics == NumericSemantics::Legacy;
     let no = || {
         NumericValue::NotApplicable("anchor requires positive inputs or is sector specific".into())
     };
@@ -1891,7 +1937,7 @@ fn anchors(
             .ok()
             .flatten()
     });
-    let avg_income = average_real_net_income(issuer, snapshot, policy, legacy)?;
+    let avg_income = average_real_net_income(issuer, snapshot, policy, semantics.is_historic())?;
     let cycle_average_pe = match (price, shares, avg_income) {
         (Some(price), Some(shares), Some(income)) if income > Decimal::ZERO => {
             NumericValue::Amount(div(
@@ -1900,10 +1946,10 @@ fn anchors(
                 "cycle P/E",
             )?)
         }
-        (_, _, Some(income)) if !legacy && income <= Decimal::ZERO => {
+        (_, _, Some(income)) if semantics.is_current() && income <= Decimal::ZERO => {
             NumericValue::NotApplicable("average earnings are zero or negative".into())
         }
-        (None, _, _) | (_, None, _) | (_, _, None) if !legacy => {
+        (None, _, _) | (_, None, _) | (_, _, None) if semantics.is_current() => {
             NumericValue::Missing("price, diluted shares, or average earnings unavailable".into())
         }
         _ => no(),
@@ -1921,16 +1967,16 @@ fn anchors(
             let pb = div(price, div(book, shares, "book per share")?, "P/B")?;
             NumericValue::Amount(mul(pe, pb, "P/E times P/B")?)
         }
-        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => {
+        (_, _, Some(earnings), _) if semantics.is_current() && earnings <= Decimal::ZERO => {
             NumericValue::NotApplicable("earnings or book value are zero or negative".into())
         }
-        (_, _, _, Some(book)) if !legacy && book <= Decimal::ZERO => {
+        (_, _, _, Some(book)) if semantics.is_current() && book <= Decimal::ZERO => {
             NumericValue::NotApplicable("earnings or book value are zero or negative".into())
         }
-        (_, _, None, _) | (_, _, _, None) if !legacy => {
+        (_, _, None, _) | (_, _, _, None) if semantics.is_current() => {
             NumericValue::Missing("earnings or book value unavailable".into())
         }
-        (None, _, _, _) | (_, None, _, _) if !legacy => {
+        (None, _, _, _) | (_, None, _, _) if semantics.is_current() => {
             NumericValue::Missing("price or diluted shares unavailable".into())
         }
         _ => no(),
@@ -1950,17 +1996,17 @@ fn anchors(
                 "earnings yield spread",
             )?)
         }
-        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => {
+        (_, _, Some(earnings), _) if semantics.is_current() && earnings <= Decimal::ZERO => {
             NumericValue::NotApplicable("earnings are zero or negative".into())
         }
-        (_, _, None, _) | (_, _, _, None) if !legacy => {
+        (_, _, None, _) | (_, _, _, None) if semantics.is_current() => {
             NumericValue::Missing("earnings or investment-grade yield unavailable".into())
         }
         _ => NumericValue::Missing(
             "positive earnings, price, or investment-grade yield unavailable".into(),
         ),
     };
-    let signed_earnings_yield = if legacy {
+    let signed_earnings_yield = if !semantics.is_current() {
         None
     } else {
         Some(
@@ -2002,27 +2048,27 @@ fn anchors(
                 "price to tangible book",
             )?)
         }
-        (_, _, Some(value)) if !legacy && value <= Decimal::ZERO => {
+        (_, _, Some(value)) if semantics.is_current() && value <= Decimal::ZERO => {
             NumericValue::NotApplicable("tangible book is zero or negative".into())
         }
-        (_, _, None) | (None, _, _) | (_, None, _) if !legacy => {
+        (_, _, None) | (None, _, _) | (_, None, _) if semantics.is_current() => {
             NumericValue::Missing("tangible book, price, or diluted shares unavailable".into())
         }
         _ => no(),
     };
     let rote = match (
-        average_reported_net_income(issuer, policy, legacy),
+        average_reported_net_income(issuer, policy, semantics.is_historic()),
         tangible,
     ) {
         (Some(earnings), Some(book)) if earnings > Decimal::ZERO && book > Decimal::ZERO => {
             NumericValue::Amount(div(earnings, book, "return on tangible equity")?)
         }
         (Some(earnings), Some(book))
-            if !legacy && (earnings <= Decimal::ZERO || book <= Decimal::ZERO) =>
+            if semantics.is_current() && (earnings <= Decimal::ZERO || book <= Decimal::ZERO) =>
         {
             NumericValue::NotApplicable("earnings or tangible book are zero or negative".into())
         }
-        (None, _) | (_, None) if !legacy => {
+        (None, _) | (_, None) if semantics.is_current() => {
             NumericValue::Missing("normalized earnings or tangible book unavailable".into())
         }
         _ => no(),

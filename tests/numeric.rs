@@ -180,6 +180,15 @@ fn reinvestment_median_is_bounded_after_the_median() -> TestResult {
         legacy_row.reinvestment_rate.amount(),
         Some(Decimal::new(2, 1))
     );
+    let version_022 = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
+    let version_022_row = version_022
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("0.2.2 FULL metrics absent")?;
+    assert_eq!(
+        version_022_row.reinvestment_rate.amount(),
+        Some(Decimal::new(2, 1))
+    );
     Ok(())
 }
 
@@ -252,6 +261,12 @@ fn disclosed_real_growth_is_uncapped_but_credit_remains_capped() -> TestResult {
         .find(|row| row.ticker == "FULL")
         .ok_or("legacy FULL metrics absent")?;
     assert_eq!(legacy_full.real_growth_five_year.amount(), Some(cap));
+    let version_022 = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
+    let version_022_full = version_022
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("0.2.2 FULL metrics absent")?;
+    assert_eq!(version_022_full.real_growth_five_year.amount(), Some(cap));
     Ok(())
 }
 
@@ -315,6 +330,31 @@ fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
         .ok_or("legacy sector derivation absent")?;
     assert!(
         !legacy_sector_derivation
+            .source_paths
+            .iter()
+            .any(|path| path == "/macro_series/CPIAUCSL")
+    );
+    let version_022 = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
+    assert_eq!(
+        sha256(&serde_json::to_vec(&version_022)?),
+        "f26fed5ef3eb8f51afed49464241fae2c5f36f325218ec645121147578d759be"
+    );
+    let version_022_full = version_022
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("0.2.2 FULL metrics absent")?;
+    assert!(version_022_full.derivations.iter().all(|item| {
+        item.source_paths
+            .iter()
+            .any(|path| path == &format!("/policy/{}", snapshot.policy_hash))
+    }));
+    let version_022_sector = version_022_full
+        .derivations
+        .iter()
+        .find(|item| item.output == "sector_value")
+        .ok_or("0.2.2 sector derivation absent")?;
+    assert!(
+        !version_022_sector
             .source_paths
             .iter()
             .any(|path| path == "/macro_series/CPIAUCSL")
@@ -1066,6 +1106,16 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
             full.anchors.cycle_average_pe,
             NumericValue::Missing(_)
         ));
+        let version_022_metrics = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
+        let version_022_full = version_022_metrics
+            .iter()
+            .find(|row| row.ticker == "FULL")
+            .ok_or("0.2.2 FULL metrics absent")?;
+        assert!(matches!(
+            version_022_full.anchors.cycle_average_pe,
+            NumericValue::NotApplicable(_)
+        ));
+        assert!(version_022_full.anchors.earnings_yield.is_none());
         let legacy_metrics = screener::numeric::screen_legacy(&snapshot, &policy)?;
         let legacy_full = legacy_metrics
             .iter()
