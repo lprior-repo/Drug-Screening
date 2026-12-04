@@ -115,6 +115,10 @@ On the unchanged recovery snapshot, the final qualification is **2,366/2,520 gro
 
 The final CLI generated run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` against the same snapshot, under `unshare -Urn`. Run replay verified result SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`; snapshot replay returned the unchanged snapshot ID. No acquisition was repeated. Final release executable SHA-256 is `adbef570b7fe91a16967e820bfc9f662d8b8a0bc7a42fdeac916c06420ab78fb`, and final qualification JSON SHA-256 is `5e4be5953a9a4ac4162b1560b59835a63ec6cc8cc74bcca8f73025c5a56be73f`. The per-holding CSV above changes exactly four KIM rows; the screen-status CSV is unchanged.
 
+### December 4 FMP retry
+
+At `2026-12-04T05:42:14Z`, one serial request to the FMP stable constituents endpoint returned HTTP 402. The response had no `Retry-After` header and reported server `Date: Fri, 04 Dec 2026 05:42:14 GMT`. Redirects were disabled; the response body was not read. No annual-history or price endpoint was tested on December 4, and no bulk refresh was started. The entitlement response stops this FMP retry attempt; its status alone does not identify the account or plan cause. No query string, credential, or provider payload was retained in the redacted local receipt.
+
 ### Evidence still needed
 
 | Check | Evidence to supply |
