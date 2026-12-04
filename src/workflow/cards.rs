@@ -5,6 +5,7 @@ use screener::{
     },
     sources::proxy_filing_for_source,
 };
+use std::collections::BTreeSet;
 
 fn source(store: &Store, data: &Snapshot, dataset: Dataset, id: &str) -> Result<Option<Vec<u8>>> {
     let Some(raw) = attachment(data, &dataset, id) else {
@@ -216,7 +217,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
                 .into(),
         ));
     }
-    let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let reg = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
     let pol: Policy = toml::from_str(&saved.inputs.policy)?;
     let stamp = filing(&data, iss)?;
     let doc_id = |forms: &[&str]| {
@@ -234,47 +235,57 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         if audit { "blind audit" } else { "research" },
         part.key()
     );
-    let mut facts = BTreeMap::new();
-    facts.insert("security_ticker".into(), ticker.to_owned());
-    let m = serde_json::to_value(&company.metrics)?;
-    if let Some(obj) = m.as_object() {
-        for (k, v) in obj {
-            // Full derivations remain in the run. The researcher needs the metric values here.
-            if k == "derivations" {
-                continue;
-            }
-            facts.insert(k.clone(), serde_json::to_string(v)?);
-        }
-    }
-    facts.insert("price".into(), serde_json::to_string(&company.price)?);
-    // A deep answer includes a valuation/classification context from this exact
-    // policy. Keep the binding in the pack so a later policy edit cannot make
-    // a prior conclusion look current just because its filing is unchanged.
-    facts.insert(
-        "screening_policy_hash".into(),
-        model::sha256(saved.inputs.policy.as_bytes()),
-    );
-    facts.insert(
-        "valuation_lenses".into(),
-        serde_json::to_string(&company.choices)?,
-    );
-    facts.insert(
-        "ig_yield".into(),
-        serde_json::to_string(
-            &data
-                .macro_series
-                .iter()
-                .find(|x| x.series_id == "BAMLC0A0CMEY")
-                .and_then(|x| x.observations.last())
-                .and_then(|p| p.value.amount()),
-        )?,
-    );
-    let owners = engine::owners(&a, &saved.inputs.owners)?;
     let scope_filters = if part == Part::Light {
         vec![1, 2, 3]
     } else {
         part.filters().to_vec()
     };
+    let owners = engine::owners(&a, &saved.inputs.owners)?;
+    let mut facts = BTreeMap::new();
+    facts.insert("answer_context_version".into(), ENGINE_VERSION.into());
+    // Only Filter 4 asks for computed valuation answers. Keep these security-
+    // specific facts out of issuer-level filing research packs so those parts
+    // can be reused across share classes when their actual inputs still match.
+    if part == Part::Deep4 {
+        facts.insert("security_ticker".into(), ticker.to_owned());
+        let m = serde_json::to_value(&company.metrics)?;
+        if let Some(obj) = m.as_object() {
+            for (k, v) in obj {
+                if k != "derivations" {
+                    facts.insert(k.clone(), serde_json::to_string(v)?);
+                }
+            }
+        }
+        facts.insert(
+            "ncav_per_share".into(),
+            serde_json::to_string(&company.metrics.anchors.net_current_asset_value_per_share)?,
+        );
+        facts.insert("price".into(), serde_json::to_string(&company.price)?);
+        facts.insert(
+            "screening_policy_hash".into(),
+            model::sha256(saved.inputs.policy.as_bytes()),
+        );
+        facts.insert(
+            "valuation_lenses".into(),
+            serde_json::to_string(&company.choices)?,
+        );
+        facts.insert(
+            "ig_yield".into(),
+            serde_json::to_string(
+                &data
+                    .macro_series
+                    .iter()
+                    .find(|x| x.series_id == "BAMLC0A0CMEY")
+                    .and_then(|x| x.observations.last())
+                    .and_then(|p| p.value.amount()),
+            )?,
+        );
+        if let Some(answer_hash) =
+            captured_light_answer_hash(&a, &saved, &iss.id, &company.metrics.flags, &owners, &reg)?
+        {
+            facts.insert("light_answer_hash".into(), answer_hash);
+        }
+    }
     let owner_inputs: BTreeMap<_, _> = owners
         .into_iter()
         .filter(|((subject, q), _)| {
@@ -336,7 +347,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         PackAssemblyInput {
             subject_id: iss.id.clone(),
             stage: if part == Part::Light { "light" } else { "deep" }.into(),
-            group_filters: scope_filters,
+            group_filters: scope_filters.clone(),
             filing_id: scope,
             proxy_id,
             filing_hash: attachment(&data, &Dataset::AnnualReport, &iss.id)
@@ -346,7 +357,14 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             web_evidence,
             owner_inputs,
             computed_facts: facts,
-            raised_flags: company.metrics.flags.clone(),
+            raised_flags: if research::carries_flags(
+                if part == Part::Light { "light" } else { "deep" },
+                &scope_filters,
+            ) {
+                company.metrics.flags.clone()
+            } else {
+                Vec::new()
+            },
             max_excerpt_bytes: if part == Part::Light {
                 pol.research.light_pack_token_cap / 3
             } else {
@@ -469,7 +487,10 @@ fn annual_filing_for_source<'a>(
 #[cfg(test)]
 mod tests {
     use super::super::RegisteredPack;
-    use super::{annual_doc_for_source, answer_artifact_key, proxy_sources_match};
+    use super::{
+        annual_doc_for_source, answer_artifact_key, deep4_light_hash_matches,
+        deep4_policy_matches_run, proxy_sources_match,
+    };
     use crate::Part;
     use screener::{
         model::{Dataset, FilingEvidence, PayloadRef},
@@ -502,40 +523,138 @@ mod tests {
 
     #[test]
     fn current_deep_answer_keys_keep_dual_class_results_separate() {
-        let pack_for = |ticker: &str| RegisteredPack {
-            snapshot: "snapshot-1".into(),
-            stamp: "filing-1".into(),
-            part: Part::Deep3,
-            audit: false,
-            pack: EvidencePack {
-                schema_version: 1,
-                registry_version: "registry-1".into(),
-                registry_hash: "0".repeat(64),
-                stage: "deep".into(),
-                subject_id: "issuer-1".into(),
-                filing_id: "filing-1".into(),
-                filing_hash: "0".repeat(64),
-                source_refs: Vec::new(),
-                owner_inputs: BTreeMap::new(),
-                scope_filters: vec![3],
-                sections: Vec::new(),
-                computed_facts: BTreeMap::from([("security_ticker".into(), ticker.into())]),
-                raised_flags: Vec::new(),
-                extraction_gaps: Vec::new(),
-                questions: Vec::new(),
-                hash: "0".repeat(64),
-            },
+        let pack_for = |ticker: &str, snapshot: &str, policy: &str, light: Option<&str>| {
+            let mut computed_facts = BTreeMap::from([
+                ("security_ticker".into(), ticker.into()),
+                ("screening_policy_hash".into(), policy.into()),
+            ]);
+            if let Some(hash) = light {
+                computed_facts.insert("light_answer_hash".into(), hash.into());
+            }
+            RegisteredPack {
+                snapshot: snapshot.into(),
+                stamp: "filing-1".into(),
+                part: Part::Deep4,
+                audit: false,
+                pack: EvidencePack {
+                    schema_version: 1,
+                    registry_version: "registry-1".into(),
+                    registry_hash: "0".repeat(64),
+                    stage: "deep".into(),
+                    subject_id: "issuer-1".into(),
+                    filing_id: "filing-1".into(),
+                    filing_hash: "0".repeat(64),
+                    source_refs: Vec::new(),
+                    owner_inputs: BTreeMap::new(),
+                    scope_filters: vec![3],
+                    sections: Vec::new(),
+                    computed_facts,
+                    raised_flags: Vec::new(),
+                    extraction_gaps: Vec::new(),
+                    questions: Vec::new(),
+                    hash: "0".repeat(64),
+                },
+            }
         };
-        let class_a = pack_for("DUAL.A");
-        let class_b = pack_for("DUAL.B");
+        let class_a = pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a"));
+        let class_b = pack_for("DUAL.B", "snapshot-1", "policy-1", Some("light-a"));
         let current_a = answer_artifact_key(&class_a, true);
         let current_b = answer_artifact_key(&class_b, true);
         assert!(current_a.is_ok());
         assert!(current_b.is_ok());
         assert_ne!(current_a.ok(), current_b.ok());
+        let old_policy = pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a"));
+        let new_policy = pack_for("DUAL.A", "snapshot-1", "policy-2", Some("light-a"));
+        assert_ne!(
+            answer_artifact_key(&old_policy, true).ok(),
+            answer_artifact_key(&new_policy, true).ok()
+        );
+        let old_snapshot = pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a"));
+        let new_snapshot = pack_for("DUAL.A", "snapshot-2", "policy-1", Some("light-a"));
+        assert_ne!(
+            answer_artifact_key(&old_snapshot, true).ok(),
+            answer_artifact_key(&new_snapshot, true).ok()
+        );
         let legacy_a = answer_artifact_key(&class_a, false);
         let legacy_b = answer_artifact_key(&class_b, false);
         assert_eq!(legacy_a.ok(), legacy_b.ok());
+        assert!(!deep4_policy_matches_run(
+            Part::Deep4,
+            true,
+            Some("policy-1"),
+            "policy-2"
+        ));
+        assert!(deep4_policy_matches_run(
+            Part::Deep4,
+            true,
+            Some("policy-2"),
+            "policy-2"
+        ));
+        assert!(deep4_policy_matches_run(
+            Part::Deep4,
+            false,
+            None,
+            "policy-2"
+        ));
+        assert_ne!(
+            answer_artifact_key(
+                &pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a")),
+                true
+            )
+            .ok(),
+            answer_artifact_key(
+                &pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-b")),
+                true
+            )
+            .ok()
+        );
+        let mut owner_changed = class_a;
+        owner_changed
+            .pack
+            .owner_inputs
+            .insert("owner_question".into(), "new owner answer".into());
+        assert_ne!(
+            answer_artifact_key(&owner_changed, true).ok(),
+            answer_artifact_key(
+                &pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a")),
+                true
+            )
+            .ok()
+        );
+        let mut risk_a = pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a"));
+        let mut risk_b = pack_for("DUAL.B", "snapshot-1", "policy-1", Some("light-a"));
+        risk_a.part = Part::Deep5;
+        risk_b.part = Part::Deep5;
+        risk_a.pack.raised_flags = vec!["current flag".into()];
+        risk_b.pack.raised_flags = vec!["different current flag".into()];
+        assert_ne!(
+            answer_artifact_key(&risk_a, true).ok(),
+            answer_artifact_key(&risk_b, true).ok()
+        );
+        let mut light_a = pack_for("DUAL.A", "snapshot-1", "policy-1", Some("light-a"));
+        let mut light_b = pack_for("DUAL.B", "snapshot-1", "policy-1", Some("light-a"));
+        light_a.part = Part::Light;
+        light_b.part = Part::Light;
+        light_a.pack.stage = "light".into();
+        light_b.pack.stage = "light".into();
+        light_a.pack.raised_flags = vec!["class A price flag".into()];
+        light_b.pack.raised_flags = vec!["class B price flag".into()];
+        assert_ne!(
+            answer_artifact_key(&light_a, true).ok(),
+            answer_artifact_key(&light_b, true).ok()
+        );
+        assert!(!deep4_light_hash_matches(
+            Some("light-a"),
+            Some("light-b"),
+            false
+        ));
+        assert!(deep4_light_hash_matches(
+            Some("light-a"),
+            Some("light-a"),
+            false
+        ));
+        assert!(!deep4_light_hash_matches(None, None, false));
+        assert!(deep4_light_hash_matches(None, None, true));
     }
 
     #[test]
@@ -575,7 +694,7 @@ mod tests {
 pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Result<()> {
     let mut a = Archive::open(root)?;
     let saved = get_run(&a, id)?;
-    let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let reg = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
     let answer: AnswerFile = serde_json::from_str(&text_file(path, 2 * 1024 * 1024)?)?;
     model::validate_hash(&answer.pack_hash)?;
     let lookup = format!("{}/{}", saved.inputs.snapshot, answer.pack_hash);
@@ -587,6 +706,55 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
         return Err(Error::Integrity(
             "pack belongs to a different registry or snapshot".into(),
         ));
+    }
+    if !deep4_policy_matches_run(
+        r.part,
+        saved.inputs.engine == ENGINE_VERSION,
+        r.pack
+            .computed_facts
+            .get("screening_policy_hash")
+            .map(String::as_str),
+        &model::sha256(saved.inputs.policy.as_bytes()),
+    ) {
+        return Err(Error::Invalid(
+            "Filter 4 pack was created under a different policy; regenerate it for this run".into(),
+        ));
+    }
+    if saved.inputs.engine == ENGINE_VERSION && r.part == Part::Deep4 {
+        let ticker = r
+            .pack
+            .computed_facts
+            .get("security_ticker")
+            .ok_or_else(|| {
+                Error::Integrity("Filter 4 pack is missing its security identity".into())
+            })?;
+        let company = saved
+            .result
+            .companies
+            .iter()
+            .find(|company| company.ticker == *ticker)
+            .ok_or_else(|| {
+                Error::Integrity("Filter 4 pack security is absent from this run".into())
+            })?;
+        let current_owners = engine::owners(&a, &saved.inputs.owners)?;
+        let current_light_hash = captured_light_answer_hash(
+            &a,
+            &saved,
+            &r.pack.subject_id,
+            &company.metrics.flags,
+            &current_owners,
+            &reg,
+        )?;
+        let pack_light_hash = r
+            .pack
+            .computed_facts
+            .get("light_answer_hash")
+            .map(String::as_str);
+        if !deep4_light_hash_matches(pack_light_hash, current_light_hash.as_deref(), r.audit) {
+            return Err(Error::Invalid(
+                "Filter 4 pack was created from a different light answer; regenerate it for this run".into(),
+            ));
+        }
     }
     if r.pack
         .source_refs
@@ -661,15 +829,39 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
 }
 
 fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<String> {
-    let part_key = if current_engine && r.pack.stage == "deep" {
-        // Deep context contains security-specific price and valuation facts.
-        // Keep answers from dual-class tickers independently selectable.
+    let owner_hash = model::sha256(&serde_json::to_vec(&r.pack.owner_inputs)?);
+    let part_key = if current_engine && r.part == Part::Deep4 {
+        // Filter 4 is tied to one security's price, policy, and light answer.
         let ticker = r
             .pack
             .computed_facts
             .get("security_ticker")
             .ok_or_else(|| Error::Integrity("deep pack is missing its security identity".into()))?;
-        format!("{}/{ticker}", r.part.key())
+        let policy_hash = r
+            .pack
+            .computed_facts
+            .get("screening_policy_hash")
+            .ok_or_else(|| {
+                Error::Integrity("Filter 4 pack is missing its policy binding".into())
+            })?;
+        let light_hash = r
+            .pack
+            .computed_facts
+            .get("light_answer_hash")
+            .map(String::as_str)
+            .unwrap_or("no-light-answer");
+        format!(
+            "{}/{}/{}/{}/{ticker}/owners-{owner_hash}",
+            r.part.key(),
+            r.snapshot,
+            policy_hash,
+            light_hash
+        )
+    } else if current_engine && matches!(r.part, Part::Light | Part::Deep5) {
+        let flag_hash = model::sha256(&serde_json::to_vec(&r.pack.raised_flags)?);
+        format!("{}/flags-{flag_hash}/owners-{owner_hash}", r.part.key())
+    } else if current_engine {
+        format!("{}/owners-{owner_hash}", r.part.key())
     } else {
         r.part.key().to_owned()
     };
@@ -682,6 +874,67 @@ fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<Strin
     ))
 }
 
+fn captured_light_answer_hash(
+    archive: &Archive,
+    saved: &Saved,
+    subject_id: &str,
+    current_flags: &[String],
+    current_owners: &BTreeMap<(String, String), String>,
+    registry: &QuestionRegistry,
+) -> Result<Option<String>> {
+    let registry_hash = registry.canonical_hash()?;
+    let current_flags: BTreeSet<&str> = current_flags.iter().map(String::as_str).collect();
+    for reference in &saved.inputs.answers {
+        let accepted: Accepted = serde_json::from_slice(&archive.read(reference)?)?;
+        let registered: RegisteredPack =
+            serde_json::from_slice(&archive.read(&accepted.registered)?)?;
+        let expected_owner_inputs: BTreeMap<String, String> = registered
+            .pack
+            .questions
+            .iter()
+            .filter(|question| question.source == "owner")
+            .filter_map(|question| {
+                current_owners
+                    .get(&(subject_id.to_owned(), question.id.clone()))
+                    .map(|value| (question.id.clone(), value.clone()))
+            })
+            .collect();
+        if registered.part == Part::Light
+            && !registered.audit
+            && registered.pack.subject_id == subject_id
+            && registered.pack.registry_hash == registry_hash
+            && registered
+                .pack
+                .raised_flags
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>()
+                == current_flags
+            && registered.pack.owner_inputs == expected_owner_inputs
+        {
+            return Ok(Some(reference.hash.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn deep4_policy_matches_run(
+    part: Part,
+    current_engine: bool,
+    pack_policy_hash: Option<&str>,
+    run_policy_hash: &str,
+) -> bool {
+    !current_engine || part != Part::Deep4 || pack_policy_hash == Some(run_policy_hash)
+}
+
+fn deep4_light_hash_matches(
+    pack_light_hash: Option<&str>,
+    run_light_hash: Option<&str>,
+    audit: bool,
+) -> bool {
+    pack_light_hash == run_light_hash && (audit || run_light_hash.is_some())
+}
+
 pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) -> Result<()> {
     let saved = get_run(a, id)?;
     let c = saved
@@ -690,7 +943,7 @@ pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) 
         .iter()
         .find(|x| x.ticker == ticker)
         .ok_or_else(|| Error::NotFound(ticker.into()))?;
-    let registry = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+    let registry = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
     let mut research = Vec::new();
     for reference in &saved.inputs.answers {
         let accepted: Accepted = serde_json::from_slice(&a.read(reference)?)?;

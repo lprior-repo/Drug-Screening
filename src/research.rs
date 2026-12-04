@@ -122,6 +122,20 @@ impl QuestionRegistry {
         }
         Ok(registry)
     }
+    /// Parse a caller-supplied registry against its explicitly supplied
+    /// authoritative framework source, independent of the process working
+    /// directory.
+    pub fn from_toml_with_framework(input: &str, source_text: &str) -> Result<Self> {
+        let registry = Self::parse_toml(input)?;
+        registry.validate_source_lines(source_text)?;
+        Ok(registry)
+    }
+    /// Parse an immutable registry embedded in a frozen run. Its authoritative
+    /// source was verified at intake; replay must not consult mutable files or
+    /// the caller's current working directory.
+    pub fn from_frozen_toml(input: &str) -> Result<Self> {
+        Self::parse_toml(input)
+    }
     fn parse_toml(input: &str) -> Result<Self> {
         if u64::try_from(input.len()).map_err(|_| Error::Limit("registry size overflow".into()))?
             > MAX_REGISTRY_BYTES
@@ -2911,8 +2925,13 @@ fn quote_location_valid(pack: &EvidencePack, quote: &str, location: &str) -> boo
 fn computed_fact_keys(question_id: &str) -> Option<&'static [&'static str]> {
     match question_id {
         "framework_line_081" => Some(&["normalized_operating_income"]),
-        "framework_line_082" => Some(&["anchors"]),
-        "framework_line_083" => Some(&["net_debt_to_operating_income_before_depreciation"]),
+        "framework_line_082" => Some(&["ncav_per_share"]),
+        "framework_line_083" => Some(&[
+            "normalized_operating_income",
+            "net_debt_to_operating_income_before_depreciation",
+            "no_growth",
+            "valuation_lenses",
+        ]),
         "framework_line_087" => Some(&["price", "valuation_lenses"]),
         "framework_line_088" | "framework_line_089" => Some(&["valuation_lenses"]),
         "framework_line_093" => Some(&["anchors", "ig_yield"]),

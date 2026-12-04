@@ -23,6 +23,8 @@ Use the run id and ticker printed by the screener. Commands below assume the bin
 4. Submit it with `./target/release/screener ingest --run RUN_ID --input work/TICKER-answer.json`.
 5. Re-run `./target/release/screener queue --run RUN_ID` with the same run id after each ingest. The queue is frozen to the run context; rerunning it advances to the next unfinished part without changing the run.
 
+Reuse follows the evidence scope. Light cards and issuer-level deep parts (`deep12`, `deep3`, `deep5`, `deep6`, `deep7`) can carry forward for the same filing when source bindings, owner answers, proxy capture, and raised flags still match. Owner-input versions keep separate answer history; Filter 5 keys also include the exact raised-flag set. Filter 4 (`deep4`) is security-specific: its answer is bound to the exact snapshot, screening policy, ticker, and accepted light answer that supplied its valuation context. A changed light answer, price snapshot, share class, or policy requires a new Filter 4 pack and answer.
+
 ## Coordinator and research delegate
 
 The coordinator owns queue progression, pack creation, answer ingestion, and run review. For a research task, it creates exactly the queued issuer/part pack and delegates only that pack plus the answer schema and output path. The delegate reads that single pack, writes one answer JSON, and returns its path; it does not ingest, change owner inputs, or select another issuer. The coordinator ingests the answer, then reruns the queue command with the same run id before creating the next pack. Do not tell the delegate to continue using an earlier frozen queue result.

@@ -55,7 +55,7 @@ fn compute_with_semantics(
 ) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
-    let registry = QuestionRegistry::from_toml(&frozen.registry)?;
+    let registry = QuestionRegistry::from_frozen_toml(&frozen.registry)?;
     let metrics = if legacy_numeric {
         numeric::screen_legacy(snap, &policy)?
     } else if current_evidence {
@@ -74,13 +74,13 @@ fn compute_with_semantics(
             stamp: &stamp,
             snapshot_id: &frozen.snapshot,
             policy_hash: model::sha256(frozen.policy.as_bytes()),
-            legacy_numeric,
             current_evidence,
             filing_history_complete: iss.filing_history_complete,
             registry: &registry,
             metrics: item,
             policy: &policy,
             owners: &owner_data,
+            light_answer_hash: None,
             note: frozen.cycle_note.is_some(),
             check_proxy: !legacy,
             proxy: if legacy {
@@ -94,8 +94,9 @@ fn compute_with_semantics(
                 .filter(|q| q.run_level && q.answer_required)
                 .all(|q| frozen.cycle_answers.contains_key(&q.id)),
         };
-        let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &context)?;
-        let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &context)?;
+        let mut context = context;
+        let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &mut context, false)?;
+        let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &mut context, true)?;
         cards.insert(item.ticker.clone(), regular);
         if audit.deep_complete {
             audits.insert(item.ticker.clone(), audit.filters);
@@ -329,25 +330,30 @@ struct CardContext<'a> {
     stamp: &'a str,
     snapshot_id: &'a str,
     policy_hash: String,
-    legacy_numeric: bool,
     current_evidence: bool,
     filing_history_complete: Option<bool>,
     registry: &'a QuestionRegistry,
     metrics: &'a Metrics,
     policy: &'a Policy,
     owners: &'a BTreeMap<(String, String), String>,
+    light_answer_hash: Option<String>,
     note: bool,
     cycle_complete: bool,
     check_proxy: bool,
     proxy: Option<(&'a model::PayloadRef, String)>,
 }
-fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<ResearchRecord> {
+fn aggregate(
+    group: Option<&Vec<Resolved>>,
+    ctx: &mut CardContext<'_>,
+    audit_group: bool,
+) -> Result<ResearchRecord> {
     let mut parts = BTreeSet::new();
     let mut verdicts = BTreeMap::new();
     let mut hashes = Vec::new();
     let mut answers_log = BTreeMap::new();
     let mut tier = None;
     let mut light_pass = false;
+    let mut verified_rows = Vec::new();
     for row in group.into_iter().flatten() {
         let p = &row.registered.pack;
         if row.registered.stamp != ctx.stamp || p.registry_hash != ctx.registry.canonical_hash()? {
@@ -360,15 +366,11 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         ) {
             continue;
         }
-        // Light packs are source evidence for a filing and intentionally keep
-        // the established per-filing reuse behavior. Deep answers contain
-        // company-specific valuation/class conclusions, so on the current
-        // engine they apply only to the exact snapshot and screening policy
-        // that were presented to the researcher. Older replay engines retain
-        // their historical interpretation below.
-        if p.stage == "deep"
-            && ctx.current_evidence
-            && !deep_pack_is_current(
+        // Filter 4 uses security-specific price and valuation facts. Other
+        // deep groups remain issuer-level when filing, owner, proxy, and flag
+        // inputs still match. Archived replay keeps the historical contract.
+        if row.registered.part == Part::Deep4
+            && !deep4_pack_is_current(
                 &row.registered.snapshot,
                 ctx.snapshot_id,
                 p.computed_facts
@@ -377,7 +379,7 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
                 &ctx.policy_hash,
                 p.computed_facts.get("security_ticker").map(String::as_str),
                 &ctx.metrics.ticker,
-                ctx.legacy_numeric,
+                ctx.current_evidence,
             )
         {
             continue;
@@ -385,14 +387,18 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         if ctx.check_proxy && !cards::proxy_sources_match(&p.source_refs, ctx.proxy.as_ref()) {
             continue;
         }
-        if research::carries_flags(&p.stage, &p.scope_filters)
-            && ctx
-                .metrics
-                .flags
-                .iter()
-                .any(|flag| !p.raised_flags.contains(flag))
-        {
-            continue;
+        if research::carries_flags(&p.stage, &p.scope_filters) {
+            let current_flags: BTreeSet<&str> =
+                ctx.metrics.flags.iter().map(String::as_str).collect();
+            let pack_flags: BTreeSet<&str> = p.raised_flags.iter().map(String::as_str).collect();
+            let flags_match = if ctx.current_evidence {
+                current_flags == pack_flags
+            } else {
+                current_flags.is_subset(&pack_flags)
+            };
+            if !flags_match {
+                continue;
+            }
         }
         let changed_owner = p.questions.iter().filter(|q| q.source == "owner").any(|q| {
             let key = (p.subject_id.clone(), q.id.clone());
@@ -402,10 +408,66 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
             continue;
         }
         let verified = if ctx.current_evidence {
-            research::verify_answers(p, ctx.registry, row.answer.clone())?
+            match research::verify_answers(p, ctx.registry, row.answer.clone()) {
+                Ok(verified) => verified,
+                // Current validation can invalidate previously accepted
+                // artifacts. Withhold them and requeue research instead of
+                // failing the entire current run.
+                Err(_) => continue,
+            }
         } else {
             research::verify_answers_legacy(p, ctx.registry, row.answer.clone())?
         };
+        verified_rows.push((row, verified));
+    }
+    if ctx.light_answer_hash.is_none() {
+        ctx.light_answer_hash = verified_rows
+            .iter()
+            .find(|(row, _)| row.registered.part == Part::Light)
+            .map(|(row, _)| row.hash.clone());
+    }
+    let verified_rows: Vec<_> = verified_rows
+        .into_iter()
+        .filter(|(row, _)| {
+            row.registered.part != Part::Deep4
+                || deep4_light_context_matches(
+                    row.registered
+                        .pack
+                        .computed_facts
+                        .get("light_answer_hash")
+                        .map(String::as_str),
+                    ctx.light_answer_hash.as_deref(),
+                    audit_group,
+                    !ctx.current_evidence,
+                )
+        })
+        .collect();
+    let current_context_parts: BTreeSet<Part> = if !ctx.current_evidence {
+        BTreeSet::new()
+    } else {
+        verified_rows
+            .iter()
+            .filter(|(row, _)| {
+                row.registered
+                    .pack
+                    .computed_facts
+                    .get("answer_context_version")
+                    .is_some_and(|version| version.as_str() == screener::ENGINE_VERSION)
+            })
+            .map(|(row, _)| row.registered.part)
+            .collect()
+    };
+    for (row, verified) in verified_rows {
+        let p = &row.registered.pack;
+        if ctx.current_evidence
+            && current_context_parts.contains(&row.registered.part)
+            && p.computed_facts
+                .get("answer_context_version")
+                .map(String::as_str)
+                != Some(screener::ENGINE_VERSION)
+        {
+            continue;
+        }
         for a in &verified.answers {
             answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());
         }
@@ -500,24 +562,35 @@ fn can_reuse_pack(
     pack_snapshot == current_snapshot || history_complete == Some(true)
 }
 
-fn deep_pack_is_current(
+fn deep4_pack_is_current(
     pack_snapshot: &str,
     current_snapshot: &str,
     pack_policy_hash: Option<&str>,
     current_policy_hash: &str,
     pack_security_ticker: Option<&str>,
     current_security_ticker: &str,
-    legacy_numeric: bool,
+    current_evidence: bool,
 ) -> bool {
-    legacy_numeric
+    !current_evidence
         || (pack_snapshot == current_snapshot
             && pack_policy_hash == Some(current_policy_hash)
             && pack_security_ticker == Some(current_security_ticker))
 }
 
+fn deep4_light_context_matches(
+    pack_light_answer_hash: Option<&str>,
+    current_light_answer_hash: Option<&str>,
+    audit_group: bool,
+    legacy_evidence: bool,
+) -> bool {
+    legacy_evidence
+        || (pack_light_answer_hash == current_light_answer_hash
+            && (audit_group || current_light_answer_hash.is_some()))
+}
+
 #[cfg(test)]
 mod freshness_tests {
-    use super::{can_reuse_pack, deep_pack_is_current};
+    use super::{can_reuse_pack, deep4_light_context_matches, deep4_pack_is_current};
 
     #[test]
     fn incomplete_filing_history_allows_only_current_snapshot_answers() {
@@ -529,54 +602,68 @@ mod freshness_tests {
 
     #[test]
     fn current_deep_answers_require_same_snapshot_and_policy() {
-        assert!(deep_pack_is_current(
+        assert!(deep4_pack_is_current(
             "snap-a",
             "snap-a",
             Some("p1"),
             "p1",
             Some("AAA"),
             "AAA",
-            false
+            true
         ));
-        assert!(!deep_pack_is_current(
+        assert!(!deep4_pack_is_current(
             "snap-a",
             "snap-b",
             Some("p1"),
             "p1",
             Some("AAA"),
             "AAA",
-            false
+            true
         ));
-        assert!(!deep_pack_is_current(
+        assert!(!deep4_pack_is_current(
             "snap-a",
             "snap-a",
             Some("p1"),
             "p2",
             Some("AAA"),
             "AAA",
-            false
+            true
         ));
-        assert!(!deep_pack_is_current(
+        assert!(!deep4_pack_is_current(
             "snap-a",
             "snap-a",
             Some("p1"),
             "p1",
             Some("AAA"),
             "BBB",
-            false
+            true
         ));
-        assert!(!deep_pack_is_current(
+        assert!(!deep4_pack_is_current(
             "snap-a",
             "snap-a",
             None,
             "p1",
             Some("AAA"),
             "AAA",
-            false
+            true
         ));
         // Archived 0.2.0–0.2.2 runs keep their original reuse contract.
-        assert!(deep_pack_is_current(
-            "snap-a", "snap-b", None, "p2", None, "BBB", true
+        assert!(deep4_pack_is_current(
+            "snap-a", "snap-b", None, "p2", None, "BBB", false
         ));
+        assert!(!deep4_light_context_matches(
+            Some("light-a"),
+            Some("light-b"),
+            false,
+            false
+        ));
+        assert!(deep4_light_context_matches(
+            Some("light-a"),
+            Some("light-a"),
+            false,
+            false
+        ));
+        assert!(!deep4_light_context_matches(None, None, false, false));
+        assert!(deep4_light_context_matches(None, None, true, false));
     }
 }

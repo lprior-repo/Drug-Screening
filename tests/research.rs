@@ -41,6 +41,21 @@ fn authoritative_registry_matches_each_source_line() {
 }
 
 #[test]
+fn frozen_registry_parse_does_not_read_mutable_framework_paths() {
+    let registry = std::fs::read_to_string("questions.toml");
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let frozen = registry.replace(
+        "reference = \"docs/FRAMEWORK.txt\"",
+        "reference = \"missing/FRAMEWORK.txt\"",
+    );
+    assert!(QuestionRegistry::from_frozen_toml(&frozen).is_ok());
+    assert!(QuestionRegistry::from_toml(&frozen).is_err());
+}
+
+#[test]
 fn only_light_and_filter_five_deep_packs_carry_quality_flags() {
     assert!(screener::research::carries_flags("light", &[1, 2, 3]));
     assert!(screener::research::carries_flags("deep", &[5]));

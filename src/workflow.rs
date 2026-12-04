@@ -348,12 +348,11 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
             .map_err(|_| Error::Integrity("policy must be UTF-8".into()))?,
     };
     let registry = text_file(registry_path, 1024 * 1024)?;
-    let reg = QuestionRegistry::from_toml(&registry)?;
-    if let Some(path) = framework {
-        reg.validate_source_lines(&text_file(path, 1024 * 1024)?)?;
-    } else if reg.version == screener::research::REGISTRY_VERSION {
-        reg.validate_source_lines(include_str!("../docs/FRAMEWORK.txt"))?;
-    }
+    let reg = if let Some(path) = framework {
+        QuestionRegistry::from_toml_with_framework(&registry, &text_file(path, 1024 * 1024)?)?
+    } else {
+        QuestionRegistry::load(registry_path)?
+    };
     let cycle_answers: BTreeMap<String, String> = match cycle_path {
         Some(path) => serde_json::from_str(&text_file(path, 256 * 1024)?)?,
         None => BTreeMap::new(),
@@ -478,7 +477,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
             output,
         } => {
             let data = store.verify(&snapshot)?;
-            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            let reg = QuestionRegistry::load(&registry)?;
             let result =
                 screener::qualification::qualify(store, &data, &reg, references.as_deref())?;
             write_export(&output, &serde_json::to_vec_pretty(&result)?)?;
@@ -499,7 +498,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         } => {
             owner_text(&answer)?;
             owner_text(&question)?;
-            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            let reg = QuestionRegistry::load(&registry)?;
             if !reg
                 .questions
                 .iter()
@@ -555,7 +554,7 @@ fn log_decision(root: &Path, run: &str, ticker: &str, action: Action, reason: &s
         ));
     }
     if matches!(action, Action::Accept) {
-        let registry = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+        let registry = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
         if registry.questions.iter().any(|q| {
             q.answer_required && q.run_level && !saved.inputs.cycle_answers.contains_key(&q.id)
         }) {
@@ -654,7 +653,7 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         }
         Command::Context { run } => {
             let saved = get_run(&a, &run)?;
-            let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+            let reg = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
             let rows: Vec<_> = reg
                 .questions
                 .iter()

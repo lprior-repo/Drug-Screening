@@ -186,7 +186,10 @@ pub fn qualify(
     let policy = load_snapshot_policy(store, data)?;
     let reference_tolerance = policy.data.reconciliation_tolerance;
     let registry_hash = registry.canonical_hash()?;
-    let shipped_registry = QuestionRegistry::from_toml(include_str!("../questions.toml"))?;
+    let shipped_registry = QuestionRegistry::from_toml_with_framework(
+        include_str!("../questions.toml"),
+        include_str!("../docs/FRAMEWORK.txt"),
+    )?;
     let registry_authoritative = registry_hash == shipped_registry.canonical_hash()?;
     let mut groups = Vec::new();
     let mut failures = Vec::new();
