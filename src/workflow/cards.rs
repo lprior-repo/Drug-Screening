@@ -235,6 +235,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         part.key()
     );
     let mut facts = BTreeMap::new();
+    facts.insert("security_ticker".into(), ticker.to_owned());
     let m = serde_json::to_value(&company.metrics)?;
     if let Some(obj) = m.as_object() {
         for (k, v) in obj {
@@ -467,11 +468,14 @@ fn annual_filing_for_source<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{annual_doc_for_source, proxy_sources_match};
+    use super::super::RegisteredPack;
+    use super::{annual_doc_for_source, answer_artifact_key, proxy_sources_match};
+    use crate::Part;
     use screener::{
         model::{Dataset, FilingEvidence, PayloadRef},
-        research::PackSource,
+        research::{EvidencePack, PackSource},
     };
+    use std::collections::BTreeMap;
 
     #[test]
     fn proxy_answers_require_the_captured_reference_and_hash() {
@@ -494,6 +498,44 @@ mod tests {
         assert!(proxy_sources_match(&[source.clone()], Some(&capture)));
         source.hash = "other-hash".into();
         assert!(!proxy_sources_match(&[source], Some(&capture)));
+    }
+
+    #[test]
+    fn current_deep_answer_keys_keep_dual_class_results_separate() {
+        let pack_for = |ticker: &str| RegisteredPack {
+            snapshot: "snapshot-1".into(),
+            stamp: "filing-1".into(),
+            part: Part::Deep3,
+            audit: false,
+            pack: EvidencePack {
+                schema_version: 1,
+                registry_version: "registry-1".into(),
+                registry_hash: "0".repeat(64),
+                stage: "deep".into(),
+                subject_id: "issuer-1".into(),
+                filing_id: "filing-1".into(),
+                filing_hash: "0".repeat(64),
+                source_refs: Vec::new(),
+                owner_inputs: BTreeMap::new(),
+                scope_filters: vec![3],
+                sections: Vec::new(),
+                computed_facts: BTreeMap::from([("security_ticker".into(), ticker.into())]),
+                raised_flags: Vec::new(),
+                extraction_gaps: Vec::new(),
+                questions: Vec::new(),
+                hash: "0".repeat(64),
+            },
+        };
+        let class_a = pack_for("DUAL.A");
+        let class_b = pack_for("DUAL.B");
+        let current_a = answer_artifact_key(&class_a, true);
+        let current_b = answer_artifact_key(&class_b, true);
+        assert!(current_a.is_ok());
+        assert!(current_b.is_ok());
+        assert_ne!(current_a.ok(), current_b.ok());
+        let legacy_a = answer_artifact_key(&class_a, false);
+        let legacy_b = answer_artifact_key(&class_b, false);
+        assert_eq!(legacy_a.ok(), legacy_b.ok());
     }
 
     #[test]
@@ -563,7 +605,11 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             ));
         }
     }
-    let verified = research::verify_answers(&r.pack, &reg, answer.clone())?;
+    let verified = if saved.inputs.engine == ENGINE_VERSION {
+        research::verify_answers(&r.pack, &reg, answer.clone())?
+    } else {
+        research::verify_answers_legacy(&r.pack, &reg, answer.clone())?
+    };
     if r.part == Part::Light && verified.certainty_tier.is_none() {
         return Err(Error::Invalid(
             "light card requires a certainty tier".into(),
@@ -591,13 +637,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             }
         }
     }
-    let key = format!(
-        "{}/{}/{}/{}",
-        r.pack.registry_hash,
-        r.stamp,
-        if r.audit { "audit" } else { "research" },
-        r.part.key()
-    );
+    let key = answer_artifact_key(&r, saved.inputs.engine == ENGINE_VERSION)?;
     let saved_answer = Accepted {
         registered: reference,
         answer,
@@ -620,6 +660,28 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
     Ok(())
 }
 
+fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<String> {
+    let part_key = if current_engine && r.pack.stage == "deep" {
+        // Deep context contains security-specific price and valuation facts.
+        // Keep answers from dual-class tickers independently selectable.
+        let ticker = r
+            .pack
+            .computed_facts
+            .get("security_ticker")
+            .ok_or_else(|| Error::Integrity("deep pack is missing its security identity".into()))?;
+        format!("{}/{ticker}", r.part.key())
+    } else {
+        r.part.key().to_owned()
+    };
+    Ok(format!(
+        "{}/{}/{}/{}",
+        r.pack.registry_hash,
+        r.stamp,
+        if r.audit { "audit" } else { "research" },
+        part_key
+    ))
+}
+
 pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) -> Result<()> {
     let saved = get_run(a, id)?;
     let c = saved
@@ -636,7 +698,21 @@ pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) 
         if r.pack.subject_id != c.issuer_id {
             continue;
         }
-        let verification = research::verify_answers(&r.pack, &registry, accepted.answer)?;
+        if saved.inputs.engine == ENGINE_VERSION
+            && r.pack.stage == "deep"
+            && r.pack
+                .computed_facts
+                .get("security_ticker")
+                .map(String::as_str)
+                != Some(ticker)
+        {
+            continue;
+        }
+        let verification = if saved.inputs.engine == ENGINE_VERSION {
+            research::verify_answers(&r.pack, &registry, accepted.answer)?
+        } else {
+            research::verify_answers_legacy(&r.pack, &registry, accepted.answer)?
+        };
         research.push(serde_json::json!({"part":r.part,"audit":r.audit,"version":reference,"pack":r.pack.hash,"verified":verification}));
     }
     let decision = a

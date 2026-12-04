@@ -2034,6 +2034,14 @@ impl EvidencePack {
                 "\n[question:{} source:{} owner:{} run_level:{}] {}",
                 question.id, question.source, question.owner, question.run_level, question.text
             ));
+            for key in computed_fact_keys(&question.id).unwrap_or_default() {
+                if let Some(value) = self.computed_facts.get(*key) {
+                    s.push_str(&format!(
+                        "\n[computed_basis:{} key:{}] {}",
+                        question.id, key, value
+                    ));
+                }
+            }
         }
         for (id, value) in &self.owner_inputs {
             s.push_str(&format!("\n[owner_input:{id}] {value}"));
@@ -2534,9 +2542,11 @@ pub struct AnswerFile {
     pub answered_at: String,
     pub answers: Vec<Answer>,
     pub filters: Vec<FilterAnswer>,
+    #[serde(default)]
     pub certainty_tier: Option<CertaintyTier>,
     #[serde(default)]
     pub owner_notes: BTreeMap<String, String>,
+    #[serde(default)]
     pub run_note: Option<String>,
     #[serde(default)]
     pub session_input_tokens: Option<u64>,
@@ -2566,6 +2576,24 @@ pub fn verify_answers(
     registry: &QuestionRegistry,
     input: AnswerFile,
 ) -> Result<Verification> {
+    verify_answers_with_semantics(pack, registry, input, false)
+}
+
+/// Historical validator used only for archived 0.2.0–0.2.2 replay.
+pub fn verify_answers_legacy(
+    pack: &EvidencePack,
+    registry: &QuestionRegistry,
+    input: AnswerFile,
+) -> Result<Verification> {
+    verify_answers_with_semantics(pack, registry, input, true)
+}
+
+fn verify_answers_with_semantics(
+    pack: &EvidencePack,
+    registry: &QuestionRegistry,
+    input: AnswerFile,
+    legacy: bool,
+) -> Result<Verification> {
     let mut integrity_copy = pack.clone();
     let supplied_hash = integrity_copy.hash.clone();
     integrity_copy.hash.clear();
@@ -2582,9 +2610,10 @@ pub fn verify_answers(
             "answer schema, pack hash, or registry version mismatch".into(),
         ));
     }
-    if input.prompt_version.trim().is_empty()
-        || input.model_name.trim().is_empty()
-        || input.answered_at.trim().is_empty()
+    if !legacy
+        && (input.prompt_version.trim().is_empty()
+            || input.model_name.trim().is_empty()
+            || input.answered_at.trim().is_empty())
     {
         return Err(Error::Invalid(
             "answer prompt version, model name, and answered-at value must be nonempty".into(),
@@ -2665,24 +2694,40 @@ pub fn verify_answers(
                 a.location.clear();
             }
         }
-        if a.answer.chars().count() > 1_000 {
+        if !legacy && a.answer.chars().count() > 1_000 {
             return Err(Error::Limit(format!(
                 "answer {} exceeds 1000 characters",
                 a.question_id
             )));
         }
+        if !legacy && a.answer.split_whitespace().count() > MAX_ANSWER_WORDS {
+            return Err(Error::Limit(format!(
+                "answer {} exceeds 60 words after owner evidence substitution",
+                a.question_id
+            )));
+        }
         let source_matches = match question.source.as_str() {
             "computed" => {
-                a.location.starts_with("computed:") && !a.location.starts_with("computed:owner:")
+                if legacy {
+                    a.location.starts_with("computed:")
+                        && !a.location.starts_with("computed:owner:")
+                } else if let Some(keys) = computed_fact_keys(&question.id) {
+                    keys.iter()
+                        .any(|key| a.location == format!("computed:{key}"))
+                } else {
+                    a.location.starts_with("computed:")
+                        && !a.location.starts_with("computed:owner:")
+                }
             }
             "owner" => a.location == format!("computed:owner:{}", question.id),
             source => section_source(pack, &a.location) == Some(source),
         };
         let quote_is_empty = a.quote.is_empty() && a.location.is_empty();
         if !quote_is_empty
-            && (!quote_location_valid(pack, &a.quote, &a.location) || !source_matches)
+            && (!quote_location_valid_with_semantics(pack, &a.quote, &a.location, legacy)
+                || !source_matches)
             || (a.assessment != Assessment::Unknown
-                && !quote_location_valid(pack, &a.quote, &a.location))
+                && !quote_location_valid_with_semantics(pack, &a.quote, &a.location, legacy))
         {
             a.assessment = Assessment::Unknown;
             a.quote.clear();
@@ -2855,7 +2900,33 @@ pub fn verify_answers(
     })
 }
 
+#[cfg(test)]
 fn quote_location_valid(pack: &EvidencePack, quote: &str, location: &str) -> bool {
+    quote_location_valid_with_semantics(pack, quote, location, false)
+}
+
+/// Exact Rust-computed evidence allowed to support each computed framework
+/// question. This prevents an arbitrary fact (for example a ticker symbol)
+/// from being cited as an answer to a valuation calculation.
+fn computed_fact_keys(question_id: &str) -> Option<&'static [&'static str]> {
+    match question_id {
+        "framework_line_081" => Some(&["normalized_operating_income"]),
+        "framework_line_082" => Some(&["anchors"]),
+        "framework_line_083" => Some(&["net_debt_to_operating_income_before_depreciation"]),
+        "framework_line_087" => Some(&["price", "valuation_lenses"]),
+        "framework_line_088" | "framework_line_089" => Some(&["valuation_lenses"]),
+        "framework_line_093" => Some(&["anchors", "ig_yield"]),
+        "framework_line_094" => Some(&["anchors"]),
+        _ => None,
+    }
+}
+
+fn quote_location_valid_with_semantics(
+    pack: &EvidencePack,
+    quote: &str,
+    location: &str,
+    legacy: bool,
+) -> bool {
     if quote.is_empty() || location.is_empty() {
         return false;
     }
@@ -2866,12 +2937,29 @@ fn quote_location_valid(pack: &EvidencePack, quote: &str, location: &str) -> boo
         if section_index != i {
             return false;
         }
-        s.text.match_indices(quote).any(|(offset, _)| {
-            let quote_line = s.start_line.saturating_add(
-                s.text.bytes().take(offset).filter(|b| *b == b'\n').count(),
-            );
-            quote_line == line_number
-        })
+        if legacy {
+            let Some(offset) = s.text.find(quote) else {
+                return false;
+            };
+            s.start_line
+                .saturating_add(s.text.bytes().take(offset).filter(|b| *b == b'\n').count())
+                == line_number
+        } else {
+            let Some(relative_line) = line_number.checked_sub(s.start_line) else {
+                return false;
+            };
+            let offset = s
+                .text
+                .split_inclusive('\n')
+                .take(relative_line)
+                .map(str::len)
+                .sum::<usize>();
+            s.text.get(offset..).is_some_and(|tail| {
+                tail.find(quote)
+                    .and_then(|quote_offset| tail.get(..quote_offset))
+                    .is_some_and(|before_quote| !before_quote.contains('\n'))
+            })
+        }
     }) || pack
         .computed_facts
         .iter()
@@ -2933,8 +3021,39 @@ mod quote_location_tests {
             questions: Vec::new(),
             hash: String::new(),
         };
-        assert!(quote_location_valid(&pack, "Repeated text.", "section:0:22"));
-        assert!(!quote_location_valid(&pack, "Repeated text.", "section:0:21"));
+        assert!(quote_location_valid(
+            &pack,
+            "Repeated text.",
+            "section:0:22"
+        ));
+        assert!(!quote_location_valid(
+            &pack,
+            "Repeated text.",
+            "section:0:21"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod answer_wire_tests {
+    use super::{AnswerFile, CertaintyTier};
+
+    fn answer(tier: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"pack_hash":"{}","registry_version":"r1","prompt_version":"p1","model_name":"m1","answered_at":"2026-12-04","answers":[],"filters":[],"certainty_tier":{tier}}}"#,
+            "0".repeat(64)
+        )
+    }
+
+    #[test]
+    fn lower_case_tiers_and_null_match_wire_format() {
+        let parsed: AnswerFile = serde_json::from_str(&answer("\"a\"")).unwrap();
+        assert_eq!(parsed.certainty_tier, Some(CertaintyTier::A));
+        let parsed: AnswerFile = serde_json::from_str(&answer("null")).unwrap();
+        assert_eq!(parsed.certainty_tier, None);
+        // The field is optional in the published schema too.
+        let omitted = answer("null").replace(",\"certainty_tier\":null", "");
+        assert!(serde_json::from_str::<AnswerFile>(&omitted).is_ok());
     }
 }
 

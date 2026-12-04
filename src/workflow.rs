@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 const LEGACY_ENGINE_VERSION: &str = "0.2.0";
 const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
+const CURRENT_PREVIOUS_ENGINE_VERSION: &str = "0.2.2";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayEngine {
@@ -29,7 +30,7 @@ enum ReplayEngine {
 fn replay_engine(version: &str) -> Result<ReplayEngine> {
     match version {
         LEGACY_ENGINE_VERSION => Ok(ReplayEngine::Legacy),
-        PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
+        PREVIOUS_ENGINE_VERSION | CURRENT_PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
         ENGINE_VERSION => Ok(ReplayEngine::Current),
         _ => Err(Error::Invalid(format!(
             "run requires binary version {version}"
@@ -312,6 +313,7 @@ mod replay_engine_tests {
     fn frozen_versions_keep_their_numeric_and_decision_routes() {
         assert_eq!(replay_engine("0.2.0").ok(), Some(ReplayEngine::Legacy));
         assert_eq!(replay_engine("0.2.1").ok(), Some(ReplayEngine::Previous));
+        assert_eq!(replay_engine("0.2.2").ok(), Some(ReplayEngine::Previous));
         assert_eq!(
             replay_engine(ENGINE_VERSION).ok(),
             Some(ReplayEngine::Current)

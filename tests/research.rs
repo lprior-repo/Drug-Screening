@@ -52,6 +52,131 @@ fn only_light_and_filter_five_deep_packs_carry_quality_flags() {
 }
 
 #[test]
+fn computed_framework_answer_cannot_cite_an_unrelated_fact() {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let mut facts = BTreeMap::new();
+    facts.insert(
+        "normalized_operating_income".into(),
+        r#"{"state":"amount","value":"1"}"#.into(),
+    );
+    facts.insert("arbitrary_fact".into(), "true".into());
+    let pack = EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-1".into(),
+            stage: "deep".into(),
+            group_filters: vec![4],
+            filing_id: "10-k".into(),
+            filing_hash: "b".repeat(64),
+            proxy_id: None,
+            annual_report_html: None,
+            proxy_html: None,
+            web_evidence: vec![],
+            computed_facts: facts,
+            owner_inputs: BTreeMap::new(),
+            raised_flags: vec![],
+            max_excerpt_bytes: 4096,
+        },
+    );
+    assert!(pack.is_ok(), "{pack:?}");
+    let Some(pack) = pack.ok() else {
+        return;
+    };
+    let answers: Vec<Answer> = pack
+        .questions
+        .iter()
+        .map(|question| {
+            let targeted = question.id == "framework_line_081";
+            Answer {
+                question_id: question.id.clone(),
+                answer: if targeted { "1" } else { "unknown" }.into(),
+                assessment: if targeted {
+                    Assessment::Neutral
+                } else {
+                    Assessment::Unknown
+                },
+                quote: if targeted { "true" } else { "" }.into(),
+                location: if targeted {
+                    "computed:arbitrary_fact"
+                } else {
+                    ""
+                }
+                .into(),
+                confidence: Confidence::Low,
+            }
+        })
+        .collect();
+    let mut oversized_answers = answers.clone();
+    if let Some(answer) = oversized_answers
+        .iter_mut()
+        .find(|answer| answer.question_id == "framework_line_081")
+    {
+        answer.answer = "x".repeat(1_001);
+    }
+    let oversized_result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers: oversized_answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(oversized_result.is_err());
+    let result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(result.is_ok());
+    if let Ok(verified) = result {
+        let answer = verified
+            .answers
+            .iter()
+            .find(|answer| answer.question_id == "framework_line_081");
+        assert!(answer.is_some_and(|answer| answer.assessment == Assessment::Unknown));
+    }
+}
+
+#[test]
 fn extraction_is_deterministic_and_empty_is_reported() {
     let html =
         "<h2>Risk Factors</h2><p>Demand fell in the period.</p><h2>Properties</h2><p>Offices.</p>";
@@ -716,4 +841,89 @@ fn owner_input_overrides_model_and_never_supports_failure() {
             Some(&Verdict::Unknown)
         );
     }
+}
+
+#[test]
+fn owner_replacement_cannot_bypass_the_60_word_answer_limit() {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let owner_q = registry.questions.iter().find(|q| q.framework_line == 90);
+    assert!(owner_q.is_some());
+    let Some(owner_q) = owner_q else {
+        return;
+    };
+    let long_owner_text = std::iter::repeat_n("evidence", 61)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pack = EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-1".into(),
+            stage: "deep".into(),
+            group_filters: vec![4],
+            filing_id: "10-k".into(),
+            filing_hash: "b".repeat(64),
+            proxy_id: None,
+            annual_report_html: None,
+            proxy_html: None,
+            web_evidence: vec![],
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::from([(owner_q.id.clone(), "short owner note".into())]),
+            raised_flags: vec![],
+            max_excerpt_bytes: 4096,
+        },
+    );
+    assert!(pack.is_ok(), "{pack:?}");
+    let Some(mut pack) = pack.ok() else {
+        return;
+    };
+    // Simulate an older registered pack that predates the owner word cap.
+    pack.owner_inputs
+        .insert(owner_q.id.clone(), long_owner_text);
+    pack.hash.clear();
+    if let Ok(bytes) = serde_json::to_vec(&pack) {
+        pack.hash = format!("{:x}", Sha256::digest(bytes));
+    } else {
+        return;
+    }
+    let answers = pack
+        .questions
+        .iter()
+        .map(|question| Answer {
+            question_id: question.id.clone(),
+            answer: "short model response".into(),
+            assessment: Assessment::Unknown,
+            quote: String::new(),
+            location: String::new(),
+            confidence: Confidence::Low,
+        })
+        .collect();
+    let result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(result.is_err());
 }

@@ -49,7 +49,7 @@ fn compute_with_semantics(
     let metrics = if legacy_numeric {
         numeric::screen_legacy(snap, &policy)?
     } else {
-        numeric::screen(snap, &policy)?
+        numeric::screen_with_policy_hash(snap, &policy, &model::sha256(frozen.policy.as_bytes()))?
     };
     let mut cards = BTreeMap::new();
     let mut audits = BTreeMap::new();
@@ -323,8 +323,12 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
             && !deep_pack_is_current(
                 &row.registered.snapshot,
                 ctx.snapshot_id,
-                p.computed_facts.get("screening_policy_hash").map(String::as_str),
+                p.computed_facts
+                    .get("screening_policy_hash")
+                    .map(String::as_str),
                 &ctx.policy_hash,
+                p.computed_facts.get("security_ticker").map(String::as_str),
+                &ctx.metrics.ticker,
                 ctx.legacy_numeric,
             )
         {
@@ -349,7 +353,11 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         if changed_owner {
             continue;
         }
-        let verified = research::verify_answers(p, ctx.registry, row.answer.clone())?;
+        let verified = if ctx.legacy_numeric {
+            research::verify_answers_legacy(p, ctx.registry, row.answer.clone())?
+        } else {
+            research::verify_answers(p, ctx.registry, row.answer.clone())?
+        };
         for a in &verified.answers {
             answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());
         }
@@ -449,11 +457,14 @@ fn deep_pack_is_current(
     current_snapshot: &str,
     pack_policy_hash: Option<&str>,
     current_policy_hash: &str,
+    pack_security_ticker: Option<&str>,
+    current_security_ticker: &str,
     legacy_numeric: bool,
 ) -> bool {
     legacy_numeric
         || (pack_snapshot == current_snapshot
-            && pack_policy_hash == Some(current_policy_hash))
+            && pack_policy_hash == Some(current_policy_hash)
+            && pack_security_ticker == Some(current_security_ticker))
 }
 
 #[cfg(test)]
@@ -470,11 +481,54 @@ mod freshness_tests {
 
     #[test]
     fn current_deep_answers_require_same_snapshot_and_policy() {
-        assert!(deep_pack_is_current("snap-a", "snap-a", Some("p1"), "p1", false));
-        assert!(!deep_pack_is_current("snap-a", "snap-b", Some("p1"), "p1", false));
-        assert!(!deep_pack_is_current("snap-a", "snap-a", Some("p1"), "p2", false));
-        assert!(!deep_pack_is_current("snap-a", "snap-a", None, "p1", false));
+        assert!(deep_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "AAA",
+            false
+        ));
+        assert!(!deep_pack_is_current(
+            "snap-a",
+            "snap-b",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "AAA",
+            false
+        ));
+        assert!(!deep_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p2",
+            Some("AAA"),
+            "AAA",
+            false
+        ));
+        assert!(!deep_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "BBB",
+            false
+        ));
+        assert!(!deep_pack_is_current(
+            "snap-a",
+            "snap-a",
+            None,
+            "p1",
+            Some("AAA"),
+            "AAA",
+            false
+        ));
         // Archived 0.2.0–0.2.2 runs keep their original reuse contract.
-        assert!(deep_pack_is_current("snap-a", "snap-b", None, "p2", true));
+        assert!(deep_pack_is_current(
+            "snap-a", "snap-b", None, "p2", None, "BBB", true
+        ));
     }
 }
