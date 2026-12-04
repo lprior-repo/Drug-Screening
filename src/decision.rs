@@ -314,7 +314,7 @@ fn build_run_with_semantics(
         )?);
     }
     companies.sort_by(|a, b| a.ticker.cmp(&b.ticker).then(a.issuer_id.cmp(&b.issuer_id)));
-    let coverage = coverage(&companies);
+    let coverage = coverage(&companies, current_output_rules);
     let audit = seeded_audit(
         snapshot_id,
         &companies,
@@ -686,7 +686,7 @@ fn filter_pass(e: Option<&ResearchRecord>, filter: u8, _p: &Policy) -> bool {
                 .any(|f| f.filter == filter && f.verdict == Verdict::Pass && !f.verified_fail)
     })
 }
-fn coverage(c: &[CompanyResult]) -> Coverage {
+fn coverage(c: &[CompanyResult], current_output: bool) -> Coverage {
     Coverage {
         universe: c.len(),
         complete_data: c
@@ -708,9 +708,13 @@ fn coverage(c: &[CompanyResult]) -> Coverage {
         complete_deep: c
             .iter()
             .filter(|x| {
-                x.evidence
-                    .as_ref()
-                    .is_some_and(|r| r.deep_complete && r.deep_fresh)
+                x.evidence.as_ref().is_some_and(|record| {
+                    deep_coverage_complete(
+                        record,
+                        x.chosen_lens.as_deref() == Some("growth"),
+                        current_output,
+                    )
+                })
             })
             .count(),
         queue: c
@@ -724,6 +728,18 @@ fn coverage(c: &[CompanyResult]) -> Coverage {
             })
             .count(),
     }
+}
+
+fn deep_coverage_complete(
+    record: &ResearchRecord,
+    growth_selected: bool,
+    current_output: bool,
+) -> bool {
+    record.deep_complete
+        && record.deep_fresh
+        && (!current_output
+            || !growth_selected
+            || record.filters.iter().any(|filter| filter.filter == 6))
 }
 
 fn latest_ig_yield(snapshot: &Snapshot) -> NumericValue {
@@ -947,6 +963,45 @@ mod market_median_tests {
             median_decimal_amounts(values.into_iter()),
             NumericValue::Amount(Decimal::new(-25, 3))
         );
+    }
+}
+
+#[cfg(test)]
+mod deep_coverage_tests {
+    use super::{ResearchRecord, deep_coverage_complete};
+    use crate::decision::VerifiedFilter;
+    use crate::research::Verdict;
+
+    fn record(filters: Vec<VerifiedFilter>) -> ResearchRecord {
+        ResearchRecord {
+            filing_hash: "f".repeat(64),
+            light_complete: true,
+            light_fresh: true,
+            light_pass: true,
+            certainty_tier: Some("A".into()),
+            filters,
+            answers: Vec::new(),
+            deep_complete: true,
+            deep_fresh: true,
+            owner_filters: Vec::new(),
+            run_level_complete: true,
+            run_note_present: true,
+            answer_fingerprint: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn growth_coverage_requires_a_filter_six_submission_but_not_a_pass() {
+        let without_growth = record(Vec::new());
+        assert!(!deep_coverage_complete(&without_growth, true, true));
+        assert!(deep_coverage_complete(&without_growth, true, false));
+
+        let submitted_unknown = record(vec![VerifiedFilter {
+            filter: 6,
+            verdict: Verdict::Unknown,
+            verified_fail: false,
+        }]);
+        assert!(deep_coverage_complete(&submitted_unknown, true, true));
     }
 }
 

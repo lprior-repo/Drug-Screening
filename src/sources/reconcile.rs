@@ -226,31 +226,18 @@ fn reconcile_companyfacts_for_accession_inner(
         ),
     ] {
         let feed = feed_value(annual, field);
+        let query = FactQuery {
+            unit,
+            annual,
+            as_of,
+            duration,
+            accession,
+            strict_latest_conflicts,
+        };
         let (filing, filing_reason) = if combine {
-            (
-                sum_concepts(
-                    us_gaap,
-                    concepts,
-                    unit,
-                    annual,
-                    as_of,
-                    duration,
-                    accession,
-                    strict_latest_conflicts,
-                ),
-                None,
-            )
+            (sum_concepts(us_gaap, concepts, query), None)
         } else {
-            select_concepts(
-                us_gaap,
-                concepts,
-                unit,
-                annual,
-                as_of,
-                duration,
-                accession,
-                strict_latest_conflicts,
-            )
+            select_concepts(us_gaap, concepts, query)
         };
         let filing = if unit != "shares" && !currency_supported {
             None
@@ -303,29 +290,25 @@ fn feed_value(annual: &AnnualRecord, field: &str) -> Option<Decimal> {
     Some(total)
 }
 
+#[derive(Clone, Copy)]
+struct FactQuery<'a> {
+    unit: &'a str,
+    annual: &'a AnnualRecord,
+    as_of: &'a str,
+    duration: bool,
+    accession: Option<&'a str>,
+    strict_latest_conflicts: bool,
+}
+
 fn sum_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
-    strict_latest_conflicts: bool,
+    query: FactQuery<'_>,
 ) -> Option<Decimal> {
     let mut sum = Decimal::ZERO;
     let mut found = false;
     for (concept, _) in concepts {
-        let (amount, conflicted) = fact_value(
-            taxonomy,
-            concept,
-            unit,
-            annual,
-            as_of,
-            duration,
-            accession,
-            strict_latest_conflicts,
-        );
+        let (amount, conflicted) = fact_value(taxonomy, concept, query);
         if conflicted {
             return None;
         }
@@ -339,25 +322,11 @@ fn sum_concepts(
 fn select_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
-    strict_latest_conflicts: bool,
+    query: FactQuery<'_>,
 ) -> (Option<Decimal>, Option<String>) {
     let mut values = Vec::new();
     for (concept, _) in concepts {
-        let (value, conflicted) = fact_value(
-            taxonomy,
-            concept,
-            unit,
-            annual,
-            as_of,
-            duration,
-            accession,
-            strict_latest_conflicts,
-        );
+        let (value, conflicted) = fact_value(taxonomy, concept, query);
         if conflicted {
             return (
                 None,
@@ -385,12 +354,7 @@ fn select_concepts(
 fn fact_value(
     taxonomy: &serde_json::Map<String, Value>,
     concept: &str,
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
-    strict_latest_conflicts: bool,
+    query: FactQuery<'_>,
 ) -> (Option<Decimal>, bool) {
     let Some(fact) = taxonomy.get(concept) else {
         return (None, false);
@@ -398,13 +362,14 @@ fn fact_value(
     let Some(units) = fact.get("units").and_then(Value::as_object) else {
         return (None, false);
     };
-    let Some(rows) = units.get(unit).and_then(Value::as_array) else {
+    let Some(rows) = units.get(query.unit).and_then(Value::as_array) else {
         return (None, false);
     };
     let mut selected: Option<(String, Decimal)> = None;
     let mut selected_conflicted = false;
     for row in rows {
-        if accession
+        if query
+            .accession
             .is_some_and(|expected| row.get("accn").and_then(Value::as_str) != Some(expected))
         {
             continue;
@@ -418,7 +383,7 @@ fn fact_value(
         if validate_date(filed).is_err() || validate_date(end).is_err() {
             continue;
         }
-        if filed > as_of || end != annual.period_end {
+        if filed > query.as_of || end != query.annual.period_end {
             continue;
         }
         let form = row.get("form").and_then(Value::as_str).unwrap_or("");
@@ -428,12 +393,12 @@ fn fact_value(
         ) {
             continue;
         }
-        if row.get("fy").and_then(Value::as_i64) != Some(i64::from(annual.fiscal_year))
+        if row.get("fy").and_then(Value::as_i64) != Some(i64::from(query.annual.fiscal_year))
             || row.get("fp").and_then(Value::as_str) != Some("FY")
         {
             continue;
         }
-        let valid_period = if duration {
+        let valid_period = if query.duration {
             let Some(start) = row.get("start").and_then(Value::as_str) else {
                 continue;
             };
@@ -447,7 +412,7 @@ fn fact_value(
         if !valid_period {
             continue;
         }
-        let value = if strict_latest_conflicts {
+        let value = if query.strict_latest_conflicts {
             let Some(value) = row.get("val").and_then(decimal_value) else {
                 continue;
             };
@@ -467,10 +432,12 @@ fn fact_value(
                 selected = Some((filed.into(), value));
                 selected_conflicted = false;
             }
-            Some((previous_filed, previous_value)) if filed == previous_filed.as_str() => {
-                if strict_latest_conflicts && value != *previous_value {
-                    selected_conflicted = true;
-                }
+            Some((previous_filed, previous_value))
+                if filed == previous_filed.as_str()
+                    && query.strict_latest_conflicts
+                    && value != *previous_value =>
+            {
+                selected_conflicted = true;
             }
             _ => {}
         }

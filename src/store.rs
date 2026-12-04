@@ -71,7 +71,7 @@ pub struct StagingStore {
 
 impl Drop for StagingStore {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        drop(fs::remove_dir_all(&self.root));
     }
 }
 
