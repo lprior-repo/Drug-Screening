@@ -69,6 +69,12 @@ pub struct StagingStore {
     unique_bytes: u64,
 }
 
+impl Drop for StagingStore {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 impl StagingStore {
     /// Writes a received payload to disk and returns its verified attribution.
     pub fn put_payload(&mut self, payload: &RawPayload) -> Result<PayloadRef> {
@@ -392,9 +398,21 @@ impl Store {
             }
             Err(error) => return Err(Error::Io(error)),
         }
-        let id = next_temporary_sequence()?;
-        let stage_root = staging.join(format!("{}-{id}", std::process::id()));
-        fs::create_dir(&stage_root)?;
+        let mut stage_root = None;
+        for _attempt in 0..MAX_TEMP_ATTEMPTS {
+            let id = next_temporary_sequence()?;
+            let candidate = staging.join(format!("{}-{id}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    stage_root = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        let stage_root =
+            stage_root.ok_or_else(|| Error::Limit("staging directory attempts".into()))?;
         let objects = stage_root.join("objects");
         fs::create_dir(&objects)?;
         sync_directory(&objects, capability)?;
@@ -1629,7 +1647,11 @@ fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 fn read_object(directory: &Path, hash: &ContentHash, limit: u64) -> Result<Vec<u8>> {
     require_directory(directory)?;
-    read_regular_file(&directory.join(hash.as_str()), limit)
+    let bytes = read_regular_file(&directory.join(hash.as_str()), limit)?;
+    if sha256(&bytes) != hash.as_str() {
+        return Err(Error::Integrity("stored object hash mismatch".into()));
+    }
+    Ok(bytes)
 }
 
 fn verify_payload_files(root: &Path, payloads: &[PayloadRef]) -> Result<()> {
@@ -1642,10 +1664,8 @@ fn verify_payload_files(root: &Path, payloads: &[PayloadRef]) -> Result<()> {
         let bytes = read_object(&root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)?;
         let length = u64::try_from(bytes.len())
             .map_err(|_| Error::Limit("payload verification length".into()))?;
-        if length != payload.bytes || sha256(&bytes) != hash.as_str() {
-            return Err(Error::Integrity(
-                "stored payload size or hash mismatch".into(),
-            ));
+        if length != payload.bytes {
+            return Err(Error::Integrity("stored payload size mismatch".into()));
         }
         previous = Some(payload.hash.as_str());
     }

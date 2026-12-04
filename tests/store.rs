@@ -259,6 +259,52 @@ fn staged_snapshot_publishes_with_the_original_canonical_identity() -> Result<()
 }
 
 #[test]
+fn staged_corruption_is_rejected_before_publication_and_stages_are_owned() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let draft = draft()?;
+    let snapshot = draft.snapshot.clone();
+    let payload = draft
+        .payloads
+        .first()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?;
+    let original = payload.bytes.clone();
+    let reference = payload.reference.clone();
+    let mut stage = store.begin_stage()?;
+    let other_stage = store.begin_stage()?;
+    for payload in &draft.payloads {
+        stage.put_payload(payload)?;
+    }
+    let stage_dir = fs::read_dir(directory.path().join("staging"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|path| path.join("objects").join(&reference.hash).exists())
+        .ok_or_else(|| Error::Invalid("stage object missing".into()))?;
+    let staged_object = stage_dir.join("objects").join(&reference.hash);
+    let mut damaged = original.clone();
+    if let Some(first) = damaged.first_mut() {
+        *first ^= 1;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&staged_object, fs::Permissions::from_mode(0o600))?;
+    fs::write(&staged_object, &damaged)?;
+    assert!(store.publish_staged(snapshot.clone(), &stage).is_err());
+    assert!(store.list(10)?.is_empty());
+    fs::write(&staged_object, &original)?;
+    assert!(store.publish_staged(snapshot, &stage).is_ok());
+    drop(stage);
+    assert!(!stage_dir.exists());
+    drop(other_stage);
+    assert!(
+        fs::read_dir(directory.path().join("staging"))?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn previous_snapshot_json_keeps_its_content_hash_when_filings_are_absent() -> Result<()> {
     let bytes = fs::read("evidence/replay-a.json")?;
     let snapshot: Snapshot = serde_json::from_slice(&bytes)?;

@@ -55,7 +55,9 @@ pub(super) fn collect(
         .as_ref()
         .and_then(|holdings| holdings.effective_date.as_deref())
         == Some(options.as_of.as_str());
-    let membership_complete = matched && dated && !provider.synthetic() && feed_set.len() >= 450;
+    // Require at least 500 feed securities here; acquire() applies the
+    // authoritative distinct-issuer check after identity reconciliation.
+    let membership_complete = matched && dated && !provider.synthetic() && feed_set.len() >= 500;
     let cross_check = cross_check(
         collector,
         provider.synthetic(),
@@ -73,13 +75,13 @@ pub(super) fn collect(
     if members.is_empty() {
         return Err(Error::Source("no usable constituent universe or ETF fallback; refresh cannot publish an empty snapshot".into()));
     }
-    if !provider.synthetic() && members.len() < 450 {
+    if !provider.synthetic() && feed_set.len() < 500 {
         add_gap(
             &mut collector.gaps,
             None,
             Dataset::Constituents,
             "universe_size_sanity_check",
-            "fewer than 450 members; full S&P 500 membership has not been established",
+            "fewer than 500 feed securities; full S&P 500 membership has not been established",
         )?;
     }
     Ok(Membership {

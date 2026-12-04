@@ -284,7 +284,12 @@ fn sum_concepts(
     let mut sum = Decimal::ZERO;
     let mut found = false;
     for (concept, _) in concepts {
-        let amount = fact_value(taxonomy, concept, unit, annual, as_of, duration, accession)?;
+        let (amount, conflicted) =
+            fact_value(taxonomy, concept, unit, annual, as_of, duration, accession);
+        if conflicted {
+            return None;
+        }
+        let amount = amount?;
         sum = sum.checked_add(amount)?;
         found = true;
     }
@@ -302,7 +307,15 @@ fn select_concepts(
 ) -> (Option<Decimal>, Option<String>) {
     let mut values = Vec::new();
     for (concept, _) in concepts {
-        if let Some(value) = fact_value(taxonomy, concept, unit, annual, as_of, duration, accession)
+        let (value, conflicted) =
+            fact_value(taxonomy, concept, unit, annual, as_of, duration, accession);
+        if conflicted {
+            return (
+                None,
+                Some("SEC companyfacts concept has conflicting values for this period".into()),
+            );
+        }
+        if let Some(value) = value
             && !values.contains(&value)
         {
             values.push(value);
@@ -328,11 +341,18 @@ fn fact_value(
     as_of: &str,
     duration: bool,
     accession: Option<&str>,
-) -> Option<Decimal> {
-    let fact = taxonomy.get(concept)?;
-    let units = fact.get("units")?.as_object()?;
-    let rows = units.get(unit)?.as_array()?;
+) -> (Option<Decimal>, bool) {
+    let Some(fact) = taxonomy.get(concept) else {
+        return (None, false);
+    };
+    let Some(units) = fact.get("units").and_then(Value::as_object) else {
+        return (None, false);
+    };
+    let Some(rows) = units.get(unit).and_then(Value::as_array) else {
+        return (None, false);
+    };
     let mut selected: Option<(String, Decimal)> = None;
+    let mut selected_conflicted = false;
     for row in rows {
         if accession
             .is_some_and(|expected| row.get("accn").and_then(Value::as_str) != Some(expected))
@@ -377,17 +397,28 @@ fn fact_value(
         if !valid_period {
             continue;
         }
-        let Some(value) = decimal_value(row.get("val")?) else {
+        let Some(value) = row.get("val").and_then(decimal_value) else {
             continue;
         };
-        if selected
-            .as_ref()
-            .is_none_or(|(previous_filed, _)| filed > previous_filed.as_str())
-        {
-            selected = Some((filed.into(), value));
+        match selected.as_ref() {
+            None => selected = Some((filed.into(), value)),
+            Some((previous_filed, _)) if filed > previous_filed.as_str() => {
+                selected = Some((filed.into(), value));
+                selected_conflicted = false;
+            }
+            Some((previous_filed, previous_value)) if filed == previous_filed.as_str() => {
+                if value != *previous_value {
+                    selected_conflicted = true;
+                }
+            }
+            _ => {}
         }
     }
-    selected.map(|(_, value)| value)
+    if selected_conflicted {
+        (None, true)
+    } else {
+        (selected.map(|(_, value)| value), false)
+    }
 }
 
 fn period_days(start: &str, end: &str) -> Option<i32> {
