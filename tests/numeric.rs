@@ -43,6 +43,7 @@ fn fixture() -> TestResult {
         .iter()
         .find(|row| row.ticker == "FULL")
         .ok_or("FULL absent")?;
+    assert!(matches!(full.anchors.earnings_yield, Some(NumericValue::Amount(_))));
     close(
         full.normalized_operating_income
             .amount()
@@ -315,6 +316,14 @@ fn negative_earnings_and_missing_denominators_are_named_not_passes() -> TestResu
     assert!(matches!(
         full.anchors.pe_times_book,
         NumericValue::NotApplicable(_)
+    ));
+    assert!(matches!(
+        full.anchors.earnings_yield_spread,
+        NumericValue::NotApplicable(_)
+    ));
+    assert!(matches!(
+        full.anchors.earnings_yield,
+        Some(NumericValue::Amount(value)) if value < Decimal::ZERO
     ));
 
     let mut missing_cash = base.clone();
