@@ -43,7 +43,10 @@ fn fixture() -> TestResult {
         .iter()
         .find(|row| row.ticker == "FULL")
         .ok_or("FULL absent")?;
-    assert!(matches!(full.anchors.earnings_yield, Some(NumericValue::Amount(_))));
+    assert!(matches!(
+        full.anchors.earnings_yield,
+        Some(NumericValue::Amount(_))
+    ));
     close(
         full.normalized_operating_income
             .amount()
@@ -89,6 +92,287 @@ fn fixture() -> TestResult {
 #[test]
 fn fixture_matches_independent_no_growth_and_growth_oracles() -> TestResult {
     fixture()
+}
+
+#[test]
+fn reinvestment_median_is_bounded_after_the_median() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let issuer_id = snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = snapshot
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    for (index, annual) in issuer.annuals.iter_mut().rev().take(10).enumerate() {
+        let operating = match annual.fields.get("operatingIncome") {
+            Some(Observation::Value { amount, .. }) => *amount,
+            _ => return Err("operating income absent".into()),
+        };
+        let after_tax = operating
+            .checked_mul(
+                Decimal::ONE
+                    .checked_sub(policy.normalization.tax_rate)
+                    .ok_or("tax fraction")?,
+            )
+            .ok_or("after tax overflow")?;
+        let amount = after_tax
+            .checked_mul(Decimal::new(4, 1))
+            .ok_or("investment amount overflow")?;
+        let capex_provenance = match annual.fields.get("capitalExpenditure") {
+            Some(Observation::Value { provenance, .. }) => provenance.clone(),
+            _ => return Err("capex absent".into()),
+        };
+        let depreciation_provenance = match annual.fields.get("depreciationAndAmortization") {
+            Some(Observation::Value { provenance, .. }) => provenance.clone(),
+            _ => return Err("depreciation absent".into()),
+        };
+        let (capex, depreciation) = if index < 5 {
+            (Decimal::ZERO, amount)
+        } else {
+            (-amount, Decimal::ZERO)
+        };
+        annual.fields.insert(
+            "capitalExpenditure".into(),
+            Observation::Value {
+                amount: capex,
+                provenance: capex_provenance,
+            },
+        );
+        annual.fields.insert(
+            "depreciationAndAmortization".into(),
+            Observation::Value {
+                amount: depreciation,
+                provenance: depreciation_provenance,
+            },
+        );
+    }
+    let current = screen(&snapshot, &policy)?;
+    let current_row = current
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert_eq!(current_row.reinvestment_rate.amount(), Some(Decimal::ZERO));
+    let legacy = screener::numeric::screen_legacy(&snapshot, &policy)?;
+    let legacy_row = legacy
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("legacy FULL metrics absent")?;
+    assert_eq!(
+        legacy_row.reinvestment_rate.amount(),
+        Some(Decimal::new(2, 1))
+    );
+    Ok(())
+}
+
+#[test]
+fn disclosed_real_growth_is_uncapped_but_credit_remains_capped() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let issuer_id = snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = snapshot
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    let latest = issuer
+        .annuals
+        .last_mut()
+        .ok_or("latest fiscal year absent")?;
+    let (amount, provenance) = match latest.fields.get("revenue") {
+        Some(Observation::Value { amount, provenance }) => (*amount, provenance.clone()),
+        _ => return Err("latest revenue absent".into()),
+    };
+    latest.fields.insert(
+        "revenue".into(),
+        Observation::Value {
+            // This makes the decade endpoint ratio large enough that ratio^10
+            // overflows Decimal, while the actual annualized CAGR is representable.
+            amount: amount
+                .checked_mul(Decimal::from(1024))
+                .ok_or("revenue scale overflow")?,
+            provenance,
+        },
+    );
+    let rows = screen(&snapshot, &policy)?;
+    let full = rows
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    let five_year = full
+        .real_growth_five_year
+        .amount()
+        .ok_or("five-year growth missing")?;
+    let ten_year = full
+        .real_growth_ten_year
+        .amount()
+        .ok_or("ten-year growth missing")?;
+    let cap = policy.valuation.growth_cap;
+    assert!(five_year > cap && ten_year > cap);
+    assert_eq!(full.credited_growth_rate.amount(), Some(cap));
+    let legacy = screener::numeric::screen_legacy(&snapshot, &policy)?;
+    let legacy_full = legacy
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("legacy FULL metrics absent")?;
+    assert_eq!(legacy_full.real_growth_five_year.amount(), Some(cap));
+    Ok(())
+}
+
+#[test]
+fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let rows =
+        screener::numeric::screen_with_policy_hash(&snapshot, &policy, "effective-policy-hash")?;
+    let full = rows
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert!(full.derivations.iter().all(|item| {
+        item.source_paths
+            .iter()
+            .any(|path| path == "/policy/effective-policy-hash")
+    }));
+    let sector_derivation = full
+        .derivations
+        .iter()
+        .find(|item| item.output == "sector_value")
+        .ok_or("sector derivation absent")?;
+    assert!(
+        sector_derivation
+            .source_paths
+            .iter()
+            .any(|path| path == "/macro_series/CPIAUCSL")
+    );
+    assert!(
+        sector_derivation
+            .formula
+            .contains("restated to current dollars")
+    );
+    let legacy = screener::numeric::screen_legacy(&snapshot, &policy)?;
+    let legacy_full = legacy
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("legacy FULL metrics absent")?;
+    assert!(legacy_full.derivations.iter().all(|item| {
+        item.source_paths
+            .iter()
+            .any(|path| path == &format!("/policy/{}", snapshot.policy_hash))
+    }));
+    let legacy_sector_derivation = legacy_full
+        .derivations
+        .iter()
+        .find(|item| item.output == "sector_value")
+        .ok_or("legacy sector derivation absent")?;
+    assert!(
+        !legacy_sector_derivation
+            .source_paths
+            .iter()
+            .any(|path| path == "/macro_series/CPIAUCSL")
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_older_period_does_not_invalidate_current_window_value() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let issuer_id = snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = snapshot
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    issuer
+        .annuals
+        .first_mut()
+        .ok_or("oldest annual absent")?
+        .fiscal_year = 2010;
+    let rows = screen(&snapshot, &policy)?;
+    let full = rows
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert!(matches!(
+        full.no_growth.value_per_share,
+        NumericValue::Amount(_)
+    ));
+    assert!(matches!(
+        full.real_growth_ten_year,
+        NumericValue::Missing(_)
+    ));
+    assert!(matches!(
+        full.growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    Ok(())
 }
 
 #[test]
@@ -780,7 +1064,7 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
         ));
         assert!(matches!(
             full.anchors.cycle_average_pe,
-            NumericValue::NotApplicable(_)
+            NumericValue::Missing(_)
         ));
         let legacy_metrics = screener::numeric::screen_legacy(&snapshot, &policy)?;
         let legacy_full = legacy_metrics
@@ -905,7 +1189,7 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
     ));
     assert!(matches!(
         full.anchors.cycle_average_pe,
-        NumericValue::NotApplicable(_)
+        NumericValue::Missing(_)
     ));
     let run = decision::build_run(
         &sha256(&bytes),

@@ -165,12 +165,22 @@ pub fn screen_with_policy_hash(
     policy: &Policy,
     effective_policy_hash: &str,
 ) -> Result<Vec<Metrics>> {
-    screen_with_semantics(snapshot, policy, NumericSemantics::Current, effective_policy_hash)
+    screen_with_semantics(
+        snapshot,
+        policy,
+        NumericSemantics::Current,
+        effective_policy_hash,
+    )
 }
 
 /// Recomputes archived 0.2.0/0.2.1 runs with their published numeric behavior.
 pub fn screen_legacy(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<Metrics>> {
-    screen_with_semantics(snapshot, policy, NumericSemantics::Legacy, &snapshot.policy_hash)
+    screen_with_semantics(
+        snapshot,
+        policy,
+        NumericSemantics::Legacy,
+        &snapshot.policy_hash,
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -206,7 +216,14 @@ fn screen_with_semantics(
                 security.ticker
             )));
         };
-        let row = match screen_one(issuer, security, snapshot, policy, semantics, effective_policy_hash) {
+        let row = match screen_one(
+            issuer,
+            security,
+            snapshot,
+            policy,
+            semantics,
+            effective_policy_hash,
+        ) {
             Ok(row) => row,
             Err(error) => failed_metrics(security, &error.to_string()),
         };
@@ -261,16 +278,22 @@ fn numeric_state(value: &NumericValue) -> &str {
     }
 }
 
-fn annual_history_comparable(issuer: &Issuer) -> bool {
+fn annual_window_comparable(issuer: &Issuer, window: usize) -> bool {
     if issuer.annuals.len() > MAX_YEARS {
         return false;
     }
-    let Some(first) = issuer.annuals.first() else {
+    if window == 0 || issuer.annuals.len() < window {
+        return false;
+    }
+    let Some(start) = issuer.annuals.len().checked_sub(window) else {
         return false;
     };
-    if issuer
-        .annuals
-        .iter()
+    let Some(first) = issuer.annuals.get(start) else {
+        return false;
+    };
+    let records = issuer.annuals.iter().skip(start).take(window);
+    if records
+        .clone()
         .any(|annual| annual.currency != first.currency)
     {
         return false;
@@ -278,7 +301,7 @@ fn annual_history_comparable(issuer: &Issuer) -> bool {
     let Ok(format) = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]") else {
         return false;
     };
-    for pair in issuer.annuals.windows(2) {
+    for pair in records.collect::<Vec<_>>().windows(2) {
         let Some(earlier) = pair.first() else {
             return false;
         };
@@ -304,6 +327,17 @@ fn annual_history_comparable(issuer: &Issuer) -> bool {
     true
 }
 
+fn annual_window_usd(issuer: &Issuer, window: usize) -> bool {
+    window > 0
+        && issuer.annuals.len() >= window
+        && issuer
+            .annuals
+            .iter()
+            .rev()
+            .take(window)
+            .all(|annual| annual.currency == "USD")
+}
+
 fn screen_one(
     issuer: &Issuer,
     security: &Security,
@@ -314,6 +348,7 @@ fn screen_one(
 ) -> Result<Metrics> {
     let legacy = semantics == NumericSemantics::Legacy;
     let years = issuer.annuals.len();
+    let normalization_years = policy.data.target_annual_years.min(years);
     let mut gaps = Vec::new();
     let class_count = snapshot
         .securities
@@ -326,7 +361,11 @@ fn screen_one(
     let sector_classified = policy
         .sector_group(&issuer.id, issuer.industry.as_deref())
         .is_some_and(|group| group != "standard");
-    let valuation_currency_supported = issuer.has_supported_usd_annual_currency();
+    let valuation_currency_supported = if legacy {
+        issuer.has_supported_usd_annual_currency()
+    } else {
+        annual_window_usd(issuer, normalization_years)
+    };
     let unsupported_currency = !valuation_currency_supported;
     let valuation_price = if legacy {
         security.price.amount()
@@ -358,7 +397,12 @@ fn screen_one(
     {
         gaps.push("post-fiscal split requires a verified share-count basis override".into());
     }
-    let comparable = annual_history_comparable(issuer) && !unsupported_currency;
+    let periods_comparable = if legacy {
+        annual_window_comparable(issuer, years)
+    } else {
+        annual_window_comparable(issuer, normalization_years)
+    };
+    let comparable = periods_comparable && !unsupported_currency;
     if !comparable {
         gaps.push("annual periods are nonconsecutive, irregular, or mixed currency; no FX normalization is available".into());
     }
@@ -374,7 +418,6 @@ fn screen_one(
     let mut missing_capex_evidence = false;
     let mut worst_margin_year: Option<(i32, Decimal)> = None;
     let mut missing_core = !comparable;
-    let normalization_years = policy.data.target_annual_years.min(years);
     for annual in issuer.annuals.iter().rev().take(normalization_years).rev() {
         let revenue = field(annual, "revenue");
         let operating = field(annual, "operatingIncome");
@@ -394,7 +437,9 @@ fn screen_one(
         if income.is_some_and(|value| value < Decimal::ZERO) {
             loss_years = loss_years.saturating_add(1);
         }
-        if income.is_none() { missing_loss_evidence = true; }
+        if income.is_none() {
+            missing_loss_evidence = true;
+        }
         if let (Some(op), Some(equity), Some(debt), Some(cash), Some(short_term)) = (
             operating,
             field(annual, "totalStockholdersEquity"),
@@ -420,6 +465,8 @@ fn screen_one(
                 {
                     low_return_years = low_return_years.saturating_add(1);
                 }
+            } else if !legacy {
+                missing_roic_evidence = true;
             }
         } else {
             missing_roic_evidence = true;
@@ -429,7 +476,7 @@ fn screen_one(
             field(annual, "depreciationAndAmortization"),
         ) {
             let spend = decimal_abs(capex)?;
-            if depreciation > Decimal::ZERO
+            if depreciation >= Decimal::ZERO
                 && spend
                     > mul(
                         depreciation,
@@ -438,6 +485,8 @@ fn screen_one(
                     )?
             {
                 high_capex_years = high_capex_years.saturating_add(1);
+            } else if depreciation < Decimal::ZERO && !legacy {
+                missing_capex_evidence = true;
             }
         } else {
             missing_capex_evidence = true;
@@ -499,7 +548,11 @@ fn screen_one(
                 true,
             )
         } else {
-            sector::calculate(issuer, latest, security, snapshot, policy)?
+            if legacy {
+                sector::calculate(issuer, latest, security, snapshot, policy)?
+            } else {
+                sector::calculate_current(issuer, latest, security, snapshot, policy)?
+            }
         };
     let sector_lens = match sector_value.amount() {
         Some(value) => lens_from_value(
@@ -514,7 +567,15 @@ fn screen_one(
     if missing_core && !simple_sector_value {
         gaps.push("missing revenue or operating income".into());
     }
-    let anchors = anchors(issuer, latest, security, valuation_price, snapshot, policy, semantics)?;
+    let anchors = anchors(
+        issuer,
+        latest,
+        security,
+        valuation_price,
+        snapshot,
+        policy,
+        semantics,
+    )?;
     let mut flags = Vec::new();
     if low_return_years >= policy.quality.low_return_years {
         flags.push("return on capital below discount rate in threshold number of years".into());
@@ -537,11 +598,24 @@ fn screen_one(
     if high_capex_years >= policy.quality.high_capex_years {
         flags.push("capital spending materially exceeds depreciation".into());
     }
-    if !legacy && missing_loss_evidence { flags.push("loss history incomplete; missing annual net income".into()); }
-    if !legacy && missing_roic_evidence { flags.push("return on capital history incomplete; required annual inputs unavailable".into()); }
-    if !legacy && missing_capex_evidence { flags.push("capital spending history incomplete; capex or depreciation unavailable".into()); }
+    if !legacy && missing_loss_evidence {
+        flags.push("loss history incomplete; missing annual net income".into());
+    }
+    if !legacy && missing_roic_evidence {
+        flags.push(
+            "return on capital history incomplete; required annual inputs unavailable".into(),
+        );
+    }
+    if !legacy && missing_capex_evidence {
+        flags.push("capital spending history incomplete; capex or depreciation unavailable".into());
+    }
     let mut goodwill_flagged = false;
-    for annual in &issuer.annuals {
+    let goodwill_window = if legacy {
+        issuer.annuals.len()
+    } else {
+        normalization_years
+    };
+    for annual in issuer.annuals.iter().rev().take(goodwill_window) {
         if let (Some(charge), Some(equity)) = (
             field(annual, "goodwillImpairment"),
             field(annual, "totalStockholdersEquity"),
@@ -558,15 +632,30 @@ fn screen_one(
     }
     if goodwill_flagged {
         flags.push("goodwill impairment exceeds policy fraction of equity".into());
-    } else if (!legacy && issuer
-        .annuals
-        .iter()
-        .any(|annual| field(annual, "goodwillImpairment").is_none()))
-        || (legacy && issuer.annuals.iter().all(|annual| field(annual, "goodwillImpairment").is_none()))
+    } else if (!legacy
+        && issuer
+            .annuals
+            .iter()
+            .rev()
+            .take(goodwill_window)
+            .any(|annual| field(annual, "goodwillImpairment").is_none()))
+        || (legacy
+            && issuer
+                .annuals
+                .iter()
+                .all(|annual| field(annual, "goodwillImpairment").is_none()))
     {
-        flags.push(if legacy { "goodwill impairment history unavailable" } else { "goodwill impairment history incomplete" }.into());
+        flags.push(
+            if legacy {
+                "goodwill impairment history unavailable"
+            } else {
+                "goodwill impairment history incomplete"
+            }
+            .into(),
+        );
     }
-    if let Some((year, decline)) = worst_real_revenue_decline(issuer, snapshot, policy)? {
+    if let Some((year, decline)) = worst_real_revenue_decline(issuer, snapshot, policy, semantics)?
+    {
         if decline > policy.quality.revenue_decline {
             flags.push(format!(
                 "real revenue declined over policy threshold in {year}"
@@ -583,12 +672,20 @@ fn screen_one(
     if restatement {
         flags.push("amended annual filing or non-reliance notice within policy window".into());
     }
-    let dilution_years = if legacy { 5 } else { policy.quality.dilution_years };
-    match split_adjusted_dilution(issuer, security, &snapshot.as_of, dilution_years)? {
-        Some(rate) if rate > policy.quality.dilution_rate => {
-            flags.push(format!("diluted share count increased above policy rate over {} years", policy.quality.dilution_years))
-        }
-        None => flags.push(format!("{}-year split-adjusted diluted share growth unavailable", policy.quality.dilution_years)),
+    let dilution_years = if legacy {
+        5
+    } else {
+        policy.quality.dilution_years
+    };
+    match split_adjusted_dilution(issuer, security, &snapshot.as_of, dilution_years, legacy)? {
+        Some(rate) if rate > policy.quality.dilution_rate => flags.push(format!(
+            "diluted share count increased above policy rate over {} years",
+            policy.quality.dilution_years
+        )),
+        None => flags.push(format!(
+            "{}-year split-adjusted diluted share growth unavailable",
+            policy.quality.dilution_years
+        )),
         _ => {}
     }
     if let NumericValue::Amount(value) = anchors.cycle_average_pe
@@ -708,14 +805,16 @@ fn screen_one(
         net_debt_to_operating_income_before_depreciation: net_debt,
         worst_year,
         worst_margin_year: worst_year,
-        worst_revenue_decline_year: worst_real_revenue_decline(issuer, snapshot, policy)?
-            .map(|entry| entry.0),
+        worst_revenue_decline_year: worst_real_revenue_decline(
+            issuer, snapshot, policy, semantics,
+        )?
+        .map(|entry| entry.0),
         revenue_history,
         real_growth_five_year,
         real_growth_ten_year,
         credited_growth_rate,
         reinvestment_rate,
-        derivations: derivations(issuer, security, snapshot, policy, effective_policy_hash),
+        derivations: derivations(issuer, security, policy, effective_policy_hash, semantics),
     })
 }
 
@@ -732,25 +831,34 @@ struct DerivationSpec<'a> {
 fn derivations(
     issuer: &Issuer,
     security: &Security,
-    snapshot: &Snapshot,
     policy: &Policy,
     effective_policy_hash: &str,
+    semantics: NumericSemantics,
 ) -> Vec<MetricDerivation> {
+    let sector_formula = if semantics == NumericSemantics::Legacy {
+        "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: reported FFO less maintenance allowance, divided by equity discount and diluted shares"
+    } else {
+        "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: real normalized FFO (historical flows restated to current dollars), less maintenance allowance, divided by equity discount and diluted shares"
+    };
+    let sector_macro = if semantics == NumericSemantics::Legacy {
+        Vec::new()
+    } else {
+        vec![policy.data.cpi_series.as_str()]
+    };
     [
         DerivationSpec { output:"normalized_operating_income", formula:"mean(operatingIncome / revenue over last policy target_annual_years) * latest revenue", annual_fields:&["revenue","operatingIncome"], macro_series:&[], unit:"issuer currency amount", include_security:false, include_filings:false },
         DerivationSpec { output:"no_growth_value", formula:"(normalized operating income * (1 - tax rate) / operating discount rate + cash + short-term investments - total debt - finance leases outside debt - preferred equity - minority interests) / split-adjusted diluted shares", annual_fields:&["revenue","operatingIncome","cashAndCashEquivalents","shortTermInvestments","totalDebt","financeLeasesOutsideDebt","capitalLeaseObligations","preferredStock","minorityInterest","weightedAverageShsOutDil"], macro_series:&[], unit:"issuer currency per share", include_security:true, include_filings:false },
         DerivationSpec { output:"growth_value", formula:"discounted after-tax operating income cash flows using min(5y,10y) real revenue CAGR and bounded median 10y reinvestment; add discounted no-growth terminal value; apply equity bridge and shares", annual_fields:&["revenue","operatingIncome","capitalExpenditure","acquisitionsNet","depreciationAndAmortization","cashAndCashEquivalents","shortTermInvestments","totalDebt","financeLeasesOutsideDebt","capitalLeaseObligations","preferredStock","minorityInterest","weightedAverageShsOutDil"], macro_series:&["CPIAUCSL"], unit:"issuer currency per share", include_security:true, include_filings:false },
-        DerivationSpec { output:"sector_value", formula:"bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: reported FFO less maintenance allowance, divided by equity discount and diluted shares", annual_fields:&["netIncome","totalStockholdersEquity","intangibleAssets","goodwill","weightedAverageShsOutDil","fundsFromOperations","realEstateDepreciationAndAmortization","gainOnSaleOfRealEstate","lossOnSaleOfRealEstate"], macro_series:&[], unit:"issuer currency per share", include_security:true, include_filings:false },
+        DerivationSpec { output:"sector_value", formula:sector_formula, annual_fields:&["netIncome","totalStockholdersEquity","intangibleAssets","goodwill","weightedAverageShsOutDil","fundsFromOperations","realEstateDepreciationAndAmortization","gainOnSaleOfRealEstate","lossOnSaleOfRealEstate"], macro_series:&sector_macro, unit:"issuer currency per share", include_security:true, include_filings:false },
         DerivationSpec { output:"anchors", formula:"real cycle-average P/E; P/E times P/B; EPS yield minus latest IG yield; price/tangible book; NCAV per share; RoTE", annual_fields:&["netIncome","weightedAverageShsOutDil","totalStockholdersEquity","goodwill","intangibleAssets","totalCurrentAssets","totalLiabilities"], macro_series:&["CPIAUCSL","BAMLC0A0CMEY"], unit:"output-specific ratios or issuer currency per share", include_security:true, include_filings:false },
         DerivationSpec { output:"quality_flags_and_stress", formula:"policy thresholds over after-tax ROIC (reported cash and short-term investments treated as surplus cash), losses, real revenue changes, split-adjusted share CAGR, filing events, goodwill impairment/equity, capex/depreciation, interest coverage, net debt/EBITDA and worst years", annual_fields:&["revenue","operatingIncome","netIncome","weightedAverageShsOutDil","interestExpense","totalStockholdersEquity","totalDebt","cashAndCashEquivalents","shortTermInvestments","goodwillImpairment","capitalExpenditure","depreciationAndAmortization"], macro_series:&["CPIAUCSL"], unit:"output-specific ratios, counts and fiscal years", include_security:true, include_filings:true },
         DerivationSpec { output:"trigger_shock_and_research_band", formula:"value * certainty-tier or provisional cap; shocked value = value * (1 - shock); research price = trigger * research band; remaining cushion = (shocked value - current price) / shocked value", annual_fields:&[], macro_series:&[], unit:"issuer currency per share", include_security:true, include_filings:false },
-    ].into_iter().map(|spec|derive_one(issuer,security,snapshot,effective_policy_hash,spec)).collect()
+    ].into_iter().map(|spec|derive_one(issuer,security,effective_policy_hash,spec)).collect()
 }
 
 fn derive_one(
     issuer: &Issuer,
     security: &Security,
-    snapshot: &Snapshot,
     effective_policy_hash: &str,
     spec: DerivationSpec<'_>,
 ) -> MetricDerivation {
@@ -795,8 +903,14 @@ fn worst_real_revenue_decline(
     issuer: &Issuer,
     snapshot: &Snapshot,
     policy: &Policy,
+    semantics: NumericSemantics,
 ) -> Result<Option<(i32, Decimal)>> {
-    if !annual_history_comparable(issuer) {
+    let comparable = if semantics == NumericSemantics::Legacy {
+        annual_window_comparable(issuer, issuer.annuals.len())
+    } else {
+        annual_window_comparable(issuer, 11)
+    };
+    if !comparable {
         return Ok(None);
     }
     let Some(current_cpi) = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
@@ -886,7 +1000,12 @@ fn revenue_history(
     Ok(output)
 }
 
-fn revenue_growth(history: &[RevenuePoint], years: u32, policy: &Policy, semantics: NumericSemantics) -> Result<NumericValue> {
+fn revenue_growth(
+    history: &[RevenuePoint],
+    years: u32,
+    policy: &Policy,
+    semantics: NumericSemantics,
+) -> Result<NumericValue> {
     let offset = usize::try_from(years).map_err(|_| Error::Limit("CAGR period".into()))?;
     if history.len() <= offset {
         return Ok(NumericValue::Missing(format!(
@@ -894,14 +1013,23 @@ fn revenue_growth(history: &[RevenuePoint], years: u32, policy: &Policy, semanti
             years.saturating_add(1)
         )));
     }
-    let end = history.last().and_then(|point| point.real.amount());
+    let end_point = history.last();
+    let end = end_point.and_then(|point| point.real.amount());
     let start_index = history
         .len()
         .checked_sub(offset.saturating_add(1))
         .ok_or_else(|| Error::Integrity("CAGR start index".into()))?;
-    let start = history
-        .get(start_index)
-        .and_then(|point| point.real.amount());
+    let start_point = history.get(start_index);
+    let start = start_point.and_then(|point| point.real.amount());
+    if semantics == NumericSemantics::Current
+        && start_point.zip(end_point).is_none_or(|(start, end)| {
+            end.fiscal_year.checked_sub(start.fiscal_year) != i32::try_from(years).ok()
+        })
+    {
+        return Ok(NumericValue::Missing(
+            "real revenue CAGR endpoints are not continuous fiscal years".into(),
+        ));
+    }
     match (start, end) {
         (Some(start), Some(end)) if start > Decimal::ZERO && end > Decimal::ZERO => {
             let rate = if semantics == NumericSemantics::Legacy {
@@ -917,7 +1045,11 @@ fn revenue_growth(history: &[RevenuePoint], years: u32, policy: &Policy, semanti
     }
 }
 
-fn median_reinvestment(issuer: &Issuer, policy: &Policy, semantics: NumericSemantics) -> Result<NumericValue> {
+fn median_reinvestment(
+    issuer: &Issuer,
+    policy: &Policy,
+    semantics: NumericSemantics,
+) -> Result<NumericValue> {
     let legacy = semantics == NumericSemantics::Legacy;
     let mut values = Vec::new();
     for annual in issuer.annuals.iter().rev().take(10) {
@@ -956,7 +1088,12 @@ fn median_reinvestment(issuer: &Issuer, policy: &Policy, semantics: NumericSeman
             "reinvestment",
         )?;
         let rate = div(investment, after, "reinvestment rate")?;
-        values.push(if legacy { rate.max(policy.valuation.reinvestment_min).min(policy.valuation.reinvestment_max) } else { rate });
+        values.push(if legacy {
+            rate.max(policy.valuation.reinvestment_min)
+                .min(policy.valuation.reinvestment_max)
+        } else {
+            rate
+        });
     }
     if values.len() != 10 {
         return Ok(NumericValue::Missing(
@@ -977,28 +1114,50 @@ fn median_reinvestment(issuer: &Issuer, policy: &Policy, semantics: NumericSeman
         Decimal::TWO,
         "median",
     )?;
-    Ok(NumericValue::Amount(if legacy { median } else { median.max(policy.valuation.reinvestment_min).min(policy.valuation.reinvestment_max) }))
+    Ok(NumericValue::Amount(if legacy {
+        median
+    } else {
+        median
+            .max(policy.valuation.reinvestment_min)
+            .min(policy.valuation.reinvestment_max)
+    }))
 }
 
 fn has_recent_restatement(issuer: &Issuer, as_of: &str, years: u32) -> bool {
-    let Ok(as_of_date) = time::Date::parse(as_of, &time::format_description::well_known::Iso8601::DEFAULT) else {
+    let Ok(as_of_date) = time::Date::parse(
+        as_of,
+        &time::format_description::well_known::Iso8601::DEFAULT,
+    ) else {
         return false;
     };
-    let Ok(years) = i32::try_from(years) else { return false; };
-    let Some(cutoff_year) = as_of_date.year().checked_sub(years) else { return false; };
+    let Ok(years) = i32::try_from(years) else {
+        return false;
+    };
+    let Some(cutoff_year) = as_of_date.year().checked_sub(years) else {
+        return false;
+    };
     let cutoff = time::Date::from_calendar_date(cutoff_year, as_of_date.month(), as_of_date.day())
         .or_else(|_| time::Date::from_calendar_date(cutoff_year, as_of_date.month(), 28));
-    let Ok(cutoff) = cutoff else { return false; };
+    let Ok(cutoff) = cutoff else {
+        return false;
+    };
     issuer.filings.iter().any(|filing| {
         (filing.amended_annual || filing.non_reliance)
-            && time::Date::parse(&filing.filing_date, &time::format_description::well_known::Iso8601::DEFAULT)
-                .is_ok_and(|filed| filed >= cutoff && filed <= as_of_date)
+            && time::Date::parse(
+                &filing.filing_date,
+                &time::format_description::well_known::Iso8601::DEFAULT,
+            )
+            .is_ok_and(|filed| filed >= cutoff && filed <= as_of_date)
     })
 }
 
 fn has_recent_restatement_legacy(issuer: &Issuer, as_of: &str, years: u32) -> bool {
-    let Some((as_of_year, _)) = year_month(as_of) else { return false; };
-    let Some(limit) = i32::try_from(years).ok() else { return false; };
+    let Some((as_of_year, _)) = year_month(as_of) else {
+        return false;
+    };
+    let Some(limit) = i32::try_from(years).ok() else {
+        return false;
+    };
     issuer.filings.iter().any(|filing| {
         (filing.amended_annual || filing.non_reliance)
             && year_month(&filing.filing_date).is_some_and(|(filed_year, _)| {
@@ -1012,12 +1171,20 @@ fn split_adjusted_dilution(
     security: &Security,
     as_of: &str,
     years: u32,
+    legacy: bool,
 ) -> Result<Option<Decimal>> {
-    if !annual_history_comparable(issuer) {
+    let Some(end_offset) = usize::try_from(years).ok() else {
+        return Ok(None);
+    };
+    let comparable_window = if legacy {
+        issuer.annuals.len()
+    } else {
+        end_offset.saturating_add(1)
+    };
+    if !annual_window_comparable(issuer, comparable_window) {
         return Ok(None);
     }
     let length = issuer.annuals.len();
-    let Some(end_offset) = usize::try_from(years).ok() else { return Ok(None); };
     if length <= end_offset {
         return Ok(None);
     }
@@ -1052,7 +1219,7 @@ fn split_adjusted_dilution(
     let Some(end_shares) = adjusted_shares(end, security, as_of)? else {
         return Ok(None);
     };
-    cagr(start_shares, end_shares, years, Decimal.ONE).map(Some)
+    cagr(start_shares, end_shares, years, Decimal::ONE).map(Some)
 }
 
 // Fiscal year and current revenue are restated with a 12-month moving mean of
@@ -1183,8 +1350,53 @@ fn cagr(start: Decimal, end: Decimal, years: u32, cap: Decimal) -> Result<Decima
 
 fn cagr_unbounded(start: Decimal, end: Decimal, years: u32) -> Result<Decimal> {
     let ratio = div(end, start, "CAGR ratio")?;
-    let cap = sub(ratio, Decimal::ONE, "CAGR upper bound")?.max(Decimal::ZERO);
-    cagr(start, end, years, cap)
+    if years == 0 {
+        return Err(Error::Invalid("CAGR period must be positive".into()));
+    }
+    let (mut low, mut high) = if ratio >= Decimal::ONE {
+        let mut high = Decimal::TWO;
+        let mut bounded = false;
+        for _ in 0..128 {
+            if powi(high, years).is_none_or(|power| power >= ratio) {
+                bounded = true;
+                break;
+            }
+            high = mul(high, Decimal::TWO, "CAGR root bound")?;
+        }
+        if !bounded {
+            return Err(Error::Invalid("CAGR root bound overflow".into()));
+        }
+        (Decimal::ONE, high)
+    } else {
+        (Decimal::ZERO, Decimal::ONE)
+    };
+    for _ in 0..128 {
+        let middle = div(
+            add(low, high, "CAGR root midpoint")?,
+            Decimal::TWO,
+            "CAGR root midpoint",
+        )?;
+        if middle == low || middle == high {
+            break;
+        }
+        if powi(middle, years).is_none_or(|power| power > ratio) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+        if sub(high, low, "CAGR root convergence")?.abs() <= Decimal::new(1, 24) {
+            break;
+        }
+    }
+    sub(
+        div(
+            add(low, high, "CAGR root result")?,
+            Decimal::TWO,
+            "CAGR root result",
+        )?,
+        Decimal::ONE,
+        "CAGR",
+    )
 }
 
 fn growth_lens(
@@ -1199,13 +1411,14 @@ fn growth_lens(
     let legacy = semantics == NumericSemantics::Legacy;
     let valuation_price = if legacy {
         security.price.amount()
-    } else if issuer.has_supported_usd_annual_currency() {
+    } else if annual_window_usd(issuer, 11) {
         security.usd_price_per_share()
     } else {
         None
     };
-    if !annual_history_comparable(issuer)
-        || (!legacy && !issuer.has_supported_usd_annual_currency())
+    let growth_window = if legacy { issuer.annuals.len() } else { 11 };
+    if !annual_window_comparable(issuer, growth_window)
+        || (!legacy && !annual_window_usd(issuer, 11))
     {
         return Ok(missing_lens("annual periods are noncomparable"));
     }
@@ -1217,10 +1430,11 @@ fn growth_lens(
         return Ok(missing_lens("current CPI window unavailable"));
     };
     let mut real = Vec::new();
-    real.try_reserve(issuer.annuals.len())
+    real.try_reserve(growth_window)
         .map_err(|_| Error::Limit("real revenue allocation".into()))?;
     let mut previous_fiscal_year = None;
-    for annual in &issuer.annuals {
+    let start = issuer.annuals.len().saturating_sub(growth_window);
+    for annual in issuer.annuals.iter().skip(start).take(growth_window) {
         if previous_fiscal_year
             .is_some_and(|year: i32| annual.fiscal_year.checked_sub(year) != Some(1))
         {
@@ -1276,8 +1490,11 @@ fn growth_lens(
     // Keep the observed historical CAGRs intact; only the credited growth rate
     // is bounded by policy after selecting the lower of the two periods.
     let cagr_value = |start, years| {
-        if legacy { cagr(start, final_real, years, policy.valuation.growth_cap) }
-        else { cagr_unbounded(start, final_real, years) }
+        if legacy {
+            cagr(start, final_real, years, policy.valuation.growth_cap)
+        } else {
+            cagr_unbounded(start, final_real, years)
+        }
     };
     let rate = cagr_value(start5, 5)?
         .min(cagr_value(start10, 10)?)
@@ -1310,20 +1527,26 @@ fn growth_lens(
         // FMP reports capital expenditure as signed cash flow (usually negative);
         // acquisitionsNet remains signed so disposal proceeds offset spending.
         let reinvestment = div(
-                sub(
-                    add(
-                        decimal_abs(capex)?,
-                        negate(acquisitions)
-                            .ok_or_else(|| Error::Invalid("acquisition sign overflow".into()))?,
-                        "reinvestment",
-                    )?,
-                    depreciation,
+            sub(
+                add(
+                    decimal_abs(capex)?,
+                    negate(acquisitions)
+                        .ok_or_else(|| Error::Invalid("acquisition sign overflow".into()))?,
                     "reinvestment",
                 )?,
-                after,
-                "reinvestment rate",
-            )?;
-        rates.push(if legacy { reinvestment.max(policy.valuation.reinvestment_min).min(policy.valuation.reinvestment_max) } else { reinvestment });
+                depreciation,
+                "reinvestment",
+            )?,
+            after,
+            "reinvestment rate",
+        )?;
+        rates.push(if legacy {
+            reinvestment
+                .max(policy.valuation.reinvestment_min)
+                .min(policy.valuation.reinvestment_max)
+        } else {
+            reinvestment
+        });
     }
     if rates.len() != 10 {
         return Ok(missing_lens("ten reinvestment years unavailable"));
@@ -1342,7 +1565,13 @@ fn growth_lens(
         Decimal::TWO,
         "median",
     )?;
-    let median = if legacy { median } else { median.max(policy.valuation.reinvestment_min).min(policy.valuation.reinvestment_max) };
+    let median = if legacy {
+        median
+    } else {
+        median
+            .max(policy.valuation.reinvestment_min)
+            .min(policy.valuation.reinvestment_max)
+    };
     let Some(base) = amount(normalized) else {
         return Ok(missing_lens("normalized operating income unavailable"));
     };
@@ -1662,7 +1891,7 @@ fn anchors(
             .ok()
             .flatten()
     });
-    let avg_income = average_real_net_income(issuer, snapshot, policy)?;
+    let avg_income = average_real_net_income(issuer, snapshot, policy, legacy)?;
     let cycle_average_pe = match (price, shares, avg_income) {
         (Some(price), Some(shares), Some(income)) if income > Decimal::ZERO => {
             NumericValue::Amount(div(
@@ -1671,8 +1900,12 @@ fn anchors(
                 "cycle P/E",
             )?)
         }
-        (_, _, Some(income)) if !legacy && income <= Decimal::ZERO => NumericValue::NotApplicable("average earnings are zero or negative".into()),
-        (None, _, _) | (_, None, _) | (_, _, None) if !legacy => NumericValue::Missing("price, diluted shares, or average earnings unavailable".into()),
+        (_, _, Some(income)) if !legacy && income <= Decimal::ZERO => {
+            NumericValue::NotApplicable("average earnings are zero or negative".into())
+        }
+        (None, _, _) | (_, None, _) | (_, _, None) if !legacy => {
+            NumericValue::Missing("price, diluted shares, or average earnings unavailable".into())
+        }
         _ => no(),
     };
     let pe_times_book = match (
@@ -1688,10 +1921,18 @@ fn anchors(
             let pb = div(price, div(book, shares, "book per share")?, "P/B")?;
             NumericValue::Amount(mul(pe, pb, "P/E times P/B")?)
         }
-        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => NumericValue::NotApplicable("earnings or book value are zero or negative".into()),
-        (_, _, _, Some(book)) if !legacy && book <= Decimal::ZERO => NumericValue::NotApplicable("earnings or book value are zero or negative".into()),
-        (_, _, None, _) | (_, _, _, None) if !legacy => NumericValue::Missing("earnings or book value unavailable".into()),
-        (None, _, _, _) | (_, None, _, _) if !legacy => NumericValue::Missing("price or diluted shares unavailable".into()),
+        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => {
+            NumericValue::NotApplicable("earnings or book value are zero or negative".into())
+        }
+        (_, _, _, Some(book)) if !legacy && book <= Decimal::ZERO => {
+            NumericValue::NotApplicable("earnings or book value are zero or negative".into())
+        }
+        (_, _, None, _) | (_, _, _, None) if !legacy => {
+            NumericValue::Missing("earnings or book value unavailable".into())
+        }
+        (None, _, _, _) | (_, None, _, _) if !legacy => {
+            NumericValue::Missing("price or diluted shares unavailable".into())
+        }
         _ => no(),
     };
     let yield_spread = match (
@@ -1709,24 +1950,36 @@ fn anchors(
                 "earnings yield spread",
             )?)
         }
-        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => NumericValue::NotApplicable("earnings are zero or negative".into()),
-        (_, _, None, _) | (_, _, _, None) if !legacy => NumericValue::Missing("earnings or investment-grade yield unavailable".into()),
-        _ => NumericValue::Missing("positive earnings, price, or investment-grade yield unavailable".into()),
+        (_, _, Some(earnings), _) if !legacy && earnings <= Decimal::ZERO => {
+            NumericValue::NotApplicable("earnings are zero or negative".into())
+        }
+        (_, _, None, _) | (_, _, _, None) if !legacy => {
+            NumericValue::Missing("earnings or investment-grade yield unavailable".into())
+        }
+        _ => NumericValue::Missing(
+            "positive earnings, price, or investment-grade yield unavailable".into(),
+        ),
     };
     let signed_earnings_yield = if legacy {
         None
     } else {
-        Some(match (
-            price,
-            shares,
-            latest.and_then(|year| field(year, "netIncome")),
-        ) {
-            (Some(price), Some(shares), Some(earnings)) if price > Decimal::ZERO => {
-                NumericValue::Amount(div(div(earnings, shares, "EPS")?, price, "earnings yield")?)
-            }
-            (_, _, None) => NumericValue::Missing("net income unavailable".into()),
-            _ => NumericValue::Missing("positive price or diluted shares unavailable".into()),
-        })
+        Some(
+            match (
+                price,
+                shares,
+                latest.and_then(|year| field(year, "netIncome")),
+            ) {
+                (Some(price), Some(shares), Some(earnings)) if price > Decimal::ZERO => {
+                    NumericValue::Amount(div(
+                        div(earnings, shares, "EPS")?,
+                        price,
+                        "earnings yield",
+                    )?)
+                }
+                (_, _, None) => NumericValue::Missing("net income unavailable".into()),
+                _ => NumericValue::Missing("positive price or diluted shares unavailable".into()),
+            },
+        )
     };
     let tangible = latest.and_then(|year| {
         field(year, "totalStockholdersEquity")
@@ -1749,16 +2002,29 @@ fn anchors(
                 "price to tangible book",
             )?)
         }
-        (_, _, Some(value)) if !legacy && value <= Decimal::ZERO => NumericValue::NotApplicable("tangible book is zero or negative".into()),
-        (_, _, None) | (None, _, _) | (_, None, _) if !legacy => NumericValue::Missing("tangible book, price, or diluted shares unavailable".into()),
+        (_, _, Some(value)) if !legacy && value <= Decimal::ZERO => {
+            NumericValue::NotApplicable("tangible book is zero or negative".into())
+        }
+        (_, _, None) | (None, _, _) | (_, None, _) if !legacy => {
+            NumericValue::Missing("tangible book, price, or diluted shares unavailable".into())
+        }
         _ => no(),
     };
-    let rote = match (average_reported_net_income(issuer, policy), tangible) {
+    let rote = match (
+        average_reported_net_income(issuer, policy, legacy),
+        tangible,
+    ) {
         (Some(earnings), Some(book)) if earnings > Decimal::ZERO && book > Decimal::ZERO => {
             NumericValue::Amount(div(earnings, book, "return on tangible equity")?)
         }
-        (Some(earnings), Some(book)) if !legacy && (earnings <= Decimal::ZERO || book <= Decimal::ZERO) => NumericValue::NotApplicable("earnings or tangible book are zero or negative".into()),
-        (None, _) | (_, None) if !legacy => NumericValue::Missing("normalized earnings or tangible book unavailable".into()),
+        (Some(earnings), Some(book))
+            if !legacy && (earnings <= Decimal::ZERO || book <= Decimal::ZERO) =>
+        {
+            NumericValue::NotApplicable("earnings or tangible book are zero or negative".into())
+        }
+        (None, _) | (_, None) if !legacy => {
+            NumericValue::Missing("normalized earnings or tangible book unavailable".into())
+        }
         _ => no(),
     };
     let ncav = match (latest, shares) {
@@ -1799,9 +2065,17 @@ fn average_real_net_income(
     issuer: &Issuer,
     snapshot: &Snapshot,
     policy: &Policy,
+    legacy: bool,
 ) -> Result<Option<Decimal>> {
-    if issuer.annuals.len() < policy.data.minimum_annual_years || !annual_history_comparable(issuer)
-    {
+    let comparable = if legacy {
+        annual_window_comparable(issuer, issuer.annuals.len())
+    } else {
+        annual_window_comparable(
+            issuer,
+            policy.data.target_annual_years.min(issuer.annuals.len()),
+        )
+    };
+    if issuer.annuals.len() < policy.data.minimum_annual_years || !comparable {
         return Ok(None);
     }
     let Some(current_cpi) = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
@@ -1839,9 +2113,16 @@ fn average_real_net_income(
     div(sum, Decimal::from(count), "average real net income").map(Some)
 }
 
-fn average_reported_net_income(issuer: &Issuer, policy: &Policy) -> Option<Decimal> {
-    if issuer.annuals.len() < policy.data.minimum_annual_years || !annual_history_comparable(issuer)
-    {
+fn average_reported_net_income(issuer: &Issuer, policy: &Policy, legacy: bool) -> Option<Decimal> {
+    let comparable = if legacy {
+        annual_window_comparable(issuer, issuer.annuals.len())
+    } else {
+        annual_window_comparable(
+            issuer,
+            policy.data.target_annual_years.min(issuer.annuals.len()),
+        )
+    };
+    if issuer.annuals.len() < policy.data.minimum_annual_years || !comparable {
         return None;
     }
     let mut sum = Decimal::ZERO;
