@@ -499,7 +499,8 @@ mod tests {
         annual_doc_for_source, answer_artifact_key, deep4_light_hash_matches,
         deep4_policy_matches_run, proxy_sources_match,
     };
-    use crate::{ENGINE_VERSION, Part};
+    use crate::Part;
+    use screener::ENGINE_VERSION;
     use screener::{
         model::{Dataset, FilingEvidence, PayloadRef},
         research::{EvidencePack, PackSource},
