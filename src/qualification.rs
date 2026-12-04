@@ -20,7 +20,9 @@ use crate::{
         AnnualReportAmendmentEvidence, EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES,
         PackAssemblyInput, QuestionRegistry, extract_html_sections, section_terms,
     },
-    sources::{ReconciliationStatus, reconcile_companyfacts_for_accession_period},
+    sources::{
+        ReconciliationStatus, proxy_filing_for_source, reconcile_companyfacts_for_accession_period,
+    },
     store::Store,
 };
 
@@ -277,7 +279,11 @@ pub fn qualify(
             let filing = docs.annual.as_ref().and_then(|doc| {
                 annual_filing_for_source(&doc.source, &issuer.filings, issuer.cik.as_deref())
             });
-            let proxy_filing = latest_proxy(&issuer.filings);
+            let proxy = docs.proxy.as_ref().and_then(|doc| {
+                proxy_filing_for_source(&doc.source, issuer.cik.as_deref(), &issuer.filings)
+                    .map(|filing| (doc, filing))
+            });
+            let proxy_filing = proxy.map(|(_, filing)| filing);
             let filing_id = filing
                 .map(|f| f.accession.as_str())
                 .or_else(|| proxy_filing.map(|f| f.accession.as_str()))
@@ -327,10 +333,10 @@ pub fn qualify(
                         group_filters: filters.clone(),
                         filing_id: filing_id.into(),
                         filing_hash: annual_hash.into(),
-                        proxy_id: latest_proxy(&issuer.filings)
-                            .map(|proxy| proxy.accession.clone()),
+                        proxy_id: proxy_filing
+                            .map(|f| format!("{}/{}", f.accession, f.primary_document)),
                         annual_report_html: docs.annual.as_ref().map(|doc| doc.bytes.clone()),
-                        proxy_html: docs.proxy.as_ref().map(|doc| doc.bytes.clone()),
+                        proxy_html: proxy.map(|(doc, _)| doc.bytes.clone()),
                         web_evidence: Vec::new(),
                         computed_facts: BTreeMap::new(),
                         owner_inputs: BTreeMap::new(),
@@ -971,12 +977,6 @@ fn is_annual_filing(filing: &FilingEvidence) -> bool {
         filing.form.as_str(),
         "10-K" | "20-F" | "40-F" | "10-K/A" | "20-F/A" | "40-F/A"
     )
-}
-fn latest_proxy(filings: &[FilingEvidence]) -> Option<&FilingEvidence> {
-    filings
-        .iter()
-        .filter(|filing| filing.form == "DEF 14A")
-        .max_by(|a, b| (&a.filing_date, &a.accession).cmp(&(&b.filing_date, &b.accession)))
 }
 fn failure_code(error: &Error) -> String {
     match error {

@@ -64,6 +64,15 @@ def fixture(directory, variant='cheap'):
     for file, headings, quote in [('annual.html', annual_sections, ANNUAL), ('proxy.html', proxy_sections, PROXY)]:
         html = '\n'.join(f'<h2>{heading}</h2><p>{quote}</p>' for heading in headings)
         (sec / file).write_text(f'<!doctype html><html><body>{html}</body></html>\n', encoding='utf-8')
+    index_path = sec / 'submissions.json'
+    index = read_json(index_path)
+    recent = index['filings']['recent']
+    proxy_index = recent['form'].index('DEF 14A')
+    competing_proxy = {column: values[proxy_index] for column, values in recent.items()}
+    competing_proxy.update(accessionNumber='0000000002-26-000004', primaryDocument='same-day-proxy.htm')
+    for column, value in competing_proxy.items():
+        recent[column].append(value)
+    write_json(index_path, index)
     if variant == 'non_reliance':
         index_path = sec / 'submissions.json'
         index = read_json(index_path)
@@ -248,6 +257,10 @@ def test_workflow(screener):
     print('Named missing-data state')
 
     light = screener.pack(pending, 'light', 'initial')
+    proxy_sources = [source for source in light['source_refs'] if source['kind'] == 'proxy']
+    assert [source['reference'] for source in proxy_sources] == [
+        '0000000002-26-000002/synthetic-proxy.htm'
+    ], proxy_sources
     screener.submit(pending, light, 'light')
     deep_run = screener.run(initial)
     deep = screener.company(deep_run, 'after-light')
@@ -264,6 +277,9 @@ def test_workflow(screener):
     assert ready_coverage['light_card'] == 1 and ready_coverage['complete_deep'] == 1, ready_coverage
     no_note = screener.company(screener.run(initial, note=None), 'no-note')
     assert no_note['status'] != 'ready_for_decision', no_note
+    note_only_run = first_hash(screener.cli('run', '--snapshot', initial, '--cycle-note', CYCLE_NOTE))
+    note_only = screener.company(note_only_run, 'note-only')
+    assert note_only['status'] == 'deep_review', note_only
     assert len(screener.cli('explain', '--run', ready_run, '--ticker', CANDIDATE).splitlines()) <= 80
     screener.cli('decision', '--run', ready_run, '--ticker', CANDIDATE, '--action', 'accept', '--reason', OWNER_NOTE)
     full = screener.dir / 'owner-decision.json'

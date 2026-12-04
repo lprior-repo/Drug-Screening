@@ -34,6 +34,7 @@ pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
     reconcile_companyfacts_for_accession,
 };
+pub use sec::proxy_filing_for_source;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecTextMode {

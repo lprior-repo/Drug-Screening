@@ -585,6 +585,36 @@ pub(super) fn request(
     })
 }
 
+/// Binds a captured proxy source to a unique SEC filing index row.
+pub fn proxy_filing_for_source<'a>(
+    source: &str,
+    cik: Option<&str>,
+    filings: &'a [FilingEvidence],
+) -> Option<&'a FilingEvidence> {
+    let cik = cik?.trim_start_matches('0');
+    if cik.is_empty() {
+        return None;
+    }
+    let source = source.strip_prefix("synthetic:").unwrap_or(source);
+    let archive = source.strip_prefix("sec/Archives/edgar/data/")?;
+    let (source_cik, document_path) = archive.split_once('/')?;
+    let (accession, document) = document_path.split_once('/')?;
+    if source_cik != cik || document.contains('/') {
+        return None;
+    }
+    let mut matches = filings.iter().filter(|filing| {
+        filing.form == "DEF 14A"
+            && filing.primary_document == document
+            && filing
+                .accession
+                .bytes()
+                .filter(|byte| *byte != b'-')
+                .eq(accession.bytes())
+    });
+    let filing = matches.next()?;
+    matches.next().is_none().then_some(filing)
+}
+
 fn column<'a>(value: &'a Value, name: &str) -> Result<&'a [Value]> {
     let column = value
         .get(name)
@@ -636,7 +666,48 @@ fn validate_document(accession: &str, document: &str) -> Result<()> {
 mod ticker_map_tests {
     use crate::model::{Dataset, RawPayload};
 
-    use super::{MAX_RECENT_FILINGS, TickerResolution, column, resolve_ticker, ticker_map};
+    use super::{
+        FilingEvidence, MAX_RECENT_FILINGS, TickerResolution, column, proxy_filing_for_source,
+        resolve_ticker, ticker_map,
+    };
+
+    #[test]
+    fn proxy_source_is_bound_to_its_exact_indexed_document() {
+        let first = FilingEvidence {
+            form: "DEF 14A".into(),
+            accession: "0000000001-26-000010".into(),
+            filing_date: "2026-02-01".into(),
+            report_date: None,
+            primary_document: "first.htm".into(),
+            items: None,
+            amended_annual: false,
+            non_reliance: false,
+        };
+        let second = FilingEvidence {
+            accession: "0000000001-26-000020".into(),
+            primary_document: "second.htm".into(),
+            ..first.clone()
+        };
+        let filings = [first.clone(), second];
+        let source = "sec/Archives/edgar/data/1/000000000126000010/first.htm";
+        let cik = Some("0000000001");
+        assert_eq!(proxy_filing_for_source(source, cik, &filings), Some(&first));
+        let fixture_source = format!("synthetic:{source}");
+        assert_eq!(
+            proxy_filing_for_source(&fixture_source, cik, &filings),
+            Some(&first)
+        );
+        assert!(proxy_filing_for_source(source, Some("0000000002"), &filings).is_none());
+        assert!(
+            proxy_filing_for_source(
+                "sec/Archives/edgar/data/1/000000000126000010/second.htm",
+                cik,
+                &filings
+            )
+            .is_none()
+        );
+        assert!(proxy_filing_for_source(source, cik, &[first.clone(), first]).is_none());
+    }
 
     #[test]
     fn recent_filing_columns_accept_the_observed_bounded_size() {

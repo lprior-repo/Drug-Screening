@@ -1,6 +1,7 @@
 use super::*;
-use screener::research::{
-    self, AnnualReportAmendmentEvidence, Assessment, PackAssemblyInput, WebEvidence,
+use screener::{
+    research::{self, AnnualReportAmendmentEvidence, Assessment, PackAssemblyInput, WebEvidence},
+    sources::proxy_filing_for_source,
 };
 
 fn source(store: &Store, data: &Snapshot, dataset: Dataset, id: &str) -> Result<Option<Vec<u8>>> {
@@ -316,6 +317,10 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             "The pack includes the original annual filing and every indexed same-period amendment as separately attributed sources. Use the latest amendment excerpt for current text that it covers; if a requested topic is not present in all applicable amendment excerpts, or their effect cannot be established, answer Unknown.".into(),
         );
     }
+    let (proxy_id, proxy_html) = match captured_proxy(&data, iss) {
+        Some((payload, reference)) => (Some(reference), Some(store.payload_bytes(&payload.hash)?)),
+        None => (None, None),
+    };
     let assembled = EvidencePack::assemble_with_amendments(
         &reg,
         PackAssemblyInput {
@@ -323,12 +328,11 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             stage: if part == Part::Light { "light" } else { "deep" }.into(),
             group_filters: scope_filters,
             filing_id: scope,
-            proxy_id: doc_id(&["DEF 14A"])
-                .or_else(|| attachment(&data, &Dataset::Proxy, &iss.id).map(|x| x.hash.clone())),
+            proxy_id,
             filing_hash: attachment(&data, &Dataset::AnnualReport, &iss.id)
                 .map_or_else(|| stamp.clone(), |r| r.hash.clone()),
             annual_report_html: source(store, &data, Dataset::AnnualReport, &iss.id)?,
-            proxy_html: source(store, &data, Dataset::Proxy, &iss.id)?,
+            proxy_html,
             web_evidence,
             owner_inputs,
             computed_facts: facts,
@@ -392,6 +396,18 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         "Pack {hash} | {} | {} bytes\n",
         part.key(),
         file.len()
+    ))
+}
+
+pub(super) fn captured_proxy<'a>(
+    data: &'a Snapshot,
+    issuer: &model::Issuer,
+) -> Option<(&'a model::PayloadRef, String)> {
+    let payload = attachment(data, &Dataset::Proxy, &issuer.id)?;
+    let filing = proxy_filing_for_source(&payload.source, issuer.cik.as_deref(), &issuer.filings)?;
+    Some((
+        payload,
+        format!("{}/{}", filing.accession, filing.primary_document),
     ))
 }
 

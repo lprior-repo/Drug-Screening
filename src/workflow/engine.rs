@@ -53,6 +53,12 @@ fn compute_with_semantics(
             policy: &policy,
             owners: &owner_data,
             note: frozen.cycle_note.is_some(),
+            check_proxy: !legacy,
+            proxy: if legacy {
+                None
+            } else {
+                cards::captured_proxy(snap, iss)
+            },
             cycle_complete: registry
                 .questions
                 .iter()
@@ -247,6 +253,8 @@ struct CardContext<'a> {
     owners: &'a BTreeMap<(String, String), String>,
     note: bool,
     cycle_complete: bool,
+    check_proxy: bool,
+    proxy: Option<(&'a model::PayloadRef, String)>,
 }
 fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<ResearchRecord> {
     let mut parts = BTreeSet::new();
@@ -265,6 +273,16 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
             ctx.snapshot_id,
             ctx.filing_history_complete,
         ) {
+            continue;
+        }
+        if ctx.check_proxy
+            && p.source_refs.iter().any(|source| {
+                source.kind == "proxy"
+                    && ctx.proxy.as_ref().is_none_or(|(payload, reference)| {
+                        source.reference != *reference || source.hash != payload.hash
+                    })
+            })
+        {
             continue;
         }
         if research::carries_flags(&p.stage, &p.scope_filters)
