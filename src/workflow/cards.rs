@@ -280,9 +280,15 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
                     .and_then(|p| p.value.amount()),
             )?,
         );
-        if let Some(answer_hash) =
-            captured_light_answer_hash(&a, &saved, &iss.id, &company.metrics.flags, &owners, &reg)?
-        {
+        if let Some(answer_hash) = captured_light_answer_hash(
+            &a,
+            &saved,
+            &iss.id,
+            &stamp,
+            &company.metrics.flags,
+            &owners,
+            &reg,
+        )? {
             facts.insert("light_answer_hash".into(), answer_hash);
         }
     }
@@ -497,6 +503,21 @@ mod tests {
         research::{EvidencePack, PackSource},
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn current_light_answer_precedes_legacy_fallback() {
+        assert_eq!(
+            super::prefer_current_light_hash(vec![
+                (false, "legacy-fail".into()),
+                (true, "current-pass".into()),
+            ]),
+            Some("current-pass".into())
+        );
+        assert_eq!(
+            super::prefer_current_light_hash(vec![(false, "legacy-fail".into())]),
+            Some("legacy-fail".into())
+        );
+    }
 
     #[test]
     fn proxy_answers_require_the_captured_reference_and_hash() {
@@ -741,6 +762,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             &a,
             &saved,
             &r.pack.subject_id,
+            &r.stamp,
             &company.metrics.flags,
             &current_owners,
             &reg,
@@ -878,12 +900,14 @@ fn captured_light_answer_hash(
     archive: &Archive,
     saved: &Saved,
     subject_id: &str,
+    current_stamp: &str,
     current_flags: &[String],
     current_owners: &BTreeMap<(String, String), String>,
     registry: &QuestionRegistry,
 ) -> Result<Option<String>> {
     let registry_hash = registry.canonical_hash()?;
     let current_flags: BTreeSet<&str> = current_flags.iter().map(String::as_str).collect();
+    let mut compatible = Vec::new();
     for reference in &saved.inputs.answers {
         let accepted: Accepted = serde_json::from_slice(&archive.read(reference)?)?;
         let registered: RegisteredPack =
@@ -899,23 +923,45 @@ fn captured_light_answer_hash(
                     .map(|value| (question.id.clone(), value.clone()))
             })
             .collect();
-        if registered.part == Part::Light
-            && !registered.audit
-            && registered.pack.subject_id == subject_id
-            && registered.pack.registry_hash == registry_hash
-            && registered
+        if registered.part != Part::Light
+            || registered.audit
+            || registered.pack.subject_id != subject_id
+            || registered.stamp != current_stamp
+            || registered.pack.registry_hash != registry_hash
+            || registered
                 .pack
                 .raised_flags
                 .iter()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>()
-                == current_flags
-            && registered.pack.owner_inputs == expected_owner_inputs
+                != current_flags
+            || registered.pack.owner_inputs != expected_owner_inputs
         {
-            return Ok(Some(reference.hash.clone()));
+            continue;
+        }
+        let is_current = registered
+            .pack
+            .computed_facts
+            .get("answer_context_version")
+            .is_some_and(|version| version == ENGINE_VERSION);
+        let verified = if is_current {
+            research::verify_answers(&registered.pack, registry, accepted.answer)
+        } else {
+            research::verify_answers_legacy(&registered.pack, registry, accepted.answer)
+        };
+        if verified.is_ok_and(|verified| verified.certainty_tier.is_some()) {
+            compatible.push((is_current, reference.hash.clone()));
         }
     }
-    Ok(None)
+    Ok(prefer_current_light_hash(compatible))
+}
+
+fn prefer_current_light_hash(candidates: Vec<(bool, String)>) -> Option<String> {
+    candidates
+        .iter()
+        .find(|(is_current, _)| *is_current)
+        .or_else(|| candidates.first())
+        .map(|(_, hash)| hash.clone())
 }
 
 fn deep4_policy_matches_run(

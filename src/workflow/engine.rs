@@ -420,6 +420,20 @@ fn aggregate(
         };
         verified_rows.push((row, verified));
     }
+    // Frozen .2.3 answer lists can contain both old flat pointers and the
+    // new context-scoped pointers. Prefer a verified current-context artifact
+    // per part, falling back to flat artifacts only when no current one exists.
+    let verified_rows = prefer_current_context(
+        verified_rows
+            .into_iter()
+            .map(|(row, verified)| {
+                let part = row.registered.part;
+                let is_current = is_current_answer_context(&row.registered.pack);
+                (part, is_current, (row, verified))
+            })
+            .collect(),
+        ctx.current_evidence,
+    );
     if ctx.light_answer_hash.is_none() {
         ctx.light_answer_hash = verified_rows
             .iter()
@@ -442,32 +456,7 @@ fn aggregate(
                 )
         })
         .collect();
-    let current_context_parts: BTreeSet<Part> = if !ctx.current_evidence {
-        BTreeSet::new()
-    } else {
-        verified_rows
-            .iter()
-            .filter(|(row, _)| {
-                row.registered
-                    .pack
-                    .computed_facts
-                    .get("answer_context_version")
-                    .is_some_and(|version| version.as_str() == screener::ENGINE_VERSION)
-            })
-            .map(|(row, _)| row.registered.part)
-            .collect()
-    };
     for (row, verified) in verified_rows {
-        let p = &row.registered.pack;
-        if ctx.current_evidence
-            && current_context_parts.contains(&row.registered.part)
-            && p.computed_facts
-                .get("answer_context_version")
-                .map(String::as_str)
-                != Some(screener::ENGINE_VERSION)
-        {
-            continue;
-        }
         for a in &verified.answers {
             answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());
         }
@@ -554,6 +543,29 @@ fn aggregate(
     })
 }
 
+fn is_current_answer_context(pack: &research::EvidencePack) -> bool {
+    pack.computed_facts
+        .get("answer_context_version")
+        .is_some_and(|version| version == screener::ENGINE_VERSION)
+}
+
+fn prefer_current_context<T>(rows: Vec<(Part, bool, T)>, current_evidence: bool) -> Vec<T> {
+    let current_parts: BTreeSet<Part> = if current_evidence {
+        rows.iter()
+            .filter(|(_, is_current, _)| *is_current)
+            .map(|(part, _, _)| *part)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    rows.into_iter()
+        .filter(|(part, is_current, _)| {
+            !current_evidence || !current_parts.contains(part) || *is_current
+        })
+        .map(|(_, _, value)| value)
+        .collect()
+}
+
 fn can_reuse_pack(
     pack_snapshot: &str,
     current_snapshot: &str,
@@ -590,7 +602,31 @@ fn deep4_light_context_matches(
 
 #[cfg(test)]
 mod freshness_tests {
-    use super::{can_reuse_pack, deep4_light_context_matches, deep4_pack_is_current};
+    use super::{
+        can_reuse_pack, deep4_light_context_matches, deep4_pack_is_current, prefer_current_context,
+    };
+    use crate::Part;
+
+    #[test]
+    fn current_context_answer_supersedes_flat_answer_with_fallback() {
+        let rows = vec![
+            (Part::Light, false, "old fail"),
+            (Part::Light, true, "current pass"),
+            (Part::Deep12, false, "old deep"),
+        ];
+        assert_eq!(
+            prefer_current_context(rows, true),
+            vec!["current pass", "old deep"]
+        );
+        assert_eq!(
+            prefer_current_context(vec![(Part::Light, false, "legacy")], true),
+            vec!["legacy"]
+        );
+        assert_eq!(
+            prefer_current_context(vec![(Part::Light, true, "current")], false),
+            vec!["current"]
+        );
+    }
 
     #[test]
     fn incomplete_filing_history_allows_only_current_snapshot_answers() {
