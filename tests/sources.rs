@@ -7,11 +7,15 @@ use rust_decimal::Decimal;
 use screener::{
     error::Error,
     model::{
-        Dataset, Issuer, MAX_PAYLOAD_BYTES, Observation, SnapshotDraft, SnapshotMode,
-        canonical_bytes, sha256,
+        AttemptState, Dataset, FetchAttempt, Issuer, MAX_PAYLOAD_BYTES, Observation, RawPayload,
+        SnapshotDraft, SnapshotMode, canonical_bytes, sha256,
     },
     policy,
-    sources::{RefreshOptions, SecTextMode, refresh},
+    sources::{
+        ReconciliationStatus, RefreshOptions, SecTextMode, reconcile_companyfacts, refresh,
+        refresh_into, refresh_with_share_basis,
+    },
+    store::Store,
 };
 use serde_json::Value;
 
@@ -381,6 +385,147 @@ fn membership_cross_check_disagreement_lists_both_directions() -> TestResult {
 }
 
 #[test]
+fn partially_dated_holdings_cannot_establish_the_effective_date() -> TestResult {
+    let fixture = isolated_fixture()?;
+    edit_json(&fixture.path().join("manifest.json"), |manifest| {
+        if let Some(payloads) = manifest["payloads"].as_array_mut() {
+            payloads.retain(|entry| entry["dataset"] != "constituents");
+        }
+    })?;
+    fs::write(
+        fixture.path().join("etf/holdings.csv"),
+        b"ticker,name,as_of\nETFONLY,Synthetic ETF Only One,2026-12-02\nETFSECOND,Synthetic ETF Only Two,\n",
+    )?;
+    let draft = draft_from(fixture.path())?;
+    assert!(!draft.snapshot.universe.membership_complete);
+    assert_eq!(draft.snapshot.securities.len(), 2);
+    assert!(
+        draft
+            .snapshot
+            .securities
+            .iter()
+            .any(|security| security.ticker == "ETFONLY")
+    );
+    assert!(
+        draft
+            .snapshot
+            .securities
+            .iter()
+            .any(|security| security.ticker == "ETFSECOND")
+    );
+    assert!(draft.snapshot.gaps.iter().any(|gap| {
+        gap.dataset == Dataset::EtfHoldings && gap.code == "holdings_effective_date_unverified"
+    }));
+    assert!(
+        !draft
+            .snapshot
+            .universe
+            .cross_check
+            .contains("dated ETF ticker sets match")
+    );
+    Ok(())
+}
+
+#[test]
+fn official_sec_ticker_map_resolves_only_unconflicted_ciks_with_provenance() -> TestResult {
+    let fixture = isolated_fixture()?;
+    edit_json(&fixture.path().join("fmp/constituents.json"), |rows| {
+        if let Some(rows) = rows.as_array_mut() {
+            for row in rows {
+                match row.get("symbol").and_then(Value::as_str) {
+                    Some("SHORT") => row["cik"] = Value::Null,
+                    Some("FULL") => row["cik"] = Value::String("0000000002".into()),
+                    _ => {}
+                }
+            }
+        }
+    })?;
+    fs::create_dir_all(fixture.path().join("sec"))?;
+    let ticker_bytes = br#"{"0":{"cik_str":1,"ticker":"SYN-A","title":"Synthetic Dual Class Industries"},"1":{"cik_str":1,"ticker":"SYN-B","title":"Synthetic Dual Class Industries"},"2":{"cik_str":9,"ticker":"FULL","title":"Synthetic Complete Industrial"},"3":{"cik_str":3,"ticker":"SHORT","title":"Synthetic Short History Labs"}}"#;
+    fs::write(
+        fixture.path().join("sec/company_tickers.json"),
+        ticker_bytes,
+    )?;
+    edit_json(&fixture.path().join("manifest.json"), |manifest| {
+        if let Some(payloads) = manifest.get_mut("payloads").and_then(Value::as_array_mut) {
+            payloads.push(serde_json::json!({
+                "source": "sec",
+                "dataset": "sec_ticker_map",
+                "subject": null,
+                "path": "sec/company_tickers.json",
+                "retrieved_at": "2026-12-03T00:00:00Z",
+                "status": 200,
+                "endpoint": "files/company_tickers.json"
+            }));
+        }
+    })?;
+
+    let mut draft = draft_from(fixture.path())?;
+    let short = draft
+        .snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "SHORT")
+        .ok_or("SHORT security missing")?;
+    assert_eq!(short.issuer_id, "cik:0000000003");
+    let short_issuer = draft
+        .snapshot
+        .issuers
+        .iter()
+        .find(|issuer| issuer.id == short.issuer_id)
+        .ok_or("resolved SHORT issuer missing")?;
+    let provenance = short_issuer
+        .cik_provenance
+        .as_ref()
+        .ok_or("resolved CIK has no provenance")?;
+    assert_eq!(provenance.location, "/3/cik_str");
+    assert_eq!(provenance.unit, "SEC CIK");
+    assert!(draft.snapshot.payloads.iter().any(|payload| {
+        payload.dataset == Dataset::SecTickerMap
+            && payload.hash == provenance.payload_hash
+            && payload.source == provenance.source
+    }));
+
+    let full = draft
+        .snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security missing")?;
+    assert_eq!(full.issuer_id, "provisional:FULL");
+    assert!(draft.snapshot.gaps.iter().any(|gap| {
+        gap.subject.as_deref() == Some("FULL") && gap.code == "issuer_identity_conflict"
+    }));
+    assert!(!draft.snapshot.universe.membership_complete);
+    let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+    let (_, policy_bytes) = policy::load(&policy_path)?;
+    let policy_payload = RawPayload::new(
+        "local:policy.toml",
+        Dataset::Policy,
+        None,
+        "2026-12-03T00:00:00Z",
+        policy_bytes,
+    )?;
+    draft
+        .snapshot
+        .payloads
+        .push(policy_payload.reference.clone());
+    draft.snapshot.attempts.push(FetchAttempt {
+        source: policy_payload.reference.source.clone(),
+        dataset: Dataset::Policy,
+        subject: None,
+        state: AttemptState::Success,
+        payload_hash: Some(policy_payload.reference.hash.clone()),
+        detail: "policy captured for fixture publication test".into(),
+    });
+    draft.payloads.push(policy_payload);
+    let temporary_store = tempfile::tempdir()?;
+    let mut store = Store::open(temporary_store.path())?;
+    store.publish(draft)?;
+    Ok(())
+}
+
+#[test]
 fn missing_membership_cross_check_is_explicit() -> TestResult {
     let fixture = isolated_fixture()?;
     edit_json(&fixture.path().join("manifest.json"), |manifest| {
@@ -598,6 +743,390 @@ fn daily_endpoints_cannot_claim_a_comparable_annual_history() -> TestResult {
             .iter()
             .any(|gap| gap.subject.as_deref() == Some("cik:0000000002")
                 && gap.code == "insufficient_history")
+    );
+    Ok(())
+}
+
+#[test]
+fn companyfacts_reconciliation_and_filing_invalidation_evidence_are_available_offline() -> TestResult
+{
+    let draft = draft_from(&fixture_root())?;
+    let issuer = issuer_for(&draft, "FULL");
+    assert_eq!(issuer.filing_history_complete, Some(true));
+    assert!(
+        issuer
+            .filings
+            .iter()
+            .any(|filing| filing.report_date.as_deref() == Some("2021-12-31"))
+    );
+    let facts = draft
+        .payloads
+        .iter()
+        .find(|payload| {
+            payload.reference.dataset == Dataset::SecCompanyFacts
+                && payload.reference.subject.as_deref() == Some(issuer.id.as_str())
+        })
+        .ok_or("SEC companyfacts payload missing")?;
+    let report = reconcile_companyfacts(issuer, &facts.bytes, "2026-12-02", Decimal::new(1, 2))?;
+    assert_eq!(report.fiscal_year, Some(2025));
+    assert_eq!(report.period_end.as_deref(), Some("2025-12-31"));
+    assert!(report.findings.len() == 6);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| matches!(finding.status, ReconciliationStatus::Checked { .. }))
+    );
+    assert!(
+        issuer
+            .filings
+            .iter()
+            .any(|filing| filing.form == "10-K" && filing.filing_date == "2026-02-15")
+    );
+    assert!(issuer.filings.iter().any(|filing| filing.form == "DEF 14A"));
+    assert!(
+        draft
+            .payloads
+            .iter()
+            .any(|payload| payload.reference.dataset == Dataset::AnnualReport
+                && payload.reference.subject.as_deref() == Some(issuer.id.as_str())
+                && payload.bytes.len() > 100)
+    );
+    assert!(
+        draft
+            .payloads
+            .iter()
+            .any(|payload| payload.reference.dataset == Dataset::Proxy
+                && payload.reference.subject.as_deref() == Some(issuer.id.as_str())
+                && payload.bytes.len() > 100)
+    );
+    Ok(())
+}
+
+#[test]
+fn amendments_and_non_reliance_entries_are_retained_as_invalidation_evidence() -> TestResult {
+    let fixture = isolated_fixture()?;
+    edit_json(
+        &fixture.path().join("sec/0000000002/submissions.json"),
+        |value| {
+            let recent = value
+                .get_mut("filings")
+                .and_then(|filings| filings.get_mut("recent"))
+                .and_then(Value::as_object_mut)
+                .expect("recent filings object");
+            for (column, item) in [
+                ("accessionNumber", "0000000002-26-000003"),
+                ("filingDate", "2026-03-01"),
+                ("reportDate", "2025-12-31"),
+                ("form", "10-K/A"),
+                ("primaryDocument", "synthetic-annual.htm"),
+                ("items", ""),
+            ] {
+                recent
+                    .get_mut(column)
+                    .and_then(Value::as_array_mut)
+                    .expect("SEC recent column")
+                    .push(Value::String(item.into()));
+            }
+            for (column, item) in [
+                ("accessionNumber", "0000000002-26-000004"),
+                ("filingDate", "2026-03-02"),
+                ("reportDate", "2026-03-02"),
+                ("form", "8-K"),
+                ("primaryDocument", "synthetic-non-reliance.htm"),
+                ("items", "4.02"),
+            ] {
+                recent
+                    .get_mut(column)
+                    .and_then(Value::as_array_mut)
+                    .expect("SEC recent column")
+                    .push(Value::String(item.into()));
+            }
+        },
+    )?;
+    let draft = draft_from(fixture.path())?;
+    let issuer = issuer_for(&draft, "FULL");
+    assert!(issuer.filings.iter().any(|filing| filing.amended_annual
+        && filing.form == "10-K/A"
+        && filing.accession.ends_with("000003")));
+    assert!(
+        issuer
+            .filings
+            .iter()
+            .any(|filing| filing.non_reliance && filing.items.as_deref() == Some("4.02"))
+    );
+    Ok(())
+}
+
+#[test]
+fn reconciliation_rejects_ambiguous_old_and_wrong_period_facts() -> TestResult {
+    let draft = draft_from(&fixture_root())?;
+    let issuer = issuer_for(&draft, "FULL");
+    let facts = draft
+        .payloads
+        .iter()
+        .find(|payload| {
+            payload.reference.dataset == Dataset::SecCompanyFacts
+                && payload.reference.subject.as_deref() == Some(issuer.id.as_str())
+        })
+        .ok_or("companyfacts payload absent")?;
+
+    let mut ambiguous: Value = serde_json::from_slice(&facts.bytes)?;
+    let taxonomy = ambiguous["facts"]["us-gaap"]
+        .as_object_mut()
+        .ok_or("us-gaap facts object absent")?;
+    taxonomy.insert("Revenues".into(), serde_json::json!({"units":{"USD":[{"start":"2025-01-01","end":"2025-12-31","val":149000000,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}));
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&ambiguous)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(
+        matches!(report.findings.iter().find(|finding| finding.field == "revenue").map(|finding| &finding.status), Some(ReconciliationStatus::Missing { reason }) if reason.contains("conflicting values"))
+    );
+
+    let mut mismatch: Value = serde_json::from_slice(&facts.bytes)?;
+    mismatch["facts"]["us-gaap"]["RevenueFromContractWithCustomerExcludingAssessedTax"]["units"]
+        ["USD"][0]["val"] = serde_json::Number::from(160000000).into();
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&mismatch)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(matches!(
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.field == "revenue")
+            .map(|finding| &finding.status),
+        Some(ReconciliationStatus::Mismatch { .. })
+    ));
+
+    let mut old: Value = serde_json::from_slice(&facts.bytes)?;
+    old["facts"]["us-gaap"]["RevenueFromContractWithCustomerExcludingAssessedTax"]["units"]["USD"]
+        [0]["filed"] = Value::String("2027-01-01".into());
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&old)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(matches!(
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.field == "revenue")
+            .map(|finding| &finding.status),
+        Some(ReconciliationStatus::Missing { .. })
+    ));
+
+    let mut wrong_period: Value = serde_json::from_slice(&facts.bytes)?;
+    wrong_period["facts"]["us-gaap"]["RevenueFromContractWithCustomerExcludingAssessedTax"]["units"]
+        ["USD"][0]["start"] = Value::String("2025-12-30".into());
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&wrong_period)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(matches!(
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.field == "revenue")
+            .map(|finding| &finding.status),
+        Some(ReconciliationStatus::Missing { .. })
+    ));
+
+    let mut wrong_cik: Value = serde_json::from_slice(&facts.bytes)?;
+    wrong_cik["cik"] = Value::Number(serde_json::Number::from(99));
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&wrong_cik)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|finding| matches!(finding.status, ReconciliationStatus::Missing { .. }))
+    );
+
+    let mut foreign_currency_issuer = issuer.clone();
+    if let Some(annual) = foreign_currency_issuer
+        .annuals
+        .iter_mut()
+        .find(|annual| annual.fiscal_year == 2025)
+    {
+        annual.currency = "EUR".into();
+    }
+    let report = reconcile_companyfacts(
+        &foreign_currency_issuer,
+        &facts.bytes,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(
+        matches!(report.findings.iter().find(|finding| finding.field == "revenue").map(|finding| &finding.status), Some(ReconciliationStatus::Missing { reason }) if reason.contains("currency is not USD"))
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_refresh_keeps_payload_bytes_out_of_the_returned_draft() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let mut store = Store::open(temporary.path())?;
+    let mut stage = store.begin_stage()?;
+    let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+    let (policy, bytes) = policy::load(&policy_path)?;
+    let snapshot = refresh_into(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root()),
+            etf_holdings: None,
+            sec_text: SecTextMode::Fetch,
+        },
+        &policy,
+        &sha256(&bytes),
+        &mut stage,
+    )?;
+    let policy_payload = RawPayload::new(
+        "local:policy.toml",
+        Dataset::Policy,
+        None,
+        "2026-12-03T00:00:00Z",
+        bytes,
+    )?;
+    let policy_reference = stage.put_payload(&policy_payload)?;
+    let mut snapshot = snapshot;
+    snapshot.payloads.push(policy_reference);
+    snapshot.attempts.push(FetchAttempt {
+        source: "local:policy.toml".into(),
+        dataset: Dataset::Policy,
+        subject: None,
+        state: AttemptState::Success,
+        payload_hash: Some(policy_payload.reference.hash.clone()),
+        detail: "policy captured for staged source test".into(),
+    });
+    let refs = stage.payload_refs()?;
+    assert_eq!(snapshot.payloads.len(), refs.len());
+    assert!(
+        snapshot
+            .payloads
+            .iter()
+            .all(|reference| stage.contains(&reference.hash).unwrap_or(false))
+    );
+    let snapshot_id = store.publish_staged(snapshot, &stage)?;
+    let stored = store.verify(&snapshot_id)?;
+    assert!(!stored.payloads.is_empty());
+    Ok(())
+}
+
+#[test]
+fn owner_share_basis_input_qualifies_equivalent_and_divergent_class_claims() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let input = temporary.path().join("share-basis.json");
+    fs::write(&input, br#"{"schema_version":1,"securities":[{"ticker":"SYN.A","price_basis_date":"2026-12-02","diluted_shares_basis_date":"latest_fiscal_period_end","class_claim_multiplier":"1","economic_equivalence_group":"ordinary","reason":"synthetic owner review verifies equal economic claims"},{"ticker":"SYN.B","price_basis_date":"2026-12-02","diluted_shares_basis_date":"latest_fiscal_period_end","class_claim_multiplier":"1","economic_equivalence_group":"ordinary","reason":"synthetic owner review verifies equal economic claims"},{"ticker":"FULL","price_basis_date":"2026-12-02","diluted_shares_basis_date":"latest_fiscal_period_end","class_claim_multiplier":"1","economic_equivalence_group":null,"reason":"single-class synthetic reference"}]}"#)?;
+    let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+    let (policy, bytes) = policy::load(&policy_path)?;
+    let draft = refresh_with_share_basis(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root()),
+            etf_holdings: None,
+            sec_text: SecTextMode::Fetch,
+        },
+        &policy,
+        &sha256(&bytes),
+        Some(&input),
+    )?;
+    let dual = issuer_for(&draft, "SYN.A");
+    assert!(
+        !draft
+            .snapshot
+            .gaps
+            .iter()
+            .any(|gap| gap.subject.as_deref() == Some(dual.id.as_str())
+                && gap.code == "share_class_allocation_unverified")
+    );
+    assert!(
+        draft
+            .snapshot
+            .securities
+            .iter()
+            .filter(|security| security.issuer_id == dual.id)
+            .all(|security| security
+                .share_basis_override
+                .as_ref()
+                .is_some_and(|basis| basis.class_claim_multiplier == Decimal::ONE))
+    );
+    let full = draft
+        .snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?;
+    assert_eq!(
+        full.share_basis_override
+            .as_ref()
+            .map(|basis| basis.share_count_basis.clone()),
+        Some(screener::model::ShareCountBasis::LatestFiscalPeriodEnd)
+    );
+    assert!(
+        draft
+            .payloads
+            .iter()
+            .any(
+                |payload| payload.reference.dataset == Dataset::ShareBasisMetadata
+                    && payload.reference.source == "user_input"
+            )
+    );
+
+    let mut input_value: Value = serde_json::from_slice(&fs::read(&input)?)?;
+    let rows = input_value
+        .get_mut("securities")
+        .and_then(Value::as_array_mut)
+        .ok_or("share-basis securities absent")?;
+    let second_class = rows.get_mut(1).ok_or("second class absent")?;
+    second_class["class_claim_multiplier"] = Value::String("2".into());
+    second_class["economic_equivalence_group"] = Value::String("preferred-claim".into());
+    fs::write(&input, serde_json::to_vec(&input_value)?)?;
+    let divergent = refresh_with_share_basis(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root()),
+            etf_holdings: None,
+            sec_text: SecTextMode::Fetch,
+        },
+        &policy,
+        &sha256(&bytes),
+        Some(&input),
+    )?;
+    assert_eq!(
+        divergent
+            .snapshot
+            .securities
+            .iter()
+            .find(|security| security.ticker == "SYN.A")
+            .and_then(|security| security.share_basis_override.as_ref())
+            .map(|basis| basis.class_claim_multiplier),
+        Some(Decimal::ONE)
+    );
+    assert_eq!(
+        divergent
+            .snapshot
+            .securities
+            .iter()
+            .find(|security| security.ticker == "SYN.B")
+            .and_then(|security| security.share_basis_override.as_ref())
+            .map(|basis| basis.class_claim_multiplier),
+        Some(Decimal::new(2, 0))
     );
     Ok(())
 }

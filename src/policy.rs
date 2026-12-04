@@ -19,6 +19,8 @@ pub struct Policy {
     pub data: DataPolicy,
     pub quality: QualityPolicy,
     pub sector_groups: BTreeMap<String, String>,
+    #[serde(default)]
+    pub issuer_sector_groups: BTreeMap<String, String>,
     pub circle_of_competence: Vec<Exclusion>,
 }
 
@@ -121,9 +123,47 @@ pub fn load(path: &Path) -> Result<(Policy, Vec<u8>)> {
 }
 
 impl Policy {
+    pub fn sector_group(&self, id: &str, industry: Option<&str>) -> Option<&str> {
+        self.issuer_sector_groups
+            .get(id)
+            .or_else(|| industry.and_then(|i| self.sector_groups.get(i)))
+            .map(String::as_str)
+    }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             return Err(Error::Invalid("unsupported policy version".into()));
+        }
+        if self.normalization.earnings_base != "average_margin_times_latest_revenue" {
+            return Err(Error::Invalid("unsupported operating earnings base".into()));
+        }
+        let groups = [
+            "standard",
+            "bank",
+            "insurer",
+            "equity_reit",
+            "classification_required",
+        ];
+        if self
+            .sector_groups
+            .values()
+            .chain(self.issuer_sector_groups.values())
+            .any(|g| !groups.contains(&g.as_str()))
+            || self.issuer_sector_groups.len() > 2000
+        {
+            return Err(Error::Invalid(
+                "unsupported sector group or too many issuer overrides".into(),
+            ));
+        }
+        if !(256..=100000).contains(&self.research.light_pack_token_cap)
+            || self.research.audit_sample_size > 100
+            || !(1..=40).contains(&self.quality.dilution_years)
+            || !(1..=40).contains(&self.quality.restatement_years)
+            || self.valuation.book_multiple_cap <= Decimal::ZERO
+            || self.quality.capex_depreciation_multiple <= Decimal::ZERO
+        {
+            return Err(Error::Invalid(
+                "research or valuation policy outside supported bounds".into(),
+            ));
         }
         self.validate_ingestion()?;
         self.validate_investment_ranges()?;
@@ -162,7 +202,7 @@ impl Policy {
         }
         if data.cpi_series != "CPIAUCSL" {
             return Err(Error::Invalid(
-                "slice 1 supports CPIAUCSL; other series require an explicit source adapter".into(),
+                "the CPI adapter supports CPIAUCSL; other series require an explicit source adapter".into(),
             ));
         }
         if !(1..=30).contains(&data.oldest_price_trading_days) {

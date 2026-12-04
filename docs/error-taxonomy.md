@@ -1,5 +1,7 @@
 # Error taxonomy — S1
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 | Error class | Meaning | Outcome |
 | --- | --- | --- |
 | Invalid input | Malformed date, identity, policy or unsupported schema | Reject command/draft |

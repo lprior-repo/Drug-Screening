@@ -1,0 +1,133 @@
+{
+  "cik": 2,
+  "entityName": "Synthetic Complete Industrial",
+  "facts": {
+    "us-gaap": {
+      "RevenueFromContractWithCustomerExcludingAssessedTax": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 150000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15",
+              "start": "2025-01-01"
+            }
+          ]
+        }
+      },
+      "OperatingIncomeLoss": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 28000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15",
+              "start": "2025-01-01"
+            }
+          ]
+        }
+      },
+      "NetIncomeLoss": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 17000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15",
+              "start": "2025-01-01"
+            }
+          ]
+        }
+      },
+      "WeightedAverageNumberOfDilutedSharesOutstanding": {
+        "units": {
+          "shares": [
+            {
+              "end": "2025-12-31",
+              "val": 10000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15",
+              "start": "2025-01-01"
+            }
+          ]
+        }
+      },
+      "LongTermDebtCurrent": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 0,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15"
+            }
+          ]
+        }
+      },
+      "LongTermDebtNoncurrent": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 20000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15"
+            }
+          ]
+        }
+      },
+      "ShortTermBorrowings": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 0,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15"
+            }
+          ]
+        }
+      },
+      "CashAndCashEquivalentsAtCarryingValue": {
+        "units": {
+          "USD": [
+            {
+              "end": "2025-12-31",
+              "val": 15000000,
+              "accn": "0000000002-26-000001",
+              "fy": 2025,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2026-02-15"
+            }
+          ]
+        }
+      }
+    },
+    "dei": {}
+  }
+}

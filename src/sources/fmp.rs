@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::model::{
-    AnnualRecord, Dataset, Gap, MAX_SECURITIES, MAX_YEARS, Observation, RawPayload, Split,
-    validate_date,
+    AnnualRecord, Dataset, Gap, MAX_SECURITIES, MAX_YEARS, Observation, Provenance, RawPayload,
+    Split, validate_date,
 };
 
 use super::parse::{self, NumericContext, add_gap};
@@ -55,6 +55,8 @@ pub(super) struct Member {
     pub ticker: String,
     pub name: String,
     pub cik: Option<String>,
+    pub cik_provenance: Option<Provenance>,
+    pub cik_conflict: bool,
     pub sector: Option<String>,
 }
 
@@ -94,6 +96,8 @@ pub(super) fn constituents(payload: &RawPayload) -> Result<Vec<Member>> {
             ticker,
             name: parse::required_string(row, "name")?,
             cik: parse::cik(row.get("cik")),
+            cik_provenance: None,
+            cik_conflict: false,
             sector: parse::string(row, "sector"),
         });
     }
@@ -127,6 +131,7 @@ pub(super) fn holdings(payload: &RawPayload) -> Result<Holdings> {
     let mut members = Vec::new();
     let mut dates = BTreeSet::new();
     let mut seen = BTreeSet::new();
+    let mut missing_row_date = false;
     for (index, row) in reader
         .records()
         .take(MAX_SECURITIES.saturating_add(1))
@@ -147,12 +152,17 @@ pub(super) fn holdings(payload: &RawPayload) -> Result<Holdings> {
             .and_then(|column| row.get(column))
             .filter(|text| !text.is_empty() && text.len() <= parse::MAX_TEXT)
             .map_or_else(|| ticker.clone(), str::to_owned);
-        if let Some(date) = date_column.and_then(|column| row.get(column)) {
-            validate_date(date)?;
-            if !dates.insert(date.to_owned()) && dates.len() > 1 {
-                return Err(Error::Source(
-                    "holdings contain inconsistent effective dates".into(),
-                ));
+        if let Some(column) = date_column {
+            if let Some(date) = row.get(column).filter(|date| !date.is_empty()) {
+                validate_date(date)?;
+                dates.insert(date.to_owned());
+                if dates.len() > 1 {
+                    return Err(Error::Source(
+                        "holdings contain inconsistent effective dates".into(),
+                    ));
+                }
+            } else {
+                missing_row_date = true;
             }
         }
         members
@@ -162,6 +172,8 @@ pub(super) fn holdings(payload: &RawPayload) -> Result<Holdings> {
             ticker,
             name,
             cik: None,
+            cik_provenance: None,
+            cik_conflict: false,
             sector: None,
         });
     }
@@ -173,7 +185,11 @@ pub(super) fn holdings(payload: &RawPayload) -> Result<Holdings> {
     members.sort_by(|left, right| left.ticker.cmp(&right.ticker));
     Ok(Holdings {
         members,
-        effective_date: dates.into_iter().next(),
+        effective_date: if missing_row_date {
+            None
+        } else {
+            dates.into_iter().next()
+        },
     })
 }
 

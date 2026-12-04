@@ -8,7 +8,8 @@ use screener::error::{Error, Result};
 use screener::model::{
     AnnualRecord, AttemptState, Dataset, DatedObservation, FailedRefresh, FetchAttempt, Gap,
     Issuer, MAX_PAYLOAD_BYTES, MAX_SECURITIES, MacroSeries, Observation, Provenance, RawPayload,
-    SCHEMA_VERSION, Security, Snapshot, SnapshotDraft, SnapshotMode, Split, Universe, sha256,
+    SCHEMA_VERSION, Security, ShareBasisMetadata, ShareCountBasis, Snapshot, SnapshotDraft,
+    SnapshotMode, Split, Universe, sha256,
 };
 use screener::store::Store;
 
@@ -118,6 +119,7 @@ fn draft() -> Result<SnapshotDraft> {
                 },
             ],
             share_basis: Some("reported".into()),
+            share_basis_override: None,
         },
         Security {
             ticker: "AAA.B".into(),
@@ -127,6 +129,7 @@ fn draft() -> Result<SnapshotDraft> {
             price_date: Some(DATE.into()),
             splits: Vec::new(),
             share_basis: Some("reported".into()),
+            share_basis_override: None,
         },
     ];
     let macro_series = vec![
@@ -155,6 +158,7 @@ fn draft() -> Result<SnapshotDraft> {
     let issuers = vec![Issuer {
         id: ISSUER.into(),
         cik: Some("0000000001".into()),
+        cik_provenance: None,
         name: "Synthetic dual-class issuer".into(),
         sector: Some("Industrials".into()),
         industry: Some("Test fixtures".into()),
@@ -162,6 +166,8 @@ fn draft() -> Result<SnapshotDraft> {
             annual(&income, 2024, "2024-12-31", 90),
             annual(&income, 2025, "2025-12-31", 100),
         ],
+        filings: Vec::new(),
+        filing_history_complete: None,
     }];
     let payloads = vec![
         policy, universe, income, price_a, price_b, splits, cpi, yields,
@@ -204,6 +210,113 @@ fn draft() -> Result<SnapshotDraft> {
         ],
     };
     Ok(SnapshotDraft { snapshot, payloads })
+}
+
+#[test]
+fn staged_failure_archives_payload_refs_without_reassembling_payloads() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let draft = draft()?;
+    let mut stage = store.begin_stage()?;
+    for payload in &draft.payloads {
+        stage.put_payload(payload)?;
+    }
+    let failure = FailedRefresh {
+        as_of: draft.snapshot.as_of,
+        captured_at: draft.snapshot.captured_at,
+        policy_hash: draft.snapshot.policy_hash,
+        reason: "synthetic staged acquisition blocked".into(),
+        payloads: Vec::new(),
+        attempts: draft.snapshot.attempts,
+        gaps: draft.snapshot.gaps,
+    };
+    let failure_id = store.record_staged_failure(failure, &stage)?;
+    assert_eq!(failure_id.len(), 64);
+    assert_eq!(stage.payload_refs()?.len(), 8);
+    for reference in stage.payload_refs()? {
+        assert!(store.payload_bytes(&reference.hash).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_snapshot_publishes_with_the_original_canonical_identity() -> Result<()> {
+    let expected_directory = tempfile::tempdir()?;
+    let mut expected_store = Store::open(expected_directory.path())?;
+    let expected_id = expected_store.publish(draft()?)?;
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let draft = draft()?;
+    let snapshot = draft.snapshot.clone();
+    let mut stage = store.begin_stage()?;
+    for payload in &draft.payloads {
+        stage.put_payload(payload)?;
+    }
+    let actual_id = store.publish_staged(snapshot, &stage)?;
+    assert_eq!(actual_id, expected_id);
+    assert_eq!(store.load(&actual_id)?.as_of, DATE);
+    Ok(())
+}
+
+#[test]
+fn previous_snapshot_json_keeps_its_content_hash_when_filings_are_absent() -> Result<()> {
+    let bytes = fs::read("evidence/replay-a.json")?;
+    let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    let canonical = screener::model::canonical_bytes(&snapshot)?;
+    assert_eq!(canonical, bytes);
+    assert_eq!(
+        sha256(&canonical),
+        "51d8974a3de46e663c4c0df6eb2ea4c7865d9c22beecf4cdcf9d86f19ee704bb"
+    );
+    assert!(
+        snapshot
+            .issuers
+            .iter()
+            .all(|issuer| issuer.filings.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_share_basis_override_requires_dated_content_addressed_evidence() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut draft = draft()?;
+    let basis = raw(
+        Dataset::ShareBasisMetadata,
+        Some("AAA"),
+        b"owner supplied basis",
+    )?;
+    let reference = basis.reference.clone();
+    let fetch = attempt(&basis);
+    draft.snapshot.payloads.push(reference);
+    draft.snapshot.attempts.push(fetch);
+    draft.payloads.push(basis);
+    let security = draft
+        .snapshot
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "AAA")
+        .ok_or_else(|| Error::Invalid("test fixture missing AAA".into()))?;
+    security.share_basis_override = Some(ShareBasisMetadata {
+        reason: "owner verified split-adjusted per-share basis".into(),
+        price_basis_date: DATE.into(),
+        share_count_basis: ShareCountBasis::Date("2025-12-31".into()),
+        class_claim_multiplier: Decimal::ONE,
+        economic_equivalence_group: Some("synthetic-common".into()),
+        source_hash: sha256(b"owner supplied basis"),
+    });
+    let snapshot_id = store.publish(draft)?;
+    assert!(
+        store
+            .verify(&snapshot_id)?
+            .securities
+            .iter()
+            .any(|security| {
+                security.ticker == "AAA" && security.share_basis_override.is_some()
+            })
+    );
+    Ok(())
 }
 
 fn reverse_collections(draft: &mut SnapshotDraft) {
@@ -305,10 +418,13 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
     original.snapshot.issuers.push(Issuer {
         id: "cik:0000000002".into(),
         cik: Some("0000000002".into()),
+        cik_provenance: None,
         name: "Second synthetic issuer".into(),
         sector: None,
         industry: None,
         annuals: Vec::new(),
+        filings: Vec::new(),
+        filing_history_complete: None,
     });
     original.snapshot.securities.push(Security {
         ticker: "ZZZ".into(),
@@ -320,6 +436,7 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
         price_date: None,
         splits: Vec::new(),
         share_basis: None,
+        share_basis_override: None,
     });
     let mut reversed = original.clone();
     reverse_collections(&mut reversed);

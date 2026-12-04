@@ -31,7 +31,12 @@ pub enum Dataset {
     IgYield,
     Cpi,
     SecSubmissions,
+    SecTickerMap,
+    SecCompanyFacts,
+    SecSubmissionHistory,
+    ShareBasisMetadata,
     AnnualReport,
+    AnnualReportAmendment,
     Proxy,
 }
 
@@ -129,10 +134,31 @@ pub struct AnnualRecord {
 pub struct Issuer {
     pub id: String,
     pub cik: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cik_provenance: Option<Provenance>,
     pub name: String,
     pub sector: Option<String>,
     pub industry: Option<String>,
     pub annuals: Vec<AnnualRecord>,
+    /// Normalized recent SEC filing-index rows. Raw submissions JSON remains
+    /// separately content-addressed for complete provenance and re-parsing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filings: Vec<FilingEvidence>,
+    /// Whether captured SEC history spans the policy stale-answer lookback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filing_history_complete: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FilingEvidence {
+    pub form: String,
+    pub accession: String,
+    pub filing_date: String,
+    pub report_date: Option<String>,
+    pub primary_document: String,
+    pub items: Option<String>,
+    pub amended_annual: bool,
+    pub non_reliance: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -151,6 +177,26 @@ pub struct Security {
     pub price_date: Option<String>,
     pub splits: Vec<Split>,
     pub share_basis: Option<String>,
+    /// Explicit owner supplied price/share basis for this listed class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_basis_override: Option<ShareBasisMetadata>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "basis", content = "date", rename_all = "snake_case")]
+pub enum ShareCountBasis {
+    LatestFiscalPeriodEnd,
+    Date(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ShareBasisMetadata {
+    pub reason: String,
+    pub price_basis_date: String,
+    pub share_count_basis: ShareCountBasis,
+    pub class_claim_multiplier: Decimal,
+    pub economic_equivalence_group: Option<String>,
+    pub source_hash: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

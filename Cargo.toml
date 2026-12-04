@@ -1,6 +1,6 @@
 [package]
 name = "seven-filter-screener"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Deterministic, source-addressed S&P 500 research snapshots"
@@ -24,7 +24,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 toml = "0.9"
-ureq = { version = "3.1", default-features = false, features = ["rustls"] }
+ureq = { version = "3.1", default-features = false, features = ["rustls", "platform-verifier"] }
 
 [dev-dependencies]
 tempfile = "3.20"

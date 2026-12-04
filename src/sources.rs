@@ -7,22 +7,34 @@ mod entities;
 mod fmp;
 mod fred;
 mod parse;
+mod reconcile;
 mod sec;
+mod share_basis;
 mod transport;
 mod universe;
 
 use std::path::PathBuf;
+use std::{fs::File, path::Path};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Dataset, FailedRefresh, SCHEMA_VERSION, Snapshot, SnapshotDraft, SnapshotMode, validate_date,
-    validate_hash, validate_timestamp,
+    AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, RawPayload,
+    SCHEMA_VERSION, Snapshot, SnapshotDraft, SnapshotMode, validate_date, validate_hash,
+    validate_timestamp,
 };
 use crate::policy::Policy;
+use crate::store::StagingStore;
 
 use collect::Collector;
 use parse::add_gap;
-use transport::{Provider, Request, Service};
+use transport::{Provider, ReadState, Request, Service, read_bounded};
+
+pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
+pub use reconcile::{
+    ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
+    reconcile_companyfacts_for_accession,
+};
+pub use sec::proxy_filing_for_source;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecTextMode {
@@ -47,6 +59,175 @@ pub fn refresh(
     policy: &Policy,
     policy_hash: &str,
 ) -> Result<SnapshotDraft> {
+    let (snapshot, payloads) = refresh_internal(options, policy, policy_hash, None)?;
+    Ok(SnapshotDraft { snapshot, payloads })
+}
+
+/// Refresh with an owner supplied, content-addressed per-security basis file.
+pub fn refresh_with_share_basis(
+    options: &RefreshOptions,
+    policy: &Policy,
+    policy_hash: &str,
+    input_path: Option<&Path>,
+) -> Result<SnapshotDraft> {
+    let Some(input_path) = input_path else {
+        return refresh(options, policy, policy_hash);
+    };
+    let payload = read_share_basis(input_path, &options.captured_at)?;
+    let entries = share_basis::parse_file(&payload)?;
+    let mut draft = refresh(options, policy, policy_hash)?;
+    if let Err(error) = share_basis::apply(&mut draft.snapshot, &entries, &payload.reference) {
+        return Err(blocked_share_basis(
+            ShareBasisFailure {
+                as_of: options.as_of.clone(),
+                captured_at: options.captured_at.clone(),
+                policy_hash: policy_hash.into(),
+                payloads: draft.payloads,
+                input: payload,
+                attempts: draft.snapshot.attempts,
+                gaps: draft.snapshot.gaps,
+                staged: false,
+            },
+            error,
+        ));
+    }
+    draft.snapshot.attempts.push(user_input_attempt(
+        &payload,
+        AttemptState::Success,
+        "owner share-basis metadata validated and captured",
+    ));
+    draft
+        .payloads
+        .try_reserve(1)
+        .map_err(|_| Error::Limit("share-basis payload allocation".into()))?;
+    draft.payloads.push(payload);
+    Ok(draft)
+}
+
+/// Acquire a snapshot while writing every received raw payload to a bounded
+/// staging store. Only the currently parsed response remains resident in RAM.
+pub fn refresh_into(
+    options: &RefreshOptions,
+    policy: &Policy,
+    policy_hash: &str,
+    stage: &mut StagingStore,
+) -> Result<Snapshot> {
+    refresh_internal(options, policy, policy_hash, Some(stage)).map(|(snapshot, _)| snapshot)
+}
+
+/// Staged refresh with an owner supplied, content-addressed share-basis file.
+pub fn refresh_into_with_share_basis(
+    options: &RefreshOptions,
+    policy: &Policy,
+    policy_hash: &str,
+    stage: &mut StagingStore,
+    input_path: Option<&Path>,
+) -> Result<Snapshot> {
+    let Some(input_path) = input_path else {
+        return refresh_into(options, policy, policy_hash, stage);
+    };
+    let payload = read_share_basis(input_path, &options.captured_at)?;
+    let entries = share_basis::parse_file(&payload)?;
+    let mut snapshot = refresh_into(options, policy, policy_hash, stage)?;
+    stage.put_payload(&payload)?;
+    if let Err(error) = share_basis::apply(&mut snapshot, &entries, &payload.reference) {
+        return Err(blocked_share_basis(
+            ShareBasisFailure {
+                as_of: options.as_of.clone(),
+                captured_at: options.captured_at.clone(),
+                policy_hash: policy_hash.into(),
+                payloads: Vec::new(),
+                input: payload,
+                attempts: snapshot.attempts,
+                gaps: snapshot.gaps,
+                staged: true,
+            },
+            error,
+        ));
+    }
+    snapshot.attempts.push(user_input_attempt(
+        &payload,
+        AttemptState::Success,
+        "owner share-basis metadata validated and captured",
+    ));
+    snapshot.payloads = stage.payload_refs()?;
+    Ok(snapshot)
+}
+
+fn read_share_basis(path: &Path, captured_at: &str) -> Result<RawPayload> {
+    let read = read_bounded(File::open(path)?, MAX_PAYLOAD_BYTES)?;
+    if !matches!(read.state, ReadState::Complete) {
+        return Err(Error::Limit(
+            "share-basis file exceeds the 32 MiB payload bound".into(),
+        ));
+    }
+    RawPayload::new(
+        "user_input",
+        Dataset::ShareBasisMetadata,
+        None,
+        captured_at,
+        read.bytes,
+    )
+}
+
+struct ShareBasisFailure {
+    as_of: String,
+    captured_at: String,
+    policy_hash: String,
+    payloads: Vec<RawPayload>,
+    input: RawPayload,
+    attempts: Vec<FetchAttempt>,
+    gaps: Vec<Gap>,
+    staged: bool,
+}
+
+fn blocked_share_basis(mut failure: ShareBasisFailure, error: Error) -> Error {
+    let reason = error.to_string();
+    if !failure.staged {
+        failure.payloads.push(failure.input.clone());
+    }
+    failure.gaps.push(Gap {
+        subject: None,
+        dataset: Dataset::ShareBasisMetadata,
+        code: "invalid_share_basis_input".into(),
+        detail: reason.clone(),
+    });
+    failure.attempts.push(user_input_attempt(
+        &failure.input,
+        AttemptState::Failed,
+        &reason,
+    ));
+    Error::RefreshBlocked {
+        reason: reason.clone(),
+        evidence: Box::new(FailedRefresh {
+            as_of: failure.as_of,
+            captured_at: failure.captured_at,
+            policy_hash: failure.policy_hash,
+            reason,
+            payloads: failure.payloads,
+            attempts: failure.attempts,
+            gaps: failure.gaps,
+        }),
+    }
+}
+
+fn user_input_attempt(payload: &RawPayload, state: AttemptState, detail: &str) -> FetchAttempt {
+    FetchAttempt {
+        source: payload.reference.source.clone(),
+        dataset: payload.reference.dataset.clone(),
+        subject: payload.reference.subject.clone(),
+        state,
+        payload_hash: Some(payload.reference.hash.clone()),
+        detail: detail.into(),
+    }
+}
+
+fn refresh_internal(
+    options: &RefreshOptions,
+    policy: &Policy,
+    policy_hash: &str,
+    staging: Option<&mut StagingStore>,
+) -> Result<(Snapshot, Vec<crate::model::RawPayload>)> {
     validate_date(&options.as_of)?;
     validate_timestamp(&options.captured_at)?;
     validate_hash(policy_hash)?;
@@ -55,21 +236,14 @@ pub fn refresh(
         Some(path) => Provider::fixture(path)?,
         None => Provider::live(policy),
     };
-    let mut collector = Collector::new(policy.data.max_attempts);
+    let mut collector = Collector::new(policy.data.max_attempts, staging);
     let result = acquire(options, policy, policy_hash, &mut provider, &mut collector);
     match result {
         Ok(mut snapshot) => {
-            snapshot.payloads = collector
-                .payloads
-                .iter()
-                .map(|payload| payload.reference.clone())
-                .collect();
+            snapshot.payloads = collector.references;
             snapshot.attempts = collector.attempts;
             snapshot.gaps = collector.gaps;
-            Ok(SnapshotDraft {
-                snapshot,
-                payloads: collector.payloads,
-            })
+            Ok((snapshot, collector.payloads))
         }
         Err(error) => {
             let reason = error.to_string();
@@ -98,7 +272,9 @@ fn acquire(
     collector: &mut Collector,
 ) -> Result<Snapshot> {
     let membership = universe::collect(options, provider, collector)?;
-    let mut entities = entities::collect(membership.members, provider, collector)?;
+    let mut members = membership.members;
+    entities::resolve_missing_ciks(&mut members, provider, collector)?;
+    let mut entities = entities::collect(members, provider, collector)?;
     enrich::entities(options, policy, provider, collector, &mut entities)?;
     let mut macro_series = enrich::macro_series(options, policy, provider, collector)?;
     add_gap(
@@ -107,13 +283,6 @@ fn acquire(
         Dataset::Income,
         "point_in_time_history_not_supported",
         "feed figures are current reported/restated observations; as_of filters periods and prices, not historical information availability",
-    )?;
-    add_gap(
-        &mut collector.gaps,
-        None,
-        Dataset::SecSubmissions,
-        "sec_fact_reconciliation_not_implemented",
-        "SEC companyfacts reconciliation is a later stage; retained feed numbers are not independently reconciled filing facts",
     )?;
     let mut issuers: Vec<_> = entities
         .issuers

@@ -1,5 +1,7 @@
 # Domain model — S1 snapshot acquisition and replay
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 Scope: acquire public-market source evidence, preserve it, publish an immutable snapshot, inspect and replay it. This is the first vertical slice. Investment calculations and research judgments are not performed.
 
 ## Language and ownership

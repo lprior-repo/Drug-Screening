@@ -1,78 +1,91 @@
-# Seven-filter S&P 500 screener
+# Seven-filter S&P 500 research screener
 
-**First vertical slice: deterministic snapshot acquisition, inspection and offline replay.**
+The Rust CLI turns a dated snapshot into a research queue, watchlist with trigger prices, and shortlist for an owner decision. FMP supplies financial statements and prices, SEC filings supply evidence, and FRED supplies CPI and the investment-grade yield. The acquisition command uses the network. The other commands use the local SQLite indexes and hashed files. Research takes place in external Claude sessions. The binary never calls a model or places a trade.
 
-The authoritative build contract is [docs/BUILD_SPEC.md](docs/BUILD_SPEC.md). This slice supplies the evidence foundation for the seven-filter screener. It does not yet calculate values, trigger prices, investment statuses or model judgments. No command calls a model. There is no async runtime.
+## Try it with the included data
 
-## Build
-
-Install Rust using rustup, then run from this directory:
+The release ZIP includes a Linux x86-64 executable. A Git clone contains the Rust source. The commands below use the bundled executable if present and build it otherwise. Rustup uses the dated toolchain from `rust-toolchain.toml`. Run these commands from the project directory in a POSIX shell.
 
 ```sh
-cargo build --locked
+BIN=./bin/screener
+if [ ! -x "$BIN" ]; then
+  cargo build --locked --release || exit 1
+  BIN=./target/release/screener
+fi
+DEMO=$(mktemp -d)
+SNAP=$("$BIN" --store "$DEMO/store" refresh --fixture fixtures/synthetic \
+  --as-of 2026-12-03 --captured-at 2026-12-03T00:00:00Z | awk 'NR==1 {print $2}')
+RUN=$("$BIN" --store "$DEMO/store" run --snapshot "$SNAP" | awk 'NR==1 {print $2}')
+"$BIN" --store "$DEMO/store" coverage --run "$RUN"
+"$BIN" --store "$DEMO/store" queue --run "$RUN"
+"$BIN" --store "$DEMO/store" explain --run "$RUN" --ticker FULL
+"$BIN" --store "$DEMO/store" pack --run "$RUN" --ticker FULL --part light --output "$DEMO/full-light.json"
+"$BIN" --store "$DEMO/store" export --run "$RUN" --format csv --output "$DEMO/results.csv"
+"$BIN" --store "$DEMO/store" replay --run "$RUN" --output "$DEMO/replayed.json"
+"$BIN" --store "$DEMO/store" qualify --snapshot "$SNAP" --output "$DEMO/qualification.json"
+```
+
+The fixture contains four securities and three issuers. An empty Ready list is expected. The independent acceptance test constructs an inexpensive synthetic share and walks it through the entire decision and audit workflow.
+
+```sh
 cargo test --locked
+cargo build --locked
+python3 tests/acceptance_cli.py target/debug/screener
 ```
 
-`rust-toolchain.toml` selects `nightly-2026-12-02`, including rustfmt and Clippy. `Cargo.lock` pins dependencies. The implementation uses blocking HTTP, SQLite, SHA-256 and decimal values serialized as strings.
+The Python acceptance harness uses Python 3.11+ and Linux `unshare`. All application code is Rust. The Linux release binary can also run the demo directly from this directory without compiling.
 
-## Run the self-contained synthetic example
+## Live capture
+
+For personal use FMP lists Premium at $69/month on monthly billing. Its published plan matrix includes current S&P 500 constituents and sufficient US annual history, unadjusted prices and splits. Actual coverage is measured on the resulting snapshot. A free FRED key, an SEC user agent with a genuine contact address, and a dated sponsor holdings file complete the acquisition inputs. [FMP endpoint and pricing table](https://site.financialmodelingprep.com/api/pricing-md) · [FRED API keys](https://fred.stlouisfed.org/docs/api/api_key.html) · [SEC data APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)
+
+Set `FMP_API_KEY`, `FRED_API_KEY` and `SEC_USER_AGENT` in the execution environment. The holdings CSV uses `ticker,name,as_of` and the effective date of the holdings. Supply the actual as-of date below. Refresh normally captures filing text. Use `--index-only` for acquisition without evidence packs.
 
 ```sh
-cargo run --locked -- --store data/demo refresh \
-  --fixture fixtures/synthetic \
-  --as-of 2026-12-03 \
-  --captured-at 2026-12-03T00:00:00Z
+screener --store data/live refresh --as-of YYYY-MM-DD --etf-holdings holdings.csv
 ```
 
-The receipt prints the snapshot ID. Substitute it for `SNAPSHOT_ID` below:
+When a holding lacks a CIK, refresh can look up its ticker in the SEC’s public company directory and retain the source record. A directory match identifies an issuer for EDGAR filing retrieval. Index membership still requires the dated FMP and sponsor cross-check. An HTTP 429 pauses requests to the affected provider and records skipped inputs while the other providers continue.
 
-```sh
-cargo run --locked -- --store data/demo coverage --snapshot SNAPSHOT_ID
-cargo run --locked -- --store data/demo explain --snapshot SNAPSHOT_ID --ticker SHORT
-cargo run --locked -- --store data/demo explain --snapshot SNAPSHOT_ID --ticker FULL --full full.json
-cargo run --locked -- --store data/demo verify --snapshot SNAPSHOT_ID
-cargo run --locked -- --store data/demo replay --snapshot SNAPSHOT_ID --output replay-a.json
-cargo run --locked -- --store data/demo replay --snapshot SNAPSHOT_ID --output replay-b.json
-cargo run --locked -- --store data/demo export --snapshot SNAPSHOT_ID --format csv --output securities.csv
+Raw receipt failures, missing fields and conflicts stay in the snapshot. The issuer owns the statements. A listing owns its price, share basis, trigger and status. `--share-basis` accepts dated evidence for split assumptions and economic claims. The object below illustrates the input shape with an invented issuer.
+
+```json
+{"schema_version":1,"securities":[{"ticker":"FULL","price_basis_date":"2026-12-02","diluted_shares_basis_date":"latest_fiscal_period_end","class_claim_multiplier":"1","economic_equivalence_group":"synthetic-common","reason":"Synthetic capital structure in the fixture"}]}
 ```
 
-The example has four synthetic securities across three issuers, including two share classes, missing fields and short history. It is never labeled as live data. Export paths must not already exist. Read-only commands require an existing store and cannot fetch replacement data. `replay` emits the canonical snapshot manifest and verifies every referenced raw payload; it does not run the later investment screen.
+Use a common economic basis only when the class rights and issuer denominator support it. Keep a named gap when allocation cannot be established. A per-issuer `[issuer_sector_groups]` setting in the policy can resolve mixed provider industries, such as credit services, into `standard`, `bank`, `insurer`, or `equity_reit`.
 
-## Live acquisition
+Where provider statements lack a required disclosure, `refresh --reported-facts FILE` accepts up to one file per issuer in normal use. Each file contains an issuer ID and annual facts. Each row carries the amount in whole units of the reporting currency, fiscal period end, report URL, location, and verbatim excerpt. These values are identified as operator transcriptions. The snapshot retains the exact input bytes. Existing observed values cannot be replaced by this import.
 
-Configure `FMP_API_KEY`, `FRED_API_KEY` and `SEC_USER_AGENT` through your shell environment or secret manager. The SEC identity should name the application and a real contact address. Do not paste keys into prompts, policy files or command arguments.
-
-```sh
-cargo run --locked -- --store data/live refresh \
-  --as-of 2026-12-03 \
-  --etf-holdings /absolute/path/etf-holdings.csv \
-  --sec-text
+```json
+{"issuer_id":"cik:0000000002","facts":[{"period_end":"2025-12-31","field":"fundsFromOperations","currency":"USD","amount":"20000000","report_url":"https://example.invalid/synthetic-report","location":"FFO table, row 12","quote":"Synthetic funds from operations (USD) 20,000,000"}]}
 ```
 
-Use the intended current acquisition date. As-of input does not create historical point-in-time data: feed statements may already include later restatements. The ETF interchange input has `ticker,name,as_of` columns; sponsor preambles, cash lines and symbol conversions require an explicit verified conversion. Undated, stale or mismatched holdings do not establish verified membership. SEC text fetching is enabled with `--sec-text`; without it the filing index is collected and omitted source text is recorded explicitly.
+Supported supplemental fields are `fundsFromOperations`, `realEstateDepreciationAndAmortization`, `gainOnSaleOfRealEstate`, `lossOnSaleOfRealEstate`, `goodwillImpairment`, and `financeLeasesOutsideDebt`. Expense, gain, loss and obligation components use positive magnitudes.
 
-Missing credentials or entitlements are named failures. An unusable universe produces a failed-refresh evidence record and no published snapshot. Individual company failures remain visible without dropping the member. Live Premium entitlements, full-index coverage and the ten-company reconciliation set are not established by the synthetic tests.
+## Research and owner decisions
 
-## Evidence and reproducibility
+The original decision framework is preserved in [FRAMEWORK.txt](docs/FRAMEWORK.txt). Each registry entry carries its exact source line, stable ID, filter, stage and evidence source. Guidance and section headings remain traceable. The required subset appears in each pack. [Question registry](questions.toml) · [Answer schema](schemas/research-answer.schema.json) · [Claude session skill](.claude/skills/seven-filter-research/SKILL.md)
 
-The store has a SQLite publication index, immutable `payloads/<sha256>` objects, canonical `manifests/<snapshot-id>` files, and separately archived failed refreshes. A snapshot becomes visible only after its objects have been validated, written and synced and the index transaction has committed. Interrupted writes can leave unindexed objects; those are not published snapshots. Automatic deletion is outside this slice.
+1. Use `queue --run ID` and `pack --run ID --ticker TICKER --part light --output PACK.json`. A research session reads the generated pack and writes its answers to a file.
+2. Use `ingest --run ID --input ANSWER.json`, then rerun `run --snapshot SNAPSHOT`. A new run freezes the selected answers. Older answers and runs remain available. An unsupported fail becomes Unknown. An accepted unfavorable filing quote can support a hard stop.
+3. Inside the research band, the program reconciles the latest comparable fiscal period with stored SEC company facts. Deep pack parts are `deep12`, `deep3`, `deep4`, `deep5`, `deep6`, and `deep7`. The growth lens requires Filter 6. Use `--web-evidence` with a JSON array of `{"url":"https://…","text":"captured text"}` entries when applicable.
+4. Enter a company-specific owner answer with `owner --snapshot SNAPSHOT --ticker TICKER --question ID --answer TEXT` and create a new run to include it in subsequent packs. Use `context --run ID` for run-level questions. Supply `run --cycle-note TEXT --cycle-answers answers.json` for the cycle assessment. The JSON object maps run-level question IDs to owner text.
+5. Inspect `explain --run ID --ticker TICKER --full details.json` for complete details, including verified answer versions. An owner can record a reasoned `decision --run ID --ticker TICKER --action accept|defer|decline --reason TEXT`. Final acceptance checks the owner’s Filter 7 inputs.
+6. Use `audit --run ID` for the reproducible sample. Generate each independent deep pack with `--audit` and ingest its answers. A new run compares the independent verdicts to the original rejection. `near-miss` and `diff --from ID --to ID` show borderline cases and status changes.
 
-Every observed number records the raw payload hash, provider, JSON location, fiscal period, unit, retrieval timestamp and transformations. `Value`, `Missing` and `NotApplicable` are distinct variants. Issuer statements are shared across listed share classes; each security keeps its own price and split history.
+## Reproduction and conventions
 
-The same snapshot replays to the same canonical bytes. Changes in acquisition timestamps produce a different capture; exact refresh idempotence uses the same supplied timestamps. Policy bytes are preserved and hashed within the snapshot. Later screening results will additionally bind the engine version, accepted research and explicit evaluation date.
+A run freezes the snapshot ID, program version, policy bytes, registry, owner inputs and immutable research references. `replay --run` verifies snapshot objects, reads the frozen references, recomputes the screen and checks its bytes against the saved result. `replay --snapshot` provides the raw snapshot manifest. `export --run` produces screened results. `export --snapshot` produces the raw inventory. Price changes on refresh do not rewrite old runs.
 
-Hash checking detects corruption and broken references. It does not authenticate a financial provider or prove economic correctness. This slice makes no value, price trigger, research pass or investment rejection claims. The four required coverage counters are visible; data qualification, light cards and deep questionnaires remain zero until their respective slices implement and verify those contracts. Raw price/history availability is reported separately.
+The operating-company calculations use GAAP operating income, checked decimal arithmetic and a cash/debt bridge. The current fiscal-year revenue scales average operating margin. Fiscal-period CPI uses the trailing twelve months ending in the fiscal month. The latest complete CPI window supplies the current-dollar reference. Five- and ten-year growth require actual elapsed endpoints. The policy specifies the mandatory reinvestment charge, discount rates, shock, certainty tiers and research band. A named missing value identifies an unavailable denominator, source or calculation.
 
-## Boundaries and current limits
+The included XNYS session calendar covers 1990 through 2035. Its list was generated using `exchange_calendars 4.13.4` and ships with the binary. Price age counts exchange sessions strictly after the close through the supplied as-of date. Future extraordinary closures require a calendar update. This calendar is used for US listings. [Session calendar](data-sources/xnys-sessions.txt) · [Calendar source](https://github.com/gerrymanoim/exchange_calendars)
 
-- At most 2,000 securities/issuers, 40 annual rows per issuer, 20,000 payload attributions, 32 MiB per payload and 512 MiB aggregate raw payload bytes per refresh. Exceeding a bound is a named error.
-- Whole-index annual/proxy HTML can exceed that aggregate bound. The current collector then archives a failed refresh; it does not silently drop filings. Streaming raw payloads to a staging store is a follow-on snapshot slice before qualifying bulk full-text acquisition.
-- At most three HTTP attempts, finite timeouts, fixed service hosts and no redirects. SEC spacing is at least 200 ms per process. Multiple independent refresh processes are not a coordinated SEC rate limiter; use one live refresh process.
-- Eleven annual observations are requested to preserve a potential ten-year growth endpoint. Comparability, annual CPI conversion, split/share normalization, financial-sector valuation and trading-day freshness qualification belong to the numeric slice.
-- Unsupported or ambiguous fields remain gaps: a lease aggregate is not silently treated as finance leases; preferred-stock par is not silently assumed to be economic preferred equity; equity REIT FFO and goodwill impairments are not invented.
-- Snapshot publication uses local filesystem durability and SQLite rollback journals. A hostile process with write access to the same directories is outside the isolation guarantee.
-- SEC filing section extraction, research packs and the external session workflow are later slices. This program never opens a Claude/OpenAI API connection.
+## Qualification references
 
-## Small-slice work plan
+`qualify --snapshot ID --references FILE --output REPORT.json` compares ten human-attested filing references, six fields each, against the exact SEC Company Facts payload and a same-period financial statement. The offline-derived [blank reviewer worksheet](evidence/reference-review/worksheet.csv) and [completion guide](evidence/reference-review/README.md) propose candidates and filing bindings but contain no human values and are intentionally non-importable. Copy the worksheet outside the Git checkout before adding reviewer information. The frozen December 2 snapshot has no FMP annual statement records, so it cannot complete the six-field comparison even after the SEC filing values are reviewed.
 
-See [docs/SLICES.md](docs/SLICES.md) for the next deliverables and acceptance boundaries. See [docs/contract.md](docs/contract.md) for the domain-model handoff and [docs/VERIFICATION.md](docs/VERIFICATION.md) for executed checks, unavailable gates and residual risks.
+## Verification
+
+The source and acceptance results for this delivery are in [VERIFICATION.md](docs/VERIFICATION.md). The documents under `evidence/` and [the slice-one verification report](docs/SLICE_01_VERIFICATION.md) came with the original archive. Live feed entitlements, ten hand-reconciled real issuers, the live filing extraction rate and actual Claude session usage require operational evidence.

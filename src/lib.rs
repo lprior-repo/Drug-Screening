@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+pub mod archive;
+pub mod calendar;
+pub mod decision;
 pub mod error;
 pub mod model;
+pub mod numeric;
 pub mod policy;
+pub mod qualification;
 pub mod report;
+pub mod research;
 pub mod sources;
 pub mod store;
 

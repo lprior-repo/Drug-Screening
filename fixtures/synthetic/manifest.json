@@ -249,6 +249,32 @@
       "path": "fred/CPIAUCSL.json",
       "retrieved_at": "2026-12-03T00:00:00Z",
       "status": 200
+    },
+    {
+      "source": "sec",
+      "dataset": "sec_company_facts",
+      "subject": "cik:0000000002",
+      "path": "sec/0000000002/companyfacts.json",
+      "retrieved_at": "2026-12-03T00:00:00Z",
+      "status": 200
+    },
+    {
+      "source": "sec",
+      "dataset": "sec_submission_history",
+      "subject": "cik:0000000001",
+      "endpoint": "submissions/CIK0000000001-submissions-001.json",
+      "path": "sec/0000000001/history.json",
+      "retrieved_at": "2026-12-03T00:00:00Z",
+      "status": 200
+    },
+    {
+      "source": "sec",
+      "dataset": "sec_submission_history",
+      "subject": "cik:0000000002",
+      "endpoint": "submissions/CIK0000000002-submissions-001.json",
+      "path": "sec/0000000002/history.json",
+      "retrieved_at": "2026-12-03T00:00:00Z",
+      "status": 200
     }
   ]
 }

@@ -4,33 +4,41 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::model::{
     AttemptState, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, MAX_SNAPSHOT_PAYLOAD_BYTES,
-    RawPayload,
+    PayloadRef, RawPayload,
 };
+use crate::store::StagingStore;
 
 use super::parse::add_gap;
 use super::transport::{Delivery, Provider, ReadState, Received, Request, Retry, read_bounded};
 
 const MAX_ATTEMPTS_RECORDED: usize = MAX_PAYLOADS.saturating_mul(3);
+const MAX_STAGED_CAPTURE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 // Publication appends the exact policy bytes (policy loader caps them at256KiB).
 // Leave room for that attribution and one entire bounded response before I/O.
 const POLICY_RESERVE_BYTES: u64 = 256 * 1024;
 
-pub(super) struct Collector {
+pub(super) struct Collector<'a> {
     pub payloads: Vec<RawPayload>,
+    pub references: Vec<PayloadRef>,
+    current: Option<(usize, RawPayload)>,
     pub attempts: Vec<FetchAttempt>,
     pub gaps: Vec<Gap>,
     bytes: u64,
     max_attempts: u32,
+    staging: Option<&'a mut StagingStore>,
 }
 
-impl Collector {
-    pub fn new(max_attempts: u32) -> Self {
+impl<'a> Collector<'a> {
+    pub fn new(max_attempts: u32, staging: Option<&'a mut StagingStore>) -> Self {
         Self {
             payloads: Vec::new(),
+            references: Vec::new(),
+            current: None,
             attempts: Vec::new(),
             gaps: Vec::new(),
             bytes: 0,
             max_attempts,
+            staging,
         }
     }
 
@@ -66,6 +74,17 @@ impl Collector {
                         request.subject.as_deref(),
                         request.dataset.clone(),
                         code,
+                        detail,
+                    )?;
+                    return Ok(None);
+                }
+                Delivery::Throttled { detail } => {
+                    self.attempt(request, &source, AttemptState::Failed, None, detail.clone())?;
+                    add_gap(
+                        &mut self.gaps,
+                        request.subject.as_deref(),
+                        request.dataset.clone(),
+                        "provider_throttled",
                         detail,
                     )?;
                     return Ok(None);
@@ -169,9 +188,29 @@ impl Collector {
     }
 
     pub fn payload(&self, index: usize) -> Result<&RawPayload> {
+        if let Some((current_index, payload)) = &self.current
+            && *current_index == index
+        {
+            return Ok(payload);
+        }
         self.payloads
             .get(index)
             .ok_or_else(|| Error::Integrity("received payload index absent".into()))
+    }
+
+    pub fn payload_and_gaps(&mut self, index: usize) -> Result<(&RawPayload, &mut Vec<Gap>)> {
+        let payload = if let Some((current_index, payload)) = &self.current {
+            if *current_index == index {
+                Some(payload)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .or_else(|| self.payloads.get(index))
+        .ok_or_else(|| Error::Integrity("received payload index absent".into()))?;
+        Ok((payload, &mut self.gaps))
     }
 
     pub fn parse_gap(&mut self, request: &Request, error: &Error) -> Result<()> {
@@ -199,8 +238,13 @@ impl Collector {
             .checked_add(MAX_PAYLOAD_BYTES)
             .and_then(|bytes| bytes.checked_add(POLICY_RESERVE_BYTES))
             .ok_or_else(|| Error::Limit("response reservation overflow".into()))?;
-        if required > MAX_SNAPSHOT_PAYLOAD_BYTES
-            || self.payloads.len() >= MAX_PAYLOADS.saturating_sub(1)
+        let max_bytes = if self.staging.is_some() {
+            MAX_STAGED_CAPTURE_BYTES
+        } else {
+            MAX_SNAPSHOT_PAYLOAD_BYTES
+        };
+        if required > max_bytes
+            || self.references.len() >= MAX_PAYLOADS.saturating_sub(1)
             || self.attempts.len() >= MAX_ATTEMPTS_RECORDED.saturating_sub(1)
         {
             return Err(Error::Limit("no capacity reserved for another full response and the policy; request not sent; prior evidence retained".into()));
@@ -258,16 +302,36 @@ impl Collector {
             .bytes
             .checked_add(payload.reference.bytes)
             .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
-        if bytes > MAX_SNAPSHOT_PAYLOAD_BYTES || self.payloads.len() >= MAX_PAYLOADS {
+        let max_bytes = if self.staging.is_some() {
+            MAX_STAGED_CAPTURE_BYTES
+        } else {
+            MAX_SNAPSHOT_PAYLOAD_BYTES
+        };
+        if bytes > max_bytes || self.references.len() >= MAX_PAYLOADS {
             return Err(Error::Limit(
-                "refresh exceeds 512 MiB or 20,000 payload attributions".into(),
+                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
             ));
         }
-        self.payloads
+        self.references
             .try_reserve(1)
-            .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
-        let index = self.payloads.len();
-        self.payloads.push(payload);
+            .map_err(|_| Error::Limit("payload reference allocation".into()))?;
+        let index = self.references.len();
+        let reference = match self.staging.as_deref_mut() {
+            Some(staging) => staging.put_payload(&payload)?,
+            None => payload.reference.clone(),
+        };
+        if reference != payload.reference {
+            return Err(Error::Integrity("staged payload reference mismatch".into()));
+        }
+        self.references.push(reference);
+        if self.staging.is_some() {
+            self.current = Some((index, payload));
+        } else {
+            self.payloads
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
+            self.payloads.push(payload);
+        }
         self.bytes = bytes;
         Ok(index)
     }

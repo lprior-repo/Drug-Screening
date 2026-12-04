@@ -1,5 +1,7 @@
 # Contract — S1: acquire → validate → publish → replay
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 ## Goal
 
 Produce a usable Rust snapshot command path with no AI/model dependency. Preserve every member that the membership inputs identify, retain exact evidence and gaps, publish atomically, and replay verified bytes offline.

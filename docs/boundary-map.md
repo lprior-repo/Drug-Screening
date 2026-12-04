@@ -1,5 +1,7 @@
 # Boundary map — S1
 
+> Historical slice-one design supplied with the starting archive. See the current [operator guide](../README.md) and [delivery plan](SLICES.md).
+
 | Boundary | Responsibility | Prohibited capability |
 | --- | --- | --- |
 | `sources` | Blocking FMP/FRED/SEC I/O; local fixtures; exact bytes; parsing and attribution | Investment verdicts or model calls |

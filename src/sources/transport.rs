@@ -5,7 +5,7 @@
 //! SEC identity, request rate, and archive paths:
 //! <https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data>.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -20,8 +20,11 @@ use crate::policy::Policy;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
 const BUFFER_BYTES: usize = 8192;
+const DEFAULT_429_COOLDOWN: Duration = Duration::from_secs(60);
+const MIN_429_COOLDOWN: Duration = Duration::from_secs(1);
+const MAX_429_COOLDOWN: Duration = Duration::from_secs(900);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Service {
     Fmp,
     Fred,
@@ -134,9 +137,12 @@ pub(super) enum Delivery {
     NotConfigured {
         detail: String,
     },
+    Throttled {
+        detail: String,
+    },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Retry {
     Stop,
     Allowed,
@@ -195,6 +201,8 @@ struct FixtureEntry {
     path: PathBuf,
     retrieved_at: String,
     status: u16,
+    #[serde(default)]
+    endpoint: Option<String>,
 }
 
 pub(super) struct FixtureProvider {
@@ -228,8 +236,14 @@ impl FixtureProvider {
         let mut keys = BTreeSet::new();
         for entry in &manifest.payloads {
             validate_entry(&root, entry)?;
-            if !keys.insert((entry.dataset.clone(), entry.subject.clone())) {
-                return Err(Error::Invalid("duplicate fixture dataset/subject".into()));
+            if !keys.insert((
+                entry.dataset.clone(),
+                entry.subject.clone(),
+                entry.endpoint.clone(),
+            )) {
+                return Err(Error::Invalid(
+                    "duplicate fixture dataset/subject/endpoint".into(),
+                ));
             }
         }
         Ok(Self {
@@ -239,10 +253,14 @@ impl FixtureProvider {
     }
 
     fn fetch(&self, request: &Request) -> Result<Delivery> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.dataset == request.dataset && entry.subject == request.subject);
+        let entry = self.entries.iter().find(|entry| {
+            entry.dataset == request.dataset
+                && entry.subject == request.subject
+                && entry
+                    .endpoint
+                    .as_deref()
+                    .is_none_or(|endpoint| endpoint == request.endpoint)
+        });
         let Some(entry) = entry else {
             return Ok(Delivery::NotConfigured {
                 detail: "synthetic fixture has no payload for this dataset and subject".into(),
@@ -269,7 +287,14 @@ impl FixtureProvider {
             ));
         }
         let read = read_bounded(File::open(path)?, MAX_PAYLOAD_BYTES)?;
-        classify_body(read, &entry.retrieved_at, entry.status, Retry::Stop)
+        classify_body(
+            read,
+            &entry.retrieved_at,
+            entry.status,
+            Retry::Stop,
+            None,
+            false,
+        )
     }
 }
 
@@ -292,6 +317,9 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
             .subject
             .as_ref()
             .is_some_and(|subject| subject.len() > 128)
+        || entry.endpoint.as_ref().is_some_and(|endpoint| {
+            endpoint.is_empty() || endpoint.len() > 512 || endpoint.chars().any(char::is_control)
+        })
     {
         return Err(Error::Invalid("invalid fixture status or subject".into()));
     }
@@ -350,11 +378,17 @@ pub(super) struct LiveProvider {
     sec_spacing: Duration,
     last_feed: Option<Instant>,
     last_sec: Option<Instant>,
+    cooldowns: BTreeMap<Service, Option<Instant>>,
 }
 
 impl LiveProvider {
     fn new(policy: &Policy) -> Self {
         let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .https_only(true)
             .http_status_as_error(false)
             .max_redirects(0)
@@ -368,10 +402,28 @@ impl LiveProvider {
             sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
             last_feed: None,
             last_sec: None,
+            cooldowns: BTreeMap::new(),
         }
     }
 
     fn fetch(&mut self, request: &Request) -> Result<Delivery> {
+        if let Some(cooldown) = self.cooldowns.get(&request.service).copied() {
+            let detail = match cooldown {
+                None => Some("provider disabled for the remainder of this refresh after an unrepresentable Retry-After".into()),
+                Some(until) => until
+                    .checked_duration_since(Instant::now())
+                    .filter(|duration| !duration.is_zero())
+                    .map(|remaining| {
+                        let seconds = remaining
+                            .as_secs()
+                            .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                        format!("provider cooldown active; request skipped for at least {seconds} seconds")
+                    }),
+            };
+            if let Some(detail) = detail {
+                return Ok(Delivery::Throttled { detail });
+            }
+        }
         if self.credentials.get(request.service).is_none() {
             let name = match request.service {
                 Service::Fmp => "FMP_API_KEY",
@@ -391,8 +443,41 @@ impl LiveProvider {
         match response {
             Ok(mut response) => {
                 let status = response.status().as_u16();
+                let cooldown = if status == 429 {
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok());
+                    let cooldown =
+                        cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
+                    let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
+                    self.cooldowns.insert(request.service, until);
+                    Some(cooldown)
+                } else {
+                    None
+                };
                 let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
-                classify_body(read, &timestamp, status, Retry::Allowed)
+                let mut delivery = classify_body(
+                    read,
+                    &timestamp,
+                    status,
+                    Retry::Allowed,
+                    self.credentials.get(request.service),
+                    true,
+                )?;
+                if let (Some(cooldown), Delivery::Failed { detail, .. }) = (cooldown, &mut delivery)
+                {
+                    *detail = cooldown.map_or_else(
+                        || format!("{detail}; provider disabled for the remainder of this refresh"),
+                        |duration| {
+                            format!(
+                                "{detail}; provider cooldown set to {} seconds",
+                                duration.as_secs()
+                            )
+                        },
+                    );
+                }
+                Ok(delivery)
             }
             Err(_) => Ok(Delivery::Failed {
                 body: None,
@@ -413,7 +498,14 @@ impl LiveProvider {
                 request.endpoint
             ),
             Service::Fred => format!("https://api.stlouisfed.org/{}", request.endpoint),
-            Service::Sec if request.dataset == Dataset::SecSubmissions => {
+            Service::Sec
+                if matches!(
+                    request.dataset,
+                    Dataset::SecSubmissions
+                        | Dataset::SecCompanyFacts
+                        | Dataset::SecSubmissionHistory
+                ) =>
+            {
                 format!("https://data.sec.gov/{}", request.endpoint)
             }
             Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
@@ -453,49 +545,266 @@ impl LiveProvider {
     }
 }
 
-fn classify_body(read: ReadBody, timestamp: &str, status: u16, retry: Retry) -> Result<Delivery> {
+fn classify_body(
+    read: ReadBody,
+    timestamp: &str,
+    status: u16,
+    retry: Retry,
+    credential: Option<&str>,
+    suppress_provider_body: bool,
+) -> Result<Delivery> {
     validate_timestamp(timestamp)?;
-    let body = Received {
-        bytes: read.bytes,
-        retrieved_at: timestamp.into(),
-    };
+    if !(200..=299).contains(&status) {
+        let code = if status == 429 {
+            "rate_limited"
+        } else if matches!(status, 401..=403) {
+            "entitlement_or_auth"
+        } else {
+            "http_status"
+        };
+        let body = if suppress_provider_body {
+            None
+        } else {
+            Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            })
+        };
+        return Ok(Delivery::Failed {
+            body,
+            code,
+            detail: if suppress_provider_body {
+                format!("HTTP {status}; provider response body discarded")
+            } else {
+                format!("HTTP {status}; fixture response body retained")
+            },
+            retry: if status == 429 {
+                Retry::Stop
+            } else if status >= 500 {
+                retry
+            } else {
+                Retry::Stop
+            },
+        });
+    }
+    let echoes_credential = credential.is_some_and(|secret| {
+        !secret.is_empty()
+            && read
+                .bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes())
+    });
+    if echoes_credential {
+        return Ok(Delivery::Failed {
+            body: None,
+            code: "credential_echo_suppressed",
+            detail: "response contained the configured credential; response body discarded".into(),
+            retry: Retry::Stop,
+        });
+    }
     match read.state {
         ReadState::Truncated => Ok(Delivery::Failed {
-            body: Some(body),
+            body: Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            }),
             code: "response_too_large",
             detail: "response exceeds 32 MiB; retained bounded prefix, never parsed as complete"
                 .into(),
             retry: Retry::Stop,
         }),
         ReadState::Interrupted => Ok(Delivery::Failed {
-            body: Some(body),
+            body: Some(Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            }),
             code: "incomplete_response",
             detail: "response interrupted; received prefix retained, never parsed as complete"
                 .into(),
             retry,
         }),
-        ReadState::Complete if (200..=299).contains(&status) => {
-            Ok(Delivery::Received { body, status })
+        ReadState::Complete => Ok(Delivery::Received {
+            body: Received {
+                bytes: read.bytes,
+                retrieved_at: timestamp.into(),
+            },
+            status,
+        }),
+    }
+}
+
+fn cooldown_from_retry_after(
+    retry_after: Option<&str>,
+    now: time::OffsetDateTime,
+) -> Option<Duration> {
+    let Some(value) = retry_after.map(str::trim) else {
+        return Some(DEFAULT_429_COOLDOWN);
+    };
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match value.parse::<u64>() {
+            Ok(seconds) if seconds <= MAX_429_COOLDOWN.as_secs() => {
+                Some(Duration::from_secs(seconds.max(MIN_429_COOLDOWN.as_secs())))
+            }
+            Ok(_) | Err(_) => None,
+        };
+    }
+    let Some(retry_at) =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()
+    else {
+        return Some(DEFAULT_429_COOLDOWN);
+    };
+    let seconds = retry_at
+        .unix_timestamp()
+        .checked_sub(now.unix_timestamp())?;
+    if seconds <= 0 {
+        return Some(MIN_429_COOLDOWN);
+    }
+    u64::try_from(seconds)
+        .ok()
+        .filter(|seconds| *seconds <= MAX_429_COOLDOWN.as_secs())
+        .map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{
+        DEFAULT_429_COOLDOWN, Delivery, ReadBody, ReadState, Retry, classify_body,
+        cooldown_from_retry_after,
+    };
+
+    const TIME: &str = "2026-12-03T00:00:00Z";
+
+    fn body(bytes: &[u8]) -> ReadBody {
+        ReadBody {
+            bytes: bytes.to_vec(),
+            state: ReadState::Complete,
         }
-        ReadState::Complete => {
-            let code = if matches!(status, 401..=403) {
-                "entitlement_or_auth"
-            } else {
-                "http_status"
-            };
-            let retry = if status == 429 || status >= 500 {
-                retry
-            } else {
-                Retry::Stop
-            };
-            Ok(Delivery::Failed {
+    }
+
+    #[test]
+    fn live_http_error_discards_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"provider secret details"),
+            TIME,
+            401,
+            Retry::Allowed,
+            Some("key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None,
+                code,
+                detail,
+                ..
+            } => {
+                assert_eq!(code, "entitlement_or_auth");
+                assert_eq!(detail, "HTTP 401; provider response body discarded");
+            }
+            _ => return Err("live error response was not suppressed".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rate_limit_stops_immediate_retries_and_discards_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"quota details"),
+            TIME,
+            429,
+            Retry::Allowed,
+            Some("key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None,
+                code,
+                retry,
+                ..
+            } => {
+                assert_eq!(code, "rate_limited");
+                assert_eq!(retry, Retry::Stop);
+            }
+            _ => return Err("429 response was not suppressed and stopped".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_after_is_bounded_and_defaults_conservatively() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now =
+            time::OffsetDateTime::parse(TIME, &time::format_description::well_known::Rfc3339)?;
+        assert_eq!(
+            cooldown_from_retry_after(Some("45"), now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            cooldown_from_retry_after(None, now),
+            Some(DEFAULT_429_COOLDOWN)
+        );
+        assert_eq!(
+            cooldown_from_retry_after(Some(" "), now),
+            Some(DEFAULT_429_COOLDOWN)
+        );
+        assert_eq!(cooldown_from_retry_after(Some("86400"), now), None);
+        let retry_at = (now + Duration::from_secs(90))
+            .format(&time::format_description::well_known::Rfc2822)?;
+        assert_eq!(
+            cooldown_from_retry_after(Some(&retry_at), now),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            cooldown_from_retry_after(Some("Thu, 3 Dec 2026 00:01:30 GMT"), now),
+            Some(Duration::from_secs(90))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_http_error_retains_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"synthetic denial"),
+            TIME,
+            403,
+            Retry::Stop,
+            None,
+            false,
+        )?;
+        match delivery {
+            Delivery::Failed {
                 body: Some(body),
                 code,
-                detail: format!(
-                    "HTTP {status}; body retained; credential and entitlement access unverified"
-                ),
-                retry,
-            })
+                ..
+            } => {
+                assert_eq!(code, "entitlement_or_auth");
+                assert_eq!(body.bytes, b"synthetic denial");
+            }
+            _ => return Err("fixture error body was not retained".into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn live_success_echoing_credential_discards_body() -> Result<(), Box<dyn std::error::Error>> {
+        let delivery = classify_body(
+            body(b"ok:secret-key"),
+            TIME,
+            200,
+            Retry::Allowed,
+            Some("secret-key"),
+            true,
+        )?;
+        match delivery {
+            Delivery::Failed {
+                body: None, code, ..
+            } => assert_eq!(code, "credential_echo_suppressed"),
+            _ => return Err("credential echo was not suppressed".into()),
+        }
+        Ok(())
     }
 }

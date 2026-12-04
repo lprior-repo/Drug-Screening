@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use rust_decimal::Decimal;
+
 use crate::error::{Error, Result};
 use crate::model::{Dataset, Issuer, MacroSeries};
 use crate::policy::Policy;
@@ -26,7 +28,13 @@ pub(super) fn entities(
             provider,
             collector,
         )?;
-        sec_sources(&work.issuer, options, provider, collector)?;
+        sec_sources(
+            &mut work.issuer,
+            options,
+            policy.quality.restatement_years,
+            provider,
+            collector,
+        )?;
     }
     for work in &mut entities.securities {
         security(work, options, provider, collector)?;
@@ -56,11 +64,11 @@ fn annuals(
             policy.data.requested_annual_years.max(11).to_string(),
         ));
         if let Some(index) = collector.fetch(provider, &request)? {
-            let payload = collector
-                .payloads
-                .get(index)
-                .ok_or_else(|| Error::Integrity("statement payload index absent".into()))?;
-            match fmp::statement(payload, &issuer.id, ticker, as_of, &mut collector.gaps) {
+            let parsed = {
+                let (payload, gaps) = collector.payload_and_gaps(index)?;
+                fmp::statement(payload, &issuer.id, ticker, as_of, gaps)
+            };
+            match parsed {
                 Ok(records) => fmp::merge_annuals(
                     &mut merged,
                     records,
@@ -75,36 +83,59 @@ fn annuals(
     fmp::fill_missing_years(&mut merged, &issuer.id, &mut collector.gaps)?;
     issuer.annuals = merged.into_values().collect();
     history(issuer, policy, collector)?;
-    for (dataset, code, detail) in [
-        (
+    if has_positive_field(issuer, "capitalLeaseObligations")
+        && has_positive_field(issuer, "totalDebt")
+    {
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
             Dataset::Balance,
             "finance_lease_scope_unverified",
-            "capitalLeaseObligations is retained when supplied; finance-only lease scope and overlap with totalDebt require filing reconciliation",
-        ),
-        (
+            "reported capitalLeaseObligations is available, but its overlap with totalDebt is not stated by the feed",
+        )?;
+    }
+    if has_positive_field(issuer, "preferredStock") {
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
             Dataset::Balance,
             "preferred_equity_scope_unverified",
-            "preferredStock is retained when supplied; redemption/liquidation preferences are not extracted",
-        ),
-        (
+            "reported preferredStock is available; redemption/liquidation preferences are not extracted",
+        )?;
+    }
+    if has_positive_field(issuer, "goodwill") {
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
             Dataset::Income,
-            "goodwill_impairment_not_implemented",
-            "separate goodwill impairment amounts are not mapped from source filings",
-        ),
-        (
+            "goodwill_impairment_data_unavailable",
+            "separate goodwill impairment amount is absent from the mapped feed fields",
+        )?;
+    }
+    let sector_group = issuer
+        .industry
+        .as_ref()
+        .and_then(|industry| policy.sector_groups.get(industry));
+    if sector_group.is_some_and(|group| group == "equity_reit") {
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
             Dataset::CashFlow,
-            "funds_from_operations_not_implemented",
-            "REIT funds from operations and maintenance allowance inputs are not collected by a dedicated adapter",
-        ),
-        (
-            Dataset::Income,
-            "share_basis_unverified",
-            "diluted shares are as reported by the provider; split basis and economic share-class allocation are not reconciled",
-        ),
-    ] {
-        add_gap(&mut collector.gaps, Some(&issuer.id), dataset, code, detail)?;
+            "reit_ffo_inputs_unavailable",
+            "dedicated FFO and property-sale gain inputs are absent; REIT value remains unavailable rather than inferred from net income",
+        )?;
     }
     Ok(())
+}
+
+fn has_positive_field(issuer: &Issuer, key: &str) -> bool {
+    issuer.annuals.iter().any(|annual| {
+        annual
+            .fields
+            .get(key)
+            .and_then(crate::model::Observation::amount)
+            .is_some_and(|amount| amount > Decimal::ZERO)
+    })
 }
 
 fn history(issuer: &Issuer, policy: &Policy, collector: &mut Collector) -> Result<()> {
@@ -235,17 +266,17 @@ fn security(
         .push(("from", offset_date(&options.as_of, 30)?));
     request.query.push(("to", options.as_of.clone()));
     if let Some(index) = collector.fetch(provider, &request)? {
-        let payload = collector
-            .payloads
-            .get(index)
-            .ok_or_else(|| Error::Integrity("price payload index absent".into()))?;
-        match fmp::price(
-            payload,
-            ticker,
-            work.currency.as_deref(),
-            &options.as_of,
-            &mut collector.gaps,
-        ) {
+        let parsed = {
+            let (payload, gaps) = collector.payload_and_gaps(index)?;
+            fmp::price(
+                payload,
+                ticker,
+                work.currency.as_deref(),
+                &options.as_of,
+                gaps,
+            )
+        };
+        match parsed {
             Ok((price, date)) => {
                 work.security.price = price;
                 work.security.price_date = date;
@@ -255,34 +286,30 @@ fn security(
     }
     let request = fmp_request(Dataset::Splits, ticker, "splits");
     if let Some(index) = collector.fetch(provider, &request)? {
-        let payload = collector
-            .payloads
-            .get(index)
-            .ok_or_else(|| Error::Integrity("split payload index absent".into()))?;
-        match fmp::splits(payload, ticker, &options.as_of, &mut collector.gaps) {
+        let parsed = {
+            let (payload, gaps) = collector.payload_and_gaps(index)?;
+            fmp::splits(payload, ticker, &options.as_of, gaps)
+        };
+        match parsed {
             Ok(splits) => work.security.splits = splits,
             Err(error) => collector.parse_gap(&request, &error)?,
         }
     }
-    add_gap(
-        &mut collector.gaps,
-        Some(ticker),
-        Dataset::Prices,
-        "trading_day_freshness_not_implemented",
-        "closing date retained; exchange holiday calendar and five-trading-day freshness check belong to the deterministic screen",
-    )?;
     Ok(())
 }
 
 fn sec_sources(
-    issuer: &Issuer,
+    issuer: &mut Issuer,
     options: &RefreshOptions,
+    history_years: u32,
     provider: &mut Provider,
     collector: &mut Collector,
 ) -> Result<()> {
     let Some(cik) = &issuer.cik else {
         for dataset in [
             Dataset::SecSubmissions,
+            Dataset::SecSubmissionHistory,
+            Dataset::SecCompanyFacts,
             Dataset::AnnualReport,
             Dataset::Proxy,
         ] {
@@ -300,8 +327,20 @@ fn sec_sources(
                 "SEC acquisition requires a verified CIK",
             )?;
         }
+        issuer.filing_history_complete = Some(false);
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
+            Dataset::SecSubmissions,
+            "sec_filing_history_incomplete",
+            "verified CIK is required to establish the five-year filing history; stored answers cannot be assumed current",
+        )?;
         return Ok(());
     };
+    let history_days = i64::from(history_years)
+        .checked_mul(366)
+        .ok_or_else(|| Error::Limit("SEC filing-history range".into()))?;
+    let history_start = offset_date(&options.as_of, history_days)?;
     let request = Request {
         dataset: Dataset::SecSubmissions,
         subject: Some(issuer.id.clone()),
@@ -309,19 +348,28 @@ fn sec_sources(
         endpoint: format!("submissions/CIK{cik}.json"),
         query: Vec::new(),
     };
-    let documents = match collector.fetch(provider, &request)? {
+    let facts_request = Request {
+        dataset: Dataset::SecCompanyFacts,
+        subject: Some(issuer.id.clone()),
+        service: Service::Sec,
+        endpoint: format!("api/xbrl/companyfacts/CIK{cik}.json"),
+        query: Vec::new(),
+    };
+    if let Some(index) = collector.fetch(provider, &facts_request)? {
+        let parsed = sec::validate_companyfacts(collector.payload(index)?, cik);
+        if let Err(error) = parsed {
+            collector.parse_gap(&facts_request, &error)?;
+        }
+    }
+    let mut documents = match collector.fetch(provider, &request)? {
         Some(index) => {
-            let payload = collector
-                .payloads
-                .get(index)
-                .ok_or_else(|| Error::Integrity("SEC payload index absent".into()))?;
-            match sec::index(
-                payload,
-                &issuer.id,
+            let parsed = sec::index(
+                collector.payload(index)?,
                 cik,
                 &options.as_of,
-                &mut collector.gaps,
-            ) {
+                &history_start,
+            );
+            match parsed {
                 Ok(documents) => Some(documents),
                 Err(error) => {
                     collector.parse_gap(&request, &error)?;
@@ -331,6 +379,53 @@ fn sec_sources(
         }
         None => None,
     };
+    let mut filing_history_complete = documents
+        .as_ref()
+        .is_some_and(|documents| documents.history_complete);
+    if let Some(documents) = &mut documents {
+        for file in documents.history_files.clone() {
+            let history_request = sec::history_request(&file, &issuer.id);
+            match collector.fetch(provider, &history_request)? {
+                Some(index) => {
+                    let parsed = sec::history(
+                        collector.payload(index)?,
+                        cik,
+                        &options.as_of,
+                        &history_start,
+                    );
+                    match parsed {
+                        Ok(history) => sec::merge(documents, history),
+                        Err(error) => {
+                            filing_history_complete = false;
+                            collector.parse_gap(&history_request, &error)?;
+                        }
+                    }
+                }
+                None => filing_history_complete = false,
+            }
+        }
+        if let Some(detail) = &documents.annual_selection_issue {
+            add_gap(
+                &mut collector.gaps,
+                Some(&issuer.id),
+                Dataset::SecSubmissions,
+                "annual_filing_period_unresolved",
+                detail,
+            )?;
+        }
+    }
+    issuer.filing_history_complete = Some(filing_history_complete);
+    if !filing_history_complete {
+        add_gap(
+            &mut collector.gaps,
+            Some(&issuer.id),
+            Dataset::SecSubmissions,
+            "sec_filing_history_incomplete",
+            format!(
+                "SEC submissions do not establish continuous coverage from {history_start} through as_of; stale stored answers cannot be reused"
+            ),
+        )?;
+    }
     for dataset in [Dataset::AnnualReport, Dataset::Proxy] {
         let document = documents.as_ref().and_then(|documents| {
             if dataset == Dataset::AnnualReport {
@@ -348,6 +443,39 @@ fn sec_sources(
             provider,
             collector,
         )?;
+    }
+    if let Some(documents) = &documents {
+        for amendment in &documents.annual_amendments {
+            sec_document(
+                issuer,
+                cik,
+                Dataset::AnnualReportAmendment,
+                Some(amendment),
+                options.sec_text,
+                provider,
+                collector,
+            )?;
+        }
+        if documents.annual_selection_issue.is_some()
+            && documents.filings.iter().any(|filing| filing.amended_annual)
+        {
+            let request = Request {
+                dataset: Dataset::AnnualReportAmendment,
+                subject: Some(issuer.id.clone()),
+                service: Service::Sec,
+                endpoint: "unresolved-annual-amendment-context".into(),
+                query: Vec::new(),
+            };
+            collector.not_requested(
+                &request,
+                provider.synthetic(),
+                "annual_amendment_context_unresolved",
+                "annual amendment bodies were not assigned to a unique latest-period original",
+            )?;
+        }
+    }
+    if let Some(documents) = documents {
+        issuer.filings = documents.filings;
     }
     Ok(())
 }
@@ -377,25 +505,18 @@ fn sec_document(
         );
     }
     let Some(document) = document else {
-        return collector.not_requested(&placeholder, provider.synthetic(), "sec_document_unavailable", "no matching annual/proxy document located in usable recent submissions; historical search not implemented");
+        return collector.not_requested(&placeholder, provider.synthetic(), "sec_document_unavailable", "no matching annual/proxy document located in the captured recent and historical submissions");
     };
     let request = sec::request(document, dataset.clone(), &issuer.id, cik)?;
-    if let Some(index) = collector.fetch(provider, &request)? {
-        if collector.payload(index)?.bytes.is_empty() {
-            add_gap(
-                &mut collector.gaps,
-                Some(&issuer.id),
-                dataset.clone(),
-                "empty_source_document",
-                "SEC primary-document response is empty",
-            )?;
-        }
+    if let Some(index) = collector.fetch(provider, &request)?
+        && collector.payload(index)?.bytes.is_empty()
+    {
         add_gap(
             &mut collector.gaps,
             Some(&issuer.id),
-            dataset,
-            "section_extraction_not_implemented",
-            "raw annual/proxy document bytes retained; no section extraction, quote verification, or AI pack is claimed",
+            dataset.clone(),
+            "empty_source_document",
+            "SEC primary-document response is empty",
         )?;
     }
     Ok(())
@@ -432,31 +553,17 @@ pub(super) fn macro_series(
             observations: Vec::new(),
         };
         if let Some(index) = collector.fetch(provider, &request)? {
-            let payload = collector
-                .payloads
-                .get(index)
-                .ok_or_else(|| Error::Integrity("FRED payload index absent".into()))?;
-            match fred::series(payload, id, &options.as_of, &mut collector.gaps) {
+            let result = {
+                let (payload, gaps) = collector.payload_and_gaps(index)?;
+                fred::series(payload, id, &options.as_of, gaps)
+            };
+            match result {
                 Ok(observations) => parsed = observations,
                 Err(error) => collector.parse_gap(&request, &error)?,
             }
         }
         series.push(parsed);
     }
-    add_gap(
-        &mut collector.gaps,
-        Some("CPIAUCSL"),
-        Dataset::Cpi,
-        "cpi_annualization_not_implemented",
-        "monthly seasonally adjusted CPI index stored as reported; annualization and reference-period mapping are not implemented",
-    )?;
-    add_gap(
-        &mut collector.gaps,
-        Some("BAMLC0A0CMEY"),
-        Dataset::IgYield,
-        "yield_history_limited",
-        "provider series documents a three-year history limit from April 2026; no backtest coverage is claimed",
-    )?;
     Ok(series)
 }
 
