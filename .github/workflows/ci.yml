@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -14,8 +14,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - name: Check out and verify event revision
+        shell: bash
+        run: |
+          case "${#GITHUB_SHA}" in
+            40) git init --object-format=sha1 ;;
+            64) git init --object-format=sha256 ;;
+            *) echo "Unexpected revision ID: $GITHUB_SHA" >&2; exit 1 ;;
+          esac
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --depth=1 --no-tags origin "$GITHUB_REF"
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "Fetched revision differs from the event revision" >&2
+            exit 1
+          fi
+          git checkout --detach FETCH_HEAD
 
       - name: Install pinned Rust toolchain
         run: |
