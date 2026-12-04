@@ -2,6 +2,7 @@ use std::path::Path;
 
 use rust_decimal::Decimal;
 use screener::{
+    decision::{self, Status},
     model::{Observation, ShareBasisMetadata, ShareCountBasis, Split, sha256},
     numeric::{NumericValue, screen},
     policy,
@@ -537,6 +538,375 @@ fn policy_minimum_allows_a_no_growth_only_window_without_fake_growth() -> TestRe
     assert!(
         row.complete,
         "policy minimum/target, current price and usable no-growth value should qualify the numeric lane"
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_or_negative_historic_revenue_does_not_erase_other_metrics() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let base = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+
+    for invalid_revenue in [Decimal::ZERO, Decimal::NEGATIVE_ONE] {
+        let mut snapshot = base.clone();
+        let issuer_id = snapshot
+            .securities
+            .iter()
+            .find(|item| item.ticker == "FULL")
+            .ok_or("FULL absent")?
+            .issuer_id
+            .clone();
+        let issuer = snapshot
+            .issuers
+            .iter_mut()
+            .find(|item| item.id == issuer_id)
+            .ok_or("FULL issuer absent")?;
+        let oldest = issuer.annuals.first_mut().ok_or("oldest annual absent")?;
+        let provenance = match oldest.fields.get("revenue") {
+            Some(Observation::Value { provenance, .. }) => provenance.clone(),
+            _ => return Err("oldest revenue provenance absent".into()),
+        };
+        oldest.fields.insert(
+            "revenue".into(),
+            Observation::Value {
+                amount: invalid_revenue,
+                provenance,
+            },
+        );
+
+        let rows = screen(&snapshot, &policy)?;
+        let full = rows
+            .iter()
+            .find(|row| row.ticker == "FULL")
+            .ok_or("FULL result absent")?;
+        assert!(matches!(
+            full.normalized_operating_income,
+            NumericValue::Amount(_)
+        ));
+        assert!(matches!(
+            full.no_growth.value_per_share,
+            NumericValue::Amount(_)
+        ));
+        assert!(matches!(
+            full.growth.value_per_share,
+            NumericValue::Missing(ref reason) if reason.contains("positive real revenue endpoints")
+        ));
+        assert!(
+            !full
+                .gaps
+                .iter()
+                .any(|gap| gap.contains("numeric calculation failed"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn valid_sector_lens_is_not_blocked_by_missing_standard_lenses() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (mut policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let issuer_id = snapshot
+        .securities
+        .iter()
+        .find(|item| item.ticker == "FULL")
+        .ok_or("FULL absent")?
+        .issuer_id
+        .clone();
+    policy
+        .issuer_sector_groups
+        .insert(issuer_id.clone(), "bank".into());
+    policy.validate()?;
+    let issuer = snapshot
+        .issuers
+        .iter_mut()
+        .find(|item| item.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    for annual in &mut issuer.annuals {
+        annual.fields.insert(
+            "revenue".into(),
+            Observation::Missing {
+                reason: "test missing operating lens input".into(),
+            },
+        );
+        annual.fields.insert(
+            "operatingIncome".into(),
+            Observation::Missing {
+                reason: "test missing operating lens input".into(),
+            },
+        );
+    }
+
+    let rows = screen(&snapshot, &policy)?;
+    let full = rows
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL result absent")?;
+    assert!(full.simple_sector_value);
+    assert!(matches!(full.sector_value, NumericValue::Amount(value) if value > Decimal::ZERO));
+    assert!(matches!(
+        full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    assert!(matches!(
+        full.growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    assert!(
+        full.complete,
+        "the valid active sector lens should qualify this numeric lane"
+    );
+    assert!(
+        !full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("no usable valuation lens"))
+    );
+    Ok(())
+}
+
+#[test]
+fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let base = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    let baseline_metrics = screen(&base, &policy)?;
+    let baseline_full = baseline_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert!(
+        !baseline_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("quote currency is unknown or mismatched"))
+    );
+    assert!(matches!(
+        baseline_full.anchors.cycle_average_pe,
+        NumericValue::Amount(_)
+    ));
+
+    for unsupported_unit in ["CAD_per_share", "currency_unknown_per_share"] {
+        let mut snapshot = base.clone();
+        let security = snapshot
+            .securities
+            .iter_mut()
+            .find(|item| item.ticker == "FULL")
+            .ok_or("FULL security absent")?;
+        if let Observation::Value { amount, provenance } = security.price.clone() {
+            let mut provenance = provenance;
+            provenance.unit = unsupported_unit.into();
+            security.price = Observation::Value { amount, provenance };
+        } else {
+            return Err("FULL price absent".into());
+        }
+
+        let metrics = screen(&snapshot, &policy)?;
+        let full = metrics
+            .iter()
+            .find(|row| row.ticker == "FULL")
+            .ok_or("FULL metrics absent")?;
+        assert!(full.gaps.iter().any(|gap| {
+            gap.contains("quote currency is unknown or mismatched") && gap.contains("USD per share")
+        }));
+        assert!(matches!(
+            full.no_growth.remaining_cushion,
+            NumericValue::Missing(_)
+        ));
+        assert!(matches!(
+            full.anchors.cycle_average_pe,
+            NumericValue::NotApplicable(_)
+        ));
+        let run = decision::build_run(
+            &sha256(&bytes),
+            &snapshot,
+            &policy,
+            &metrics,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+        )?;
+        let company = run
+            .companies
+            .iter()
+            .find(|company| company.ticker == "FULL")
+            .ok_or("FULL decision absent")?;
+        assert_eq!(company.status, Status::DataIncomplete);
+        assert!(
+            matches!(company.price, NumericValue::Missing(ref reason) if reason.contains("quote currency"))
+        );
+        assert!(company.choices.iter().all(|choice| !choice.eligible));
+        assert_eq!(
+            screener::report::coverage(&snapshot).members_with_price,
+            screener::report::coverage(&base).members_with_price,
+            "quote coverage counts stored quotes independently of valuation eligibility"
+        );
+    }
+
+    let mut nonpositive_price = base.clone();
+    let security = nonpositive_price
+        .securities
+        .iter_mut()
+        .find(|item| item.ticker == "FULL")
+        .ok_or("FULL security absent")?;
+    if let Observation::Value { provenance, .. } = security.price.clone() {
+        security.price = Observation::Value {
+            amount: Decimal::NEGATIVE_ONE,
+            provenance,
+        };
+    }
+    let metrics = screen(&nonpositive_price, &policy)?;
+    let run = decision::build_run(
+        &sha256(&bytes),
+        &nonpositive_price,
+        &policy,
+        &metrics,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        None,
+    )?;
+    let company = run
+        .companies
+        .iter()
+        .find(|company| company.ticker == "FULL")
+        .ok_or("FULL decision absent")?;
+    assert!(matches!(
+        company.price,
+        NumericValue::Missing(ref reason) if reason.contains("positive current price")
+    ));
+    assert!(company.choices.iter().all(|choice| !choice.eligible));
+
+    // Reverse mismatch: USD quote with CAD statements must not make CAD
+    // values comparable through USD price-dependent lenses.
+    let mut foreign_annuals = base.clone();
+    let full_id = foreign_annuals
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = foreign_annuals
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == full_id)
+        .ok_or("FULL issuer absent")?;
+    for annual in &mut issuer.annuals {
+        annual.currency = "CAD".into();
+    }
+    let metrics = screen(&foreign_annuals, &policy)?;
+    let full = metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert!(
+        full.gaps
+            .iter()
+            .any(|gap| gap.contains("reporting currency"))
+    );
+    assert!(matches!(
+        full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    assert!(matches!(
+        full.anchors.cycle_average_pe,
+        NumericValue::NotApplicable(_)
+    ));
+    let run = decision::build_run(
+        &sha256(&bytes),
+        &foreign_annuals,
+        &policy,
+        &metrics,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        None,
+    )?;
+    let company = run
+        .companies
+        .iter()
+        .find(|company| company.ticker == "FULL")
+        .ok_or("FULL decision absent")?;
+    assert!(matches!(
+        company.price,
+        NumericValue::Missing(ref reason) if reason.contains("annual valuation currency")
+    ));
+    assert!(
+        !company
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("quote currency"))
+    );
+
+    // A USD quote remains observable when annual financial history is absent.
+    let mut no_history = base.clone();
+    no_history
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == full_id)
+        .ok_or("FULL issuer absent")?
+        .annuals
+        .clear();
+    let metrics = screen(&no_history, &policy)?;
+    let run = decision::build_run(
+        &sha256(&bytes),
+        &no_history,
+        &policy,
+        &metrics,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+        None,
+    )?;
+    let company = run
+        .companies
+        .iter()
+        .find(|company| company.ticker == "FULL")
+        .ok_or("FULL decision absent")?;
+    assert!(matches!(company.price, NumericValue::Amount(_)));
+    assert!(
+        company
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("history"))
+    );
+    assert!(
+        !company
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("quote currency"))
     );
     Ok(())
 }

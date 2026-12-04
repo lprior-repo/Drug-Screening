@@ -291,7 +291,13 @@ fn screen_one(
     let sector_classified = policy
         .sector_group(&issuer.id, issuer.industry.as_deref())
         .is_some_and(|group| group != "standard");
-    let unsupported_currency = issuer.annuals.iter().any(|annual| annual.currency != "USD");
+    let valuation_currency_supported = issuer.has_supported_usd_annual_currency();
+    let unsupported_currency = !valuation_currency_supported;
+    let valuation_price = if valuation_currency_supported {
+        security.usd_price_per_share()
+    } else {
+        None
+    };
     if unsupported_currency {
         gaps.push("reporting currency is not USD; no annual FX normalization is available".into());
     }
@@ -410,11 +416,20 @@ fn screen_one(
         &normalized,
         latest,
         security,
+        valuation_price,
         &snapshot.as_of,
         policy,
         false,
     )?;
-    let growth = growth_lens(issuer, snapshot, latest, &normalized, security, policy)?;
+    let growth = growth_lens(
+        issuer,
+        snapshot,
+        latest,
+        &normalized,
+        security,
+        valuation_price,
+        policy,
+    )?;
     let revenue_history = revenue_history(issuer, snapshot, policy)?;
     let real_growth_five_year = revenue_growth(&revenue_history, 5, policy)?;
     let real_growth_ten_year = revenue_growth(&revenue_history, 10, policy)?;
@@ -430,12 +445,20 @@ fn screen_one(
         _ => NumericValue::Missing("real revenue CAGRs unavailable".into()),
     };
     let reinvestment_rate = median_reinvestment(issuer, policy)?;
-    let (sector_value, simple_sector_value) =
-        sector::calculate(issuer, latest, security, snapshot, policy)?;
+    let (sector_value, simple_sector_value) = if unsupported_currency && sector_classified {
+        (
+            NumericValue::Missing(
+                "annual reporting currency is not USD; no FX-normalized sector value".into(),
+            ),
+            true,
+        )
+    } else {
+        sector::calculate(issuer, latest, security, snapshot, policy)?
+    };
     let sector_lens = match sector_value.amount() {
         Some(value) => lens_from_value(
             value,
-            security.price.amount(),
+            valuation_price,
             policy.margin.provisional_cap,
             policy.margin.value_shock,
             policy.margin.research_band,
@@ -445,7 +468,7 @@ fn screen_one(
     if missing_core && !simple_sector_value {
         gaps.push("missing revenue or operating income".into());
     }
-    let anchors = anchors(issuer, latest, security, snapshot, policy)?;
+    let anchors = anchors(issuer, latest, security, valuation_price, snapshot, policy)?;
     let mut flags = Vec::new();
     if low_return_years >= policy.quality.low_return_years {
         flags.push("return on capital below discount rate in threshold number of years".into());
@@ -539,11 +562,9 @@ fn screen_one(
         flags.push("stressed interest coverage below policy threshold".into());
     }
     let net_debt = net_debt_to_ebitda(latest, &normalized)?;
-    if security
-        .price
-        .amount()
-        .is_none_or(|price| price <= Decimal::ZERO)
-    {
+    if let Some(reason) = issuer.price_comparison_gap(security) {
+        gaps.push(reason.into());
+    } else if security.usd_price_per_share().is_none() {
         gaps.push("positive current price unavailable".into());
     }
     match security.price_date.as_deref() {
@@ -565,9 +586,13 @@ fn screen_one(
     }) {
         gaps.push("diluted share count split basis is unverified".into());
     }
-    if !matches!(no_growth.value_per_share, NumericValue::Amount(_))
-        && !matches!(growth.value_per_share, NumericValue::Amount(_))
-    {
+    let active_value_available = if simple_sector_value {
+        matches!(sector_value, NumericValue::Amount(value) if value > Decimal::ZERO)
+    } else {
+        matches!(no_growth.value_per_share, NumericValue::Amount(value) if value > Decimal::ZERO)
+            || matches!(growth.value_per_share, NumericValue::Amount(value) if value > Decimal::ZERO)
+    };
+    if !active_value_available {
         let detail = if simple_sector_value {
             numeric_state(&sector_value)
         } else {
@@ -579,15 +604,7 @@ fn screen_one(
             numeric_state(&growth.value_per_share)
         ));
     }
-    let sector_complete = simple_sector_value && matches!(sector_value, NumericValue::Amount(_));
-    let standard_value_available = matches!(no_growth.value_per_share, NumericValue::Amount(_))
-        || matches!(growth.value_per_share, NumericValue::Amount(_));
-    let complete = gaps.is_empty()
-        && (sector_complete || standard_value_available)
-        && security
-            .price
-            .amount()
-            .is_some_and(|price| price > Decimal::ZERO);
+    let complete = gaps.is_empty() && active_value_available && valuation_price.is_some();
     let worst_year = worst_margin_year.map(|entry| entry.0);
     Ok(Metrics {
         ticker: security.ticker.clone(),
@@ -1066,9 +1083,10 @@ fn growth_lens(
     latest: Option<&crate::model::AnnualRecord>,
     normalized: &NumericValue,
     security: &Security,
+    valuation_price: Option<Decimal>,
     policy: &Policy,
 ) -> Result<ValueLens> {
-    if !annual_history_comparable(issuer) {
+    if !annual_history_comparable(issuer) || !issuer.has_supported_usd_annual_currency() {
         return Ok(missing_lens("annual periods are noncomparable"));
     }
     let Some(latest) = latest else {
@@ -1128,6 +1146,11 @@ fn growth_lens(
                 .ok_or_else(|| Error::Integrity("ten-year offset".into()))?,
         )
         .ok_or_else(|| Error::Integrity("ten-year endpoint absent".into()))?;
+    if start5 <= Decimal::ZERO || start10 <= Decimal::ZERO || final_real <= Decimal::ZERO {
+        return Ok(missing_lens(
+            "positive real revenue endpoints unavailable for growth CAGR",
+        ));
+    }
     let rate = cagr(start5, final_real, 5, policy.valuation.growth_cap)?
         .min(cagr(start10, final_real, 10, policy.valuation.growth_cap)?)
         .max(Decimal::ZERO)
@@ -1243,7 +1266,14 @@ fn growth_lens(
         div(terminal, terminal_discount, "discounted terminal")?,
         "growth enterprise value",
     )?;
-    equity_lens_from_enterprise(enterprise, latest, security, &snapshot.as_of, policy)
+    equity_lens_from_enterprise(
+        enterprise,
+        latest,
+        security,
+        valuation_price,
+        &snapshot.as_of,
+        policy,
+    )
 }
 
 fn adjusted_shares(
@@ -1350,6 +1380,7 @@ fn value_lens(
     normalized: &NumericValue,
     latest: Option<&crate::model::AnnualRecord>,
     security: &Security,
+    valuation_price: Option<Decimal>,
     as_of: &str,
     policy: &Policy,
     _growth: bool,
@@ -1369,13 +1400,21 @@ fn value_lens(
         "after-tax operating income",
     )?;
     let operating_value = div(after_tax, discount, "operating value")?;
-    equity_lens_from_enterprise(operating_value, year, security, as_of, policy)
+    equity_lens_from_enterprise(
+        operating_value,
+        year,
+        security,
+        valuation_price,
+        as_of,
+        policy,
+    )
 }
 
 fn equity_lens_from_enterprise(
     operating_value: Decimal,
     year: &crate::model::AnnualRecord,
     security: &Security,
+    valuation_price: Option<Decimal>,
     as_of: &str,
     policy: &Policy,
 ) -> Result<ValueLens> {
@@ -1424,10 +1463,7 @@ fn equity_lens_from_enterprise(
         "equity bridge finance leases outside debt",
     )?;
     let value = div(bridge, shares, "value per share")?;
-    let price = security
-        .price
-        .amount()
-        .filter(|value| *value >= Decimal::ZERO);
+    let price = valuation_price.filter(|value| *value >= Decimal::ZERO);
     lens_from_value(
         value,
         price,
@@ -1485,13 +1521,14 @@ fn anchors(
     issuer: &Issuer,
     latest: Option<&crate::model::AnnualRecord>,
     security: &Security,
+    valuation_price: Option<Decimal>,
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<Anchors> {
     let no = || {
         NumericValue::NotApplicable("anchor requires positive inputs or is sector specific".into())
     };
-    let price = security.price.amount();
+    let price = valuation_price;
     let shares = latest.and_then(|year| {
         adjusted_shares(year, security, &snapshot.as_of)
             .ok()

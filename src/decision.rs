@@ -204,10 +204,28 @@ fn build_run_with_semantics(
             .ok_or_else(|| Error::Integrity(format!("missing metrics for {}", security.ticker)))?;
         let evidence = research.get(&security.ticker);
         let reconciliation = reconciliations.get(&security.ticker);
-        let price = security.price.amount();
+        let issuer = snapshot
+            .issuers
+            .iter()
+            .find(|issuer| issuer.id == security.issuer_id)
+            .ok_or_else(|| Error::Integrity(format!("issuer absent for {}", security.ticker)))?;
+        let price = if issuer.has_supported_usd_annual_currency() {
+            security.usd_price_per_share()
+        } else {
+            None
+        };
+        let price_missing_reason = if price.is_some() {
+            String::new()
+        } else {
+            issuer
+                .price_comparison_gap(security)
+                .unwrap_or("current price unavailable")
+                .into()
+        };
         companies.push(decide(
             m,
             price,
+            price_missing_reason,
             evidence,
             reconciliation,
             policy,
@@ -251,6 +269,7 @@ fn build_run_with_semantics(
 fn decide(
     m: &Metrics,
     price: Option<Decimal>,
+    price_missing_reason: String,
     e: Option<&ResearchRecord>,
     r: Option<&Reconciliation>,
     p: &Policy,
@@ -261,8 +280,8 @@ fn decide(
     if !m.complete {
         reasons.extend(m.gaps.iter().cloned());
     }
-    if price.is_none() {
-        reasons.push("current price unavailable".into());
+    if price.is_none() && !reasons.contains(&price_missing_reason) {
+        reasons.push(price_missing_reason.clone());
     }
     if r.is_some_and(|x| !x.passed) {
         reasons.extend(r.map(|x| x.reasons.clone()).unwrap_or_default());
@@ -447,7 +466,7 @@ fn decide(
         status,
         reasons,
         price: price.map_or(
-            NumericValue::Missing("current price unavailable".into()),
+            NumericValue::Missing(price_missing_reason),
             NumericValue::Amount,
         ),
         trigger,
