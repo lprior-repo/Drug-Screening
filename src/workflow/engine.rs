@@ -14,7 +14,7 @@ pub(super) fn compute(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, false, false)
+    compute_with_semantics(store, archive, snap, frozen, false, false, true)
 }
 
 pub(super) fn compute_legacy(
@@ -23,7 +23,7 @@ pub(super) fn compute_legacy(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, true, true)
+    compute_with_semantics(store, archive, snap, frozen, true, true, false)
 }
 
 pub(super) fn compute_previous(
@@ -32,7 +32,16 @@ pub(super) fn compute_previous(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, false, true)
+    compute_with_semantics(store, archive, snap, frozen, false, true, false)
+}
+
+pub(super) fn compute_0_2_2(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, false, false, false)
 }
 
 fn compute_with_semantics(
@@ -42,14 +51,17 @@ fn compute_with_semantics(
     frozen: &Frozen,
     legacy: bool,
     legacy_numeric: bool,
+    current_evidence: bool,
 ) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
     let registry = QuestionRegistry::from_toml(&frozen.registry)?;
     let metrics = if legacy_numeric {
         numeric::screen_legacy(snap, &policy)?
-    } else {
+    } else if current_evidence {
         numeric::screen_with_policy_hash(snap, &policy, &model::sha256(frozen.policy.as_bytes()))?
+    } else {
+        numeric::screen_0_2_2(snap, &policy)?
     };
     let mut cards = BTreeMap::new();
     let mut audits = BTreeMap::new();
@@ -63,6 +75,7 @@ fn compute_with_semantics(
             snapshot_id: &frozen.snapshot,
             policy_hash: model::sha256(frozen.policy.as_bytes()),
             legacy_numeric,
+            current_evidence,
             filing_history_complete: iss.filing_history_complete,
             registry: &registry,
             metrics: item,
@@ -108,8 +121,18 @@ fn compute_with_semantics(
             &BTreeMap::new(),
             frozen.cycle_note.clone(),
         )?
-    } else {
+    } else if current_evidence {
         decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run_0_2_2(
             &frozen.snapshot,
             snap,
             &policy,
@@ -139,7 +162,10 @@ fn compute_with_semantics(
         }
         if !by_issuer.contains_key(&c.issuer_id) {
             let iss = issuer(snap, &c.ticker)?;
-            by_issuer.insert(c.issuer_id.clone(), reconcile(store, snap, iss, &policy)?);
+            by_issuer.insert(
+                c.issuer_id.clone(),
+                reconcile(store, snap, iss, &policy, current_evidence)?,
+            );
         }
         if let Some(check) = by_issuer.get(&c.issuer_id) {
             reconciliations.insert(c.ticker.clone(), check.clone());
@@ -165,8 +191,18 @@ fn compute_with_semantics(
             &reconciliations,
             frozen.cycle_note.clone(),
         )?
-    } else {
+    } else if current_evidence {
         decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run_0_2_2(
             &frozen.snapshot,
             snap,
             &policy,
@@ -200,6 +236,7 @@ fn reconcile(
     snap: &Snapshot,
     issuer: &Issuer,
     policy: &Policy,
+    current_evidence: bool,
 ) -> Result<Reconciliation> {
     let payload = attachment(snap, &Dataset::SecCompanyFacts, &issuer.id);
     let Some(payload) = payload else {
@@ -209,12 +246,21 @@ fn reconcile(
         });
     };
     let bytes = store.payload_bytes(&payload.hash)?;
-    let report = match sources::reconcile_companyfacts(
-        issuer,
-        &bytes,
-        &snap.as_of,
-        policy.data.reconciliation_tolerance,
-    ) {
+    let report = match if current_evidence {
+        sources::reconcile_companyfacts(
+            issuer,
+            &bytes,
+            &snap.as_of,
+            policy.data.reconciliation_tolerance,
+        )
+    } else {
+        sources::reconcile_companyfacts_legacy(
+            issuer,
+            &bytes,
+            &snap.as_of,
+            policy.data.reconciliation_tolerance,
+        )
+    } {
         Ok(report) => report,
         Err(e) => {
             return Ok(Reconciliation {
@@ -284,6 +330,7 @@ struct CardContext<'a> {
     snapshot_id: &'a str,
     policy_hash: String,
     legacy_numeric: bool,
+    current_evidence: bool,
     filing_history_complete: Option<bool>,
     registry: &'a QuestionRegistry,
     metrics: &'a Metrics,
@@ -320,6 +367,7 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         // that were presented to the researcher. Older replay engines retain
         // their historical interpretation below.
         if p.stage == "deep"
+            && ctx.current_evidence
             && !deep_pack_is_current(
                 &row.registered.snapshot,
                 ctx.snapshot_id,
@@ -353,10 +401,10 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         if changed_owner {
             continue;
         }
-        let verified = if ctx.legacy_numeric {
-            research::verify_answers_legacy(p, ctx.registry, row.answer.clone())?
-        } else {
+        let verified = if ctx.current_evidence {
             research::verify_answers(p, ctx.registry, row.answer.clone())?
+        } else {
+            research::verify_answers_legacy(p, ctx.registry, row.answer.clone())?
         };
         for a in &verified.answers {
             answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());

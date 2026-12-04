@@ -14,7 +14,7 @@ mod workflow;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use screener::{
     error::{Error, Result},
-    model::{self, AttemptState, Dataset, FetchAttempt, RawPayload},
+    model::{self, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, RawPayload},
     policy, report,
     sources::{self, RefreshOptions, SecTextMode},
     store::Store,
@@ -428,7 +428,38 @@ fn refresh(
     match sources::refresh_into_with_share_basis(options, &policy, &hash, &mut stage, share_basis) {
         Ok(mut snapshot) => {
             for file in supplements {
-                supplement::apply(file, &mut snapshot, &mut stage)?;
+                if let Err(error) = supplement::apply(file, &mut snapshot, &mut stage) {
+                    let reason = format!("reported facts input rejected: {error}");
+                    snapshot.attempts.push(FetchAttempt {
+                        source: "local:reported-facts".into(),
+                        dataset: Dataset::Income,
+                        subject: None,
+                        state: AttemptState::Failed,
+                        payload_hash: None,
+                        detail: reason.clone(),
+                    });
+                    snapshot.gaps.push(Gap {
+                        subject: None,
+                        dataset: Dataset::Income,
+                        code: "reported_facts_rejected".into(),
+                        detail: reason.clone(),
+                    });
+                    stage.put_payload(&raw)?;
+                    snapshot.attempts.push(attempt);
+                    let evidence = FailedRefresh {
+                        as_of: options.as_of.clone(),
+                        captured_at: options.captured_at.clone(),
+                        policy_hash: hash.clone(),
+                        reason: reason.clone(),
+                        payloads: Vec::new(),
+                        attempts: snapshot.attempts,
+                        gaps: snapshot.gaps,
+                    };
+                    let id = store.record_staged_failure(evidence, &stage)?;
+                    return Err(Error::Source(format!(
+                        "{reason}; failed-refresh evidence archived as {id}; no snapshot published"
+                    )));
+                }
             }
             snapshot.payloads.push(stage.put_payload(&raw)?);
             snapshot.attempts.push(attempt);

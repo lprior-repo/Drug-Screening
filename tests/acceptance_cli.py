@@ -140,6 +140,24 @@ class Screener:
         return first_hash(self.cli('refresh', '--fixture', source, '--share-basis', self.share_basis,
                                    '--as-of', AS_OF, '--captured-at', CAPTURED_AT, network=True))
 
+    def rejected_supplement_is_archived(self):
+        source = fixture(self.dir, 'rejected-supplement')
+        invalid = self.dir / 'invalid-reported-facts.json'
+        write_json(invalid, {'issuer_id': f'cik:{CIK}', 'facts': []})
+        command = ['unshare', '-Urn', str(self.binary), '--store', str(self.store), 'refresh',
+                   '--fixture', str(source), '--reported-facts', str(invalid), '--as-of', AS_OF,
+                   '--captured-at', CAPTURED_AT]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0, result.stdout
+        assert 'failed-refresh evidence archived as' in result.stderr, result.stderr
+        failures = list((self.store / 'failures').glob('*.json'))
+        assert len(failures) == 1, failures
+        receipt = read_json(failures[0])
+        assert receipt['kind'] == 'blocked_refresh', receipt
+        assert any(attempt['source'] == 'local:reported-facts' and attempt['state'] == 'failed'
+                   for attempt in receipt['attempts']), receipt
+        assert any(gap['code'] == 'reported_facts_rejected' for gap in receipt['gaps']), receipt
+
     def run(self, snapshot, note=CYCLE_NOTE):
         args = [] if note is None else ['--cycle-note', note, '--cycle-answers', self.cycle_answers]
         output = self.cli('run', '--snapshot', snapshot, *args)
@@ -353,7 +371,9 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='screener-acceptance-') as work:
         binary, directory = args.binary.resolve(), Path(work)
-        test_workflow(Screener(binary, directory))
+        screener = Screener(binary, directory)
+        screener.rejected_supplement_is_archived()
+        test_workflow(screener)
         growth = directory / 'growth-scenario'
         growth.mkdir()
         test_growth_gate(Screener(binary, growth))

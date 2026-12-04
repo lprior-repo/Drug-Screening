@@ -32,7 +32,7 @@ use transport::{Provider, ReadState, Request, Service, read_bounded};
 pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
-    reconcile_companyfacts_for_accession,
+    reconcile_companyfacts_for_accession, reconcile_companyfacts_legacy,
 };
 pub use sec::proxy_filing_for_source;
 
