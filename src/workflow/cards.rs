@@ -246,6 +246,13 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         }
     }
     facts.insert("price".into(), serde_json::to_string(&company.price)?);
+    // A deep answer includes a valuation/classification context from this exact
+    // policy. Keep the binding in the pack so a later policy edit cannot make
+    // a prior conclusion look current just because its filing is unchanged.
+    facts.insert(
+        "screening_policy_hash".into(),
+        model::sha256(saved.inputs.policy.as_bytes()),
+    );
     facts.insert(
         "valuation_lenses".into(),
         serde_json::to_string(&company.choices)?,

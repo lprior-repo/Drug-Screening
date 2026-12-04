@@ -61,6 +61,8 @@ fn compute_with_semantics(
         let context = CardContext {
             stamp: &stamp,
             snapshot_id: &frozen.snapshot,
+            policy_hash: model::sha256(frozen.policy.as_bytes()),
+            legacy_numeric,
             filing_history_complete: iss.filing_history_complete,
             registry: &registry,
             metrics: item,
@@ -280,6 +282,8 @@ fn load_answers(archive: &Archive, refs: &[ArtifactRef]) -> Result<ByIssuer> {
 struct CardContext<'a> {
     stamp: &'a str,
     snapshot_id: &'a str,
+    policy_hash: String,
+    legacy_numeric: bool,
     filing_history_complete: Option<bool>,
     registry: &'a QuestionRegistry,
     metrics: &'a Metrics,
@@ -307,6 +311,23 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
             ctx.snapshot_id,
             ctx.filing_history_complete,
         ) {
+            continue;
+        }
+        // Light packs are source evidence for a filing and intentionally keep
+        // the established per-filing reuse behavior. Deep answers contain
+        // company-specific valuation/class conclusions, so on the current
+        // engine they apply only to the exact snapshot and screening policy
+        // that were presented to the researcher. Older replay engines retain
+        // their historical interpretation below.
+        if p.stage == "deep"
+            && !deep_pack_is_current(
+                &row.registered.snapshot,
+                ctx.snapshot_id,
+                p.computed_facts.get("screening_policy_hash").map(String::as_str),
+                &ctx.policy_hash,
+                ctx.legacy_numeric,
+            )
+        {
             continue;
         }
         if ctx.check_proxy && !cards::proxy_sources_match(&p.source_refs, ctx.proxy.as_ref()) {
@@ -423,9 +444,21 @@ fn can_reuse_pack(
     pack_snapshot == current_snapshot || history_complete == Some(true)
 }
 
+fn deep_pack_is_current(
+    pack_snapshot: &str,
+    current_snapshot: &str,
+    pack_policy_hash: Option<&str>,
+    current_policy_hash: &str,
+    legacy_numeric: bool,
+) -> bool {
+    legacy_numeric
+        || (pack_snapshot == current_snapshot
+            && pack_policy_hash == Some(current_policy_hash))
+}
+
 #[cfg(test)]
 mod freshness_tests {
-    use super::can_reuse_pack;
+    use super::{can_reuse_pack, deep_pack_is_current};
 
     #[test]
     fn incomplete_filing_history_allows_only_current_snapshot_answers() {
@@ -433,5 +466,15 @@ mod freshness_tests {
         assert!(!can_reuse_pack("snap-a", "snap-b", None));
         assert!(!can_reuse_pack("snap-a", "snap-b", Some(false)));
         assert!(can_reuse_pack("snap-a", "snap-b", Some(true)));
+    }
+
+    #[test]
+    fn current_deep_answers_require_same_snapshot_and_policy() {
+        assert!(deep_pack_is_current("snap-a", "snap-a", Some("p1"), "p1", false));
+        assert!(!deep_pack_is_current("snap-a", "snap-b", Some("p1"), "p1", false));
+        assert!(!deep_pack_is_current("snap-a", "snap-a", Some("p1"), "p2", false));
+        assert!(!deep_pack_is_current("snap-a", "snap-a", None, "p1", false));
+        // Archived 0.2.0–0.2.2 runs keep their original reuse contract.
+        assert!(deep_pack_is_current("snap-a", "snap-b", None, "p2", true));
     }
 }

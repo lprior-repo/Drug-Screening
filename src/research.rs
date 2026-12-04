@@ -2582,6 +2582,14 @@ pub fn verify_answers(
             "answer schema, pack hash, or registry version mismatch".into(),
         ));
     }
+    if input.prompt_version.trim().is_empty()
+        || input.model_name.trim().is_empty()
+        || input.answered_at.trim().is_empty()
+    {
+        return Err(Error::Invalid(
+            "answer prompt version, model name, and answered-at value must be nonempty".into(),
+        ));
+    }
     if pack.stage == "light" && input.certainty_tier.is_none() {
         return Err(Error::Invalid(
             "light answer must assign a certainty tier".into(),
@@ -2656,6 +2664,12 @@ pub fn verify_answers(
                 a.quote.clear();
                 a.location.clear();
             }
+        }
+        if a.answer.chars().count() > 1_000 {
+            return Err(Error::Limit(format!(
+                "answer {} exceeds 1000 characters",
+                a.question_id
+            )));
         }
         let source_matches = match question.source.as_str() {
             "computed" => {
@@ -2852,13 +2866,12 @@ fn quote_location_valid(pack: &EvidencePack, quote: &str, location: &str) -> boo
         if section_index != i {
             return false;
         }
-        let Some(offset) = s.text.find(quote) else {
-            return false;
-        };
-        let quote_line = s
-            .start_line
-            .saturating_add(s.text.bytes().take(offset).filter(|b| *b == b'\n').count());
-        quote_line == line_number
+        s.text.match_indices(quote).any(|(offset, _)| {
+            let quote_line = s.start_line.saturating_add(
+                s.text.bytes().take(offset).filter(|b| *b == b'\n').count(),
+            );
+            quote_line == line_number
+        })
     }) || pack
         .computed_facts
         .iter()
@@ -2887,6 +2900,44 @@ fn parse_section_location(location: &str) -> Option<(usize, usize)> {
     let (section, line) = rest.split_once(':')?;
     Some((section.parse().ok()?, line.parse().ok()?))
 }
+
+#[cfg(test)]
+mod quote_location_tests {
+    use super::{EvidencePack, EvidenceSection, quote_location_valid};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn repeated_quote_can_be_bound_to_later_matching_line() {
+        let pack = EvidencePack {
+            schema_version: 1,
+            registry_version: "r1".into(),
+            registry_hash: "0".repeat(64),
+            stage: "deep".into(),
+            subject_id: "i1".into(),
+            filing_id: "f1".into(),
+            filing_hash: "0".repeat(64),
+            source_refs: Vec::new(),
+            owner_inputs: BTreeMap::new(),
+            scope_filters: vec![1],
+            sections: vec![EvidenceSection {
+                title: "Section".into(),
+                start_line: 20,
+                end_line: 22,
+                source: "annual_report".into(),
+                source_reference: "f1".into(),
+                text: "Repeated text.\nOther line.\nRepeated text.".into(),
+            }],
+            computed_facts: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            extraction_gaps: Vec::new(),
+            questions: Vec::new(),
+            hash: String::new(),
+        };
+        assert!(quote_location_valid(&pack, "Repeated text.", "section:0:22"));
+        assert!(!quote_location_valid(&pack, "Repeated text.", "section:0:21"));
+    }
+}
+
 fn hash_bytes(b: &[u8]) -> Result<String> {
     let mut h = Sha256::new();
     h.update(b);
