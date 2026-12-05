@@ -29,11 +29,12 @@ The fixture contains four securities and three issuers. An empty Ready list is e
 
 ```sh
 cargo test --locked
-cargo build --locked
-python3 tests/acceptance_cli.py target/debug/screener
+cargo build --locked --release --bin screener
+SCREENER_ACCEPTANCE_BIN="$PWD/target/release/screener" \
+  cargo test --locked --offline --test acceptance
 ```
 
-The Python acceptance harness uses Python 3.11+ and Linux `unshare`. All application code is Rust. The Linux release binary can also run the demo directly from this directory without compiling.
+The Rust acceptance harness exercises the CLI and synthetic workflow with network-isolated subprocesses. Linux `unshare` support is required. The release executable is selected explicitly so the acceptance result applies to the same binary intended for use. The Linux release binary can also run the demo directly from this directory without compiling.
 
 ## Live capture
 

@@ -33,7 +33,7 @@ Finance review reproduced clamped-before-median reinvestment, capped historical 
 - `cargo +nightly-2026-12-02 clippy --locked --lib --bin screener -- -D warnings`: passed. This matches the repository CI Clippy gate.
 - `cargo +nightly-2026-12-02 test --locked --offline --all-targets`: passed, 195 tests.
 - The exact release build was reproduced offline; its executable hash matched the reviewed binary.
-- `python3 tests/acceptance_cli.py /workspace/work/implementation-target/release/screener`: passed. Synthetic fixture acceptance does not count as live qualification.
+- The legacy CLI acceptance harness passed on the recorded release. Synthetic fixture acceptance does not count as live qualification; current CI uses the Rust acceptance test against the pinned release executable.
 - Final executable SHA-256: `8b8d77382c027bbdc408334ed7bafc7fd5b11bd3cf3690a143451fbf01b7b101` (release executable at `/workspace/work/implementation-target/release/screener`).
 - `unshare -Urn ... replay --run 1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` on the exact release: passed. Replayed JSON SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b` matches the saved run result and previous offline replay receipts; no source snapshot was changed.
 - Independent Platform replay of five saved `.2.0`, `.2.1`, and `.2.2` runs on that exact release: passed; each exported result matched its original hash. A fresh ambiguous-current-fact fixture returned `data_incomplete` with the named SEC revenue conflict.

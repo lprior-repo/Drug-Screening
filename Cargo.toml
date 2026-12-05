@@ -4,6 +4,7 @@ version = "0.2.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Deterministic, source-addressed S&P 500 research snapshots"
+default-run = "screener"
 
 [lib]
 name = "screener"
