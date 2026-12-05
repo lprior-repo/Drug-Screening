@@ -232,6 +232,7 @@ fn reference_reconciliation_uses_only_attested_sec_accession() -> TestResult {
             currency: "USD".into(),
             fields,
         }],
+        sec_annuals: Vec::new(),
         filings: Vec::new(),
         filing_history_complete: None,
     };

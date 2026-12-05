@@ -91,6 +91,8 @@ pub(super) fn collect(
             cross_check,
             etf_only,
             feed_only,
+            sponsor_position_count: None,
+            non_equity_positions: Vec::new(),
         },
         members,
     })

@@ -472,6 +472,7 @@ mod tests {
             sector: Some("Financials".into()),
             industry: Some(industry.into()),
             annuals,
+            sec_annuals: Vec::new(),
             filings: Vec::new(),
             filing_history_complete: None,
         };
@@ -484,6 +485,7 @@ mod tests {
             },
             price_date: None,
             splits: Vec::new(),
+            split_history_coverage: None,
             share_basis: None,
             share_basis_override: None,
         };
@@ -494,12 +496,16 @@ mod tests {
             captured_at: "2026-12-02T12:00:00Z".into(),
             mode: SnapshotMode::Fixture,
             policy_hash: "a".repeat(64),
+            financial_basis: None,
+            derived_from_snapshot: None,
             universe: Universe {
                 source: "test".into(),
                 membership_complete: false,
                 cross_check: "test fixture".into(),
                 etf_only: Vec::new(),
                 feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
             },
             issuers: vec![issuer.clone()],
             securities: vec![security.clone()],

@@ -1,6 +1,7 @@
 //! Snapshot acquisition shell. This is the only module that constructs HTTP clients.
 //! It collects current reported figures; it does not reconstruct historical vintages.
 
+mod alpaca;
 mod collect;
 mod enrich;
 mod entities;
@@ -348,6 +349,7 @@ fn acquire(
         },
         policy_hash: policy_hash.into(),
         financial_basis: None,
+        derived_from_snapshot: None,
         universe: membership.universe,
         issuers,
         securities,

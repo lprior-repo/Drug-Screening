@@ -251,7 +251,14 @@ impl Issuer {
     }
 
     pub fn price_comparison_gap(&self, security: &Security) -> Option<&'static str> {
-        if !self.has_supported_usd_annual_currency() && security.price.amount().is_some() {
+        if security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| !coverage.complete)
+            && security.price.amount().is_some()
+        {
+            Some("share basis unavailable because split-history coverage is unverified")
+        } else if !self.has_supported_usd_annual_currency() && security.price.amount().is_some() {
             Some("price comparison unavailable because annual valuation currency is not USD")
         } else if self.has_supported_usd_annual_currency()
             && security.price.amount().is_some()
@@ -321,6 +328,13 @@ impl Security {
     /// A quote can be compared with the screener's USD valuation only when its
     /// source explicitly identifies the amount as USD per share.
     pub fn usd_price_per_share(&self) -> Option<Decimal> {
+        if self
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| !coverage.complete)
+        {
+            return None;
+        }
         match &self.price {
             Observation::Value { amount, provenance }
                 if provenance.unit == "USD_per_share" && *amount > Decimal::ZERO =>
@@ -403,6 +417,20 @@ pub struct Universe {
     pub cross_check: String,
     pub etf_only: Vec<String>,
     pub feed_only: Vec<String>,
+    /// Count of dated sponsor workbook rows before cash/contra exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor_position_count: Option<usize>,
+    /// Non-equity sponsor rows retained for denominator and auditability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_equity_positions: Vec<ExcludedSponsorPosition>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ExcludedSponsorPosition {
+    pub row_id: String,
+    pub ticker: Option<String>,
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -416,6 +444,10 @@ pub struct Snapshot {
     /// Absent on historical and provider-normalized snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub financial_basis: Option<FinancialBasis>,
+    /// Parent manifest when this snapshot is a deterministic local derivation
+    /// that reuses the parent's content-addressed raw payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from_snapshot: Option<String>,
     pub universe: Universe,
     pub issuers: Vec<Issuer>,
     pub securities: Vec<Security>,

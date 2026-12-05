@@ -565,6 +565,7 @@ mod tests {
                 annual(2025, "2025-12-31", 150),
                 annual(2026, "2026-12-31", 250),
             ],
+            sec_annuals: Vec::new(),
             filings: Vec::new(),
             filing_history_complete: None,
         };
@@ -601,6 +602,7 @@ mod tests {
             sector: None,
             industry: None,
             annuals: vec![annual(2025, "2025-12-31", 150)],
+            sec_annuals: Vec::new(),
             filings: Vec::new(),
             filing_history_complete: None,
         };
