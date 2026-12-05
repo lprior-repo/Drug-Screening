@@ -302,6 +302,24 @@ pub(crate) fn group_sections_acceptable(
     source_acceptance::validate_sections(stage, filters, annual_sections).is_ok()
 }
 
+pub(crate) fn deep12_business_sections_acceptable(
+    annual_sections: &[&EvidenceSection],
+) -> bool {
+    source_acceptance::deep12_business_sections_acceptable(annual_sections)
+}
+
+pub(crate) fn current_annual_source_acceptable(
+    stage: &str,
+    filters: &[u8],
+    annual_sections: &[&EvidenceSection],
+) -> bool {
+    if stage == "deep" && filters == [1, 2] {
+        deep12_business_sections_acceptable(annual_sections)
+    } else {
+        group_sections_acceptable(stage, filters, annual_sections)
+    }
+}
+
 /// Deterministically splits source text by heading lines and selects requested
 /// sections. It never guesses content; no match is returned as an extraction gap.
 pub fn extract_sections(
@@ -1486,7 +1504,14 @@ fn proxy_filter6_sentence_is_relevant(sentence: &str) -> bool {
     let executive_incentives = lower.contains("executive")
         && contains_any(
             &lower,
-            &["performance", "incentive", "compensation", "award", "rsu"],
+            &[
+                "incentive",
+                "compensation",
+                "award",
+                "rsu",
+                "performance-based",
+                "equity grant",
+            ],
         )
         && contains_any(
             &lower,
@@ -1500,7 +1525,32 @@ fn proxy_filter6_sentence_is_relevant(sentence: &str) -> bool {
                 "performance period",
             ],
         )
-        && action;
+        && contains_any(
+            &lower,
+            &[
+                "grants",
+                "granted",
+                "awards",
+                "awarded",
+                "approves",
+                "approved",
+                "establishes",
+                "established",
+                "sets",
+                "set",
+                "reduces",
+                "reduced",
+                "increases",
+                "increased",
+                "determined by",
+                "tied to",
+                "conditioned on",
+                "vests",
+                "vested",
+                "earns",
+                "earned",
+            ],
+        );
     let cost_accounting = contains_any(
         &lower,
         &[
@@ -2622,6 +2672,23 @@ mod filter6_proxy_extraction_tests {
     }
 
     #[test]
+    fn rejects_executive_ownership_eligibility_without_issuer_practice_evidence() {
+        let ownership_only = "<p>Equity interests that count toward the satisfaction of the ownership guideline include shares owned directly or indirectly by the executive, including restricted or unrestricted shares or stock units (excluding unearned restricted shares or stock units that remain subject to achievement of performance goals), and shares owned in savings plans or acquired through an employee stock purchase plan.</p>";
+        assert!(extract_proxy_filter6_sections(ownership_only, 4_096).is_err());
+
+        let substantive_alternatives = concat!(
+            "<p>The Compensation Committee granted named executive officers performance-based RSUs with payouts determined by three-year relative total shareholder return targets.</p>",
+            "<p>The Audit Committee reviewed the annual internal control assessment and periodic internal audit reports, and approved the annual internal audit plan.</p>"
+        );
+        assert_eq!(
+            extract_proxy_filter6_sections(substantive_alternatives, 4_096)
+                .unwrap_or_default()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn retrieves_product_and_executive_incentive_practices_but_not_pay_boilerplate() {
         let relevant = concat!(
             "<p>The company launched a new financial product and invested in research and development to expand the commercial pipeline.</p>",
@@ -2908,6 +2975,13 @@ mod amendment_pack_tests {
         }
     }
 
+    fn deep12_input(annual: Vec<u8>) -> PackAssemblyInput {
+        let mut input = input(annual);
+        input.group_filters = vec![1, 2];
+        input.current_extraction = true;
+        input
+    }
+
     #[test]
     fn amendment_body_is_separately_referenced_and_missing_section_is_named() {
         let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
@@ -3081,6 +3155,102 @@ mod amendment_pack_tests {
                     .all(|answer| answer.assessment == Assessment::Unknown)
             );
         }
+    }
+
+    #[test]
+    fn current_deep12_checks_original_and_each_amendment_independently() {
+        let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+        assert!(registry.is_ok());
+        let Some(registry) = registry.ok() else {
+            return;
+        };
+        let original = b"<h2>Description of Business</h2><p>We operate local commerce delivery marketplaces and provide delivery and merchant services to local restaurants and retailers.</p>".to_vec();
+        let bad_amendments = [
+            (
+                "dvn-amendment/annual.htm",
+                "<h2>Compensation Program and Risk-Taking</h2><p>Our incentive plans motivate executives to achieve near-term and long-term objectives and encourage prudent risk-taking.</p>",
+            ),
+            (
+                "echo-amendment/annual.htm",
+                "<h2>Risk Assessment</h2><p>Our compensation program combines fixed salary, variable cash bonuses, and equity awards to encourage executive performance while avoiding excessive risk.</p>",
+            ),
+            (
+                "tesla-amendment/annual.htm",
+                "<h2>Code of Business Ethics and Corporate Governance Guidelines</h2><p>Directors and employees follow ethical standards, and the compensation committee reviews incentive risk and related policies.</p>",
+            ),
+        ];
+        let mut amendments: Vec<_> = bad_amendments
+            .iter()
+            .map(|(reference, text)| AnnualReportAmendmentEvidence {
+                reference: (*reference).into(),
+                filing_date: "2026-03-01".into(),
+                hash: hash_bytes(text.as_bytes()).unwrap_or_default(),
+                html: text.as_bytes().to_vec(),
+                chronology_ambiguous: false,
+            })
+            .collect();
+        let dash = "<h2>Description of Business</h2><p>We operate local commerce delivery marketplaces and provide delivery and merchant services for restaurants, retailers, and consumers in our markets.</p>";
+        amendments.push(AnnualReportAmendmentEvidence {
+            reference: "dash-amendment/annual.htm".into(),
+            filing_date: "2026-03-02".into(),
+            hash: hash_bytes(dash.as_bytes()).unwrap_or_default(),
+            html: dash.as_bytes().to_vec(),
+            chronology_ambiguous: false,
+        });
+        let assembled = EvidencePack::assemble_with_amendments(
+            &registry,
+            deep12_input(original),
+            amendments,
+        );
+        assert!(assembled.is_ok(), "{assembled:?}");
+        let Some(pack) = assembled.ok() else { return; };
+        for (reference, _) in bad_amendments {
+            assert!(pack.extraction_gaps.iter().any(|gap| {
+                gap == &format!("annual_report_amendment_without_requested_section:{reference}")
+            }));
+            assert!(!pack.sections.iter().any(|section| section.source_reference == reference));
+        }
+        assert!(pack.sections.iter().any(|section| {
+            section.source_reference == "dash-amendment/annual.htm"
+                && section.text.contains("delivery marketplaces")
+        }));
+        assert!(pack.sections.iter().any(|section| {
+            section.source_reference == "original-accession/annual.htm"
+                && section.text.contains("delivery marketplaces")
+        }));
+    }
+
+    #[test]
+    fn current_deep12_amendment_cannot_rescue_an_unqualified_original() {
+        let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+        assert!(registry.is_ok());
+        let Some(registry) = registry.ok() else { return; };
+        let original = b"<h2>Risk Assessment</h2><p>Our executive compensation program uses equity awards and ethics rules to encourage responsible executive behavior.</p>".to_vec();
+        let dash = b"<h2>Description of Business</h2><p>We operate local commerce delivery marketplaces and provide delivery and merchant services for restaurants, retailers, and consumers.</p>".to_vec();
+        let assembled = EvidencePack::assemble_with_amendments(
+            &registry,
+            deep12_input(original),
+            vec![AnnualReportAmendmentEvidence {
+                reference: "dash-amendment/annual.htm".into(),
+                filing_date: "2026-03-02".into(),
+                hash: hash_bytes(&dash).unwrap_or_default(),
+                html: dash,
+                chronology_ambiguous: false,
+            }],
+        );
+        assert!(matches!(assembled, Err(crate::error::Error::NotFound(_))));
+    }
+
+    #[test]
+    fn historical_deep12_pack_generation_keeps_pre_gate_behavior() {
+        let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+        assert!(registry.is_ok());
+        let Some(registry) = registry.ok() else { return; };
+        let original = b"<h2>Risk Assessment</h2><p>Our executive compensation program uses equity awards and ethics rules to encourage responsible executive behavior.</p>".to_vec();
+        let mut legacy = deep12_input(original);
+        legacy.current_extraction = false;
+        let assembled = EvidencePack::assemble(&registry, legacy);
+        assert!(assembled.is_ok(), "{assembled:?}");
     }
 }
 
@@ -3444,6 +3614,17 @@ impl EvidencePack {
                 source_budget,
                 input.current_extraction,
             )?;
+            if input.current_extraction
+                && !current_annual_source_acceptable(
+                    &input.stage,
+                    &input.group_filters,
+                    &extracted.iter().collect::<Vec<_>>(),
+                )
+            {
+                return Err(Error::NotFound(
+                    "annual source does not satisfy this group’s evidence contract".into(),
+                ));
+            }
             for section in &mut extracted {
                 section.source_reference = input.filing_id.clone();
             }
@@ -3492,6 +3673,19 @@ impl EvidencePack {
                 for section in &mut extracted {
                     section.source = "annual_report".into();
                     section.source_reference = amendment.reference.clone();
+                }
+                if input.current_extraction
+                    && !current_annual_source_acceptable(
+                        &input.stage,
+                        &input.group_filters,
+                        &extracted.iter().collect::<Vec<_>>(),
+                    )
+                {
+                    extraction_gaps.push(format!(
+                        "annual_report_amendment_without_requested_section:{}",
+                        amendment.reference
+                    ));
+                    continue;
                 }
                 sections.extend(extracted);
             }

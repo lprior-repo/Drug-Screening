@@ -394,7 +394,7 @@ pub fn qualify(
                     match extraction {
                         Ok(sections) => {
                             if source == "annual_report"
-                                && !crate::research::group_sections_acceptable(
+                                && !crate::research::current_annual_source_acceptable(
                                     &stage,
                                     &filters,
                                     &sections.iter().collect::<Vec<_>>(),
