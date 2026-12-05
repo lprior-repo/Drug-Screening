@@ -19,12 +19,14 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 const LEGACY_ENGINE_VERSION: &str = "0.2.0";
 const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
 const VERSION_022_ENGINE_VERSION: &str = "0.2.2";
+const VERSION_023_ENGINE_VERSION: &str = "0.2.3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayEngine {
     Legacy,
     Previous,
     Version022,
+    Version023,
     Current,
 }
 
@@ -33,6 +35,7 @@ fn replay_engine(version: &str) -> Result<ReplayEngine> {
         LEGACY_ENGINE_VERSION => Ok(ReplayEngine::Legacy),
         PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
         VERSION_022_ENGINE_VERSION => Ok(ReplayEngine::Version022),
+        VERSION_023_ENGINE_VERSION => Ok(ReplayEngine::Version023),
         ENGINE_VERSION => Ok(ReplayEngine::Current),
         _ => Err(Error::Invalid(format!(
             "run requires binary version {version}"
@@ -316,6 +319,7 @@ mod replay_engine_tests {
         assert_eq!(replay_engine("0.2.0").ok(), Some(ReplayEngine::Legacy));
         assert_eq!(replay_engine("0.2.1").ok(), Some(ReplayEngine::Previous));
         assert_eq!(replay_engine("0.2.2").ok(), Some(ReplayEngine::Version022));
+        assert_eq!(replay_engine("0.2.3").ok(), Some(ReplayEngine::Version023));
         assert_eq!(
             replay_engine(ENGINE_VERSION).ok(),
             Some(ReplayEngine::Current)
@@ -602,6 +606,7 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
                     engine::compute_previous(store, &a, &snap, &saved.inputs)?
                 }
                 ReplayEngine::Version022 => engine::compute_0_2_2(store, &a, &snap, &saved.inputs)?,
+                ReplayEngine::Version023 => engine::compute_0_2_3(store, &a, &snap, &saved.inputs)?,
                 ReplayEngine::Current => engine::compute(store, &a, &snap, &saved.inputs)?,
             };
             let out = decision::export_json(&result)?;

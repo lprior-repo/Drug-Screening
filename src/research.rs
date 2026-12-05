@@ -1127,7 +1127,7 @@ fn extract_proxy_filter6_sections(html: &str, max_bytes: usize) -> Result<Vec<Ev
             // lines. Keep the evidence sentence on start_line + 1 so quote
             // locations remain verifiable after inserting the neutral title.
             start_line: line.saturating_sub(1).max(1),
-            end_line: end_line.max(line.saturating_sub(1).max(1) + 1),
+            end_line: end_line.max(line.saturating_sub(1).max(1).saturating_add(1)),
             source: "annual_report".into(),
             source_reference: String::new(),
             text,
@@ -1230,21 +1230,19 @@ fn proxy_filter6_sentence_spans(body: &str) -> Vec<&str> {
             }
             _ => false,
         };
-        if boundary {
-            if let Some(span) = body.get(start..next) {
-                if !span.trim().is_empty() {
-                    spans.push(span);
-                }
-            }
+        if boundary
+            && let Some(span) = body.get(start..next)
+            && !span.trim().is_empty()
+        {
+            spans.push(span);
             start = next;
         }
     }
-    if start < body.len() {
-        if let Some(span) = body.get(start..) {
-            if !span.trim().is_empty() {
-                spans.push(span);
-            }
-        }
+    if start < body.len()
+        && let Some(span) = body.get(start..)
+        && !span.trim().is_empty()
+    {
+        spans.push(span);
     }
     spans
 }
@@ -1273,12 +1271,10 @@ fn proxy_filter6_join_continuations(
                                 .is_some_and(|ch| ch.is_ascii_digit()))
                     && start >= *prev_start
             });
-        if continuation {
-            if let Some((_, old_end, previous)) = joined.last_mut() {
-                previous.push(' ');
-                previous.push_str(&text);
-                *old_end = end;
-            }
+        if continuation && let Some((_, old_end, previous)) = joined.last_mut() {
+            previous.push(' ');
+            previous.push_str(&text);
+            *old_end = end;
         } else {
             joined.push((start, end, text));
         }
@@ -1562,7 +1558,7 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
             bytes
                 .iter()
                 .enumerate()
-                .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
+                .filter_map(|(index, byte)| (*byte == b'\n').then_some(index.saturating_add(1))),
         )
         .collect::<Vec<_>>();
     while cursor < bytes.len() {
@@ -1609,11 +1605,11 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                 }
             }
             if html_tag_is(&lower, "a", false) && lower.contains("href") && lower.contains('#') {
-                suppressed += 1;
-                anchor_skip += 1;
+                suppressed = suppressed.saturating_add(1);
+                anchor_skip = anchor_skip.saturating_add(1);
             }
             if html_tag_is(&lower, "a", true) && anchor_skip > 0 {
-                anchor_skip -= 1;
+                anchor_skip = anchor_skip.saturating_sub(1);
                 suppressed = suppressed.saturating_sub(1);
             }
             let block_tag = if html_tag_is_self_closing(&lower) {
@@ -1624,7 +1620,8 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                     .find(|name| html_tag_is(&lower, name, closing))
             };
             if let Some(name) = block_tag {
-                let nested_div = !closing && *name == "div" && div_has_nested_block(html, end + 1);
+                let nested_div =
+                    !closing && *name == "div" && div_has_nested_block(html, end.saturating_add(1));
                 if !closing
                     && !nested_div
                     && (active.is_none() || *name != "div")
@@ -1644,10 +1641,12 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                     }
                 }
             }
-            cursor = end + 1;
+            cursor = end.saturating_add(1);
             continue;
         }
-        let next = bytes[cursor..]
+        let next = bytes
+            .get(cursor..)
+            .unwrap_or_default()
             .iter()
             .position(|byte| *byte == b'<')
             .map(|n| cursor + n)
@@ -1660,13 +1659,13 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
             let mut index = 0usize;
             while index < raw.len() {
                 if raw.as_bytes().get(index) == Some(&b'&')
-                    && let Some((ch, size)) = html_entity(&raw[index..])
+                    && let Some((ch, size)) = raw.get(index..).and_then(html_entity)
                 {
                     text.push(ch);
-                    index += size;
-                } else if let Some(ch) = raw[index..].chars().next() {
+                    index = index.saturating_add(size);
+                } else if let Some(ch) = raw.get(index..).and_then(|tail| tail.chars().next()) {
                     text.push(ch);
-                    index += ch.len_utf8();
+                    index = index.saturating_add(ch.len_utf8());
                 } else {
                     break;
                 }
@@ -1681,10 +1680,15 @@ fn div_has_nested_block(html: &str, mut cursor: usize) -> bool {
     let bytes = html.as_bytes();
     let mut depth = 1usize;
     while cursor < bytes.len() {
-        let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'<') else {
+        let Some(relative) = bytes
+            .get(cursor..)
+            .unwrap_or_default()
+            .iter()
+            .position(|byte| *byte == b'<')
+        else {
             return false;
         };
-        cursor += relative;
+        cursor = cursor.saturating_add(relative);
         let Some(end) = find_html_tag_end(bytes, cursor, 16_384) else {
             return false;
         };
@@ -1704,7 +1708,7 @@ fn div_has_nested_block(html: &str, mut cursor: usize) -> bool {
                 return false;
             }
         }
-        cursor = end + 1;
+        cursor = end.saturating_add(1);
     }
     false
 }
@@ -2804,7 +2808,7 @@ mod current_html_visibility_tests {
         );
         assert!(extract_html_sections(hidden, &terms, 4_096).is_ok());
         let visible = without_inert_html_regions(hidden).unwrap_or_default();
-        assert_eq!(visible.len(), hidden.len());
+        assert!(visible.len() < hidden.len());
         assert_eq!(visible.matches('\n').count(), hidden.matches('\n').count());
         assert!(extract_html_sections(&visible, &terms, 4_096).is_err());
         assert!(
@@ -2890,7 +2894,7 @@ mod amendment_pack_tests {
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 8_192,
-            current_evidence: false,
+            current_extraction: false,
         }
     }
 
@@ -3149,7 +3153,7 @@ pub struct PackAssemblyInput {
     pub max_excerpt_bytes: usize,
     /// Apply current visibility handling. Historical engines keep the original
     /// parser output so archived answers and packs remain replayable.
-    pub current_evidence: bool,
+    pub current_extraction: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3428,7 +3432,7 @@ impl EvidencePack {
                 "annual_report",
                 html,
                 source_budget,
-                input.current_evidence,
+                input.current_extraction,
             )?;
             for section in &mut extracted {
                 section.source_reference = input.filing_id.clone();
@@ -3463,7 +3467,7 @@ impl EvidencePack {
                     "annual_report",
                     html,
                     source_budget,
-                    input.current_evidence,
+                    input.current_extraction,
                 ) {
                     Ok(sections) => sections,
                     Err(Error::NotFound(_)) => {
@@ -3494,7 +3498,7 @@ impl EvidencePack {
                 "proxy",
                 html,
                 source_budget,
-                input.current_evidence,
+                input.current_extraction,
             )?;
             let proxy_id = input
                 .proxy_id
@@ -3577,7 +3581,9 @@ impl EvidencePack {
         pack.scope_filters = scope.into_iter().collect();
         pack.source_refs = source_refs;
         pack.extraction_gaps = extraction_gaps;
-        source_acceptance::validate_pack(&pack)?;
+        if input.current_extraction {
+            source_acceptance::validate_pack(&pack)?;
+        }
         for (key, value) in input.owner_inputs {
             let normalized = key.strip_prefix("owner:").unwrap_or(&key).to_string();
             if value.len() > 16 * 1024
@@ -3767,7 +3773,7 @@ pub(crate) fn extract_source_sections_for_engine(
     current_evidence: bool,
 ) -> Result<Vec<EvidenceSection>> {
     if !current_evidence {
-        return extract_source_sections(stage, filters, source, html, max_bytes);
+        return extract_html_sections(html, &section_terms(stage, filters), max_bytes);
     }
     let visible = without_inert_html_regions(html)?;
     extract_source_sections(stage, filters, source, &visible, max_bytes)
@@ -3781,8 +3787,9 @@ fn without_inert_html_regions(html: &str) -> Result<String> {
         return Err(Error::Limit("filing HTML exceeds 32 MiB".into()));
     }
     let bytes = html.as_bytes();
-    let mut visible = bytes.to_vec();
+    let mut visible = Vec::with_capacity(bytes.len());
     let mut cursor = 0usize;
+    let mut copied_through = 0usize;
     while cursor < bytes.len() {
         if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
             cursor = html_comment_end(bytes, cursor).unwrap_or(bytes.len());
@@ -3834,9 +3841,20 @@ fn without_inert_html_regions(html: &str) -> Result<String> {
         } else {
             matching_element_end(bytes, tag_after, &name).unwrap_or(bytes.len())
         };
-        mask_html_range(&mut visible, cursor, region_end);
+        visible.extend_from_slice(
+            bytes
+                .get(copied_through..cursor)
+                .ok_or_else(|| Error::Invalid("hidden HTML range precedes copied source".into()))?,
+        );
+        for byte in bytes.get(cursor..region_end).unwrap_or_default() {
+            if matches!(*byte, b'\n' | b'\r') {
+                visible.push(*byte);
+            }
+        }
+        copied_through = region_end;
         cursor = region_end;
     }
+    visible.extend_from_slice(bytes.get(copied_through..).unwrap_or_default());
     String::from_utf8(visible)
         .map_err(|_| Error::Invalid("hidden HTML masking changed UTF-8 validity".into()))
 }
@@ -3875,15 +3893,6 @@ fn matching_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<u
         cursor = end.checked_add(1)?;
     }
     None
-}
-
-fn mask_html_range(bytes: &mut [u8], start: usize, end: usize) {
-    let stop = end.min(bytes.len());
-    for byte in bytes.get_mut(start..stop).into_iter().flatten() {
-        if !matches!(*byte, b'\n' | b'\r') {
-            *byte = b' ';
-        }
-    }
 }
 
 fn html_tag_name(tag: &str) -> Option<String> {

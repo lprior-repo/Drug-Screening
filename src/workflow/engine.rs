@@ -44,6 +44,16 @@ pub(super) fn compute_0_2_2(
     compute_with_semantics(store, archive, snap, frozen, false, false, false)
 }
 
+pub(super) fn compute_0_2_3(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    // 0.2.3 had current answer/context semantics but the generic filing parser.
+    compute_with_semantics(store, archive, snap, frozen, false, false, true)
+}
+
 fn compute_with_semantics(
     store: &Store,
     archive: &Archive,

@@ -1,6 +1,6 @@
 [package]
 name = "seven-filter-screener"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 rust-version = "1.89"
 description = "Deterministic, source-addressed S&P 500 research snapshots"

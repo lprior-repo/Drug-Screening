@@ -378,7 +378,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             } else {
                 24000
             },
-            current_evidence: answer_context_marker(&saved.inputs.engine).is_some(),
+            current_extraction: saved.inputs.engine == ENGINE_VERSION,
         },
         amendments,
     );
@@ -515,6 +515,7 @@ mod tests {
             Some(ENGINE_VERSION)
         );
         assert_eq!(super::answer_context_marker("0.2.2"), None);
+        assert_eq!(super::answer_context_marker("0.2.3"), Some("0.2.3"));
     }
 
     #[test]
@@ -743,7 +744,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
     }
     if !deep4_policy_matches_run(
         r.part,
-        saved.inputs.engine == ENGINE_VERSION,
+        is_current_answer_engine(&saved.inputs.engine),
         r.pack
             .computed_facts
             .get("screening_policy_hash")
@@ -754,7 +755,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             "Filter 4 pack was created under a different policy; regenerate it for this run".into(),
         ));
     }
-    if saved.inputs.engine == ENGINE_VERSION && r.part == Part::Deep4 {
+    if is_current_answer_engine(&saved.inputs.engine) && r.part == Part::Deep4 {
         let ticker = r
             .pack
             .computed_facts
@@ -808,7 +809,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             ));
         }
     }
-    let verified = if saved.inputs.engine == ENGINE_VERSION {
+    let verified = if is_current_answer_engine(&saved.inputs.engine) {
         research::verify_answers(&r.pack, &reg, answer.clone())?
     } else {
         research::verify_answers_legacy(&r.pack, &reg, answer.clone())?
@@ -840,7 +841,7 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
             }
         }
     }
-    let key = answer_artifact_key(&r, saved.inputs.engine == ENGINE_VERSION)?;
+    let key = answer_artifact_key(&r, is_current_answer_engine(&saved.inputs.engine))?;
     let saved_answer = Accepted {
         registered: reference,
         answer,
@@ -864,7 +865,17 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
 }
 
 fn answer_context_marker(run_engine: &str) -> Option<&'static str> {
-    (run_engine == ENGINE_VERSION).then_some(ENGINE_VERSION)
+    if run_engine == ENGINE_VERSION {
+        Some(ENGINE_VERSION)
+    } else if run_engine == "0.2.3" {
+        Some("0.2.3")
+    } else {
+        None
+    }
+}
+
+fn is_current_answer_engine(run_engine: &str) -> bool {
+    answer_context_marker(run_engine).is_some()
 }
 
 fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<String> {
@@ -964,7 +975,7 @@ fn captured_light_answer_hash(
         // The verifier follows the frozen run's engine semantics. Pointer
         // format determines precedence only; an old flat pointer on a current
         // run still has to pass current validation before it can bind Deep4.
-        let verified = if saved.inputs.engine == ENGINE_VERSION {
+        let verified = if is_current_answer_engine(&saved.inputs.engine) {
             research::verify_answers(&registered.pack, registry, accepted.answer)
         } else {
             research::verify_answers_legacy(&registered.pack, registry, accepted.answer)
@@ -1017,7 +1028,7 @@ pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) 
         if r.pack.subject_id != c.issuer_id {
             continue;
         }
-        if saved.inputs.engine == ENGINE_VERSION
+        if is_current_answer_engine(&saved.inputs.engine)
             && r.pack.stage == "deep"
             && r.pack
                 .computed_facts
@@ -1027,7 +1038,7 @@ pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) 
         {
             continue;
         }
-        let verification = if saved.inputs.engine == ENGINE_VERSION {
+        let verification = if is_current_answer_engine(&saved.inputs.engine) {
             research::verify_answers(&r.pack, &registry, accepted.answer)?
         } else {
             research::verify_answers_legacy(&r.pack, &registry, accepted.answer)?

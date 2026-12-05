@@ -348,7 +348,7 @@ pub fn qualify(
                         owner_inputs: BTreeMap::new(),
                         raised_flags: Vec::new(),
                         max_excerpt_bytes: excerpt_cap_bytes,
-                        current_evidence: true,
+                        current_extraction: true,
                     },
                     amendments,
                 )

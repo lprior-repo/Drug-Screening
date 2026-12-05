@@ -95,7 +95,7 @@ fn computed_framework_answer_cannot_cite_an_unrelated_fact() {
             owner_inputs: BTreeMap::new(),
             raised_flags: vec![],
             max_excerpt_bytes: 4096,
-            current_evidence: false,
+            current_extraction: false,
         },
     );
     assert!(pack.is_ok(), "{pack:?}");
@@ -308,7 +308,7 @@ fn oversized_inline_xbrl_relationship_is_ignored_with_exact_source_provenance() 
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 4096,
-            current_evidence: false,
+            current_extraction: false,
         },
     );
     assert!(assembled.is_ok(), "{assembled:?}");
@@ -804,7 +804,7 @@ fn owner_input_overrides_model_and_never_supports_failure() {
             owner_inputs,
             raised_flags: vec![],
             max_excerpt_bytes: 4096,
-            current_evidence: false,
+            current_extraction: false,
         },
     );
     assert!(pack.is_ok(), "{pack:?}");
@@ -893,7 +893,7 @@ fn owner_replacement_cannot_bypass_the_60_word_answer_limit() {
             owner_inputs: BTreeMap::from([(owner_q.id.clone(), "short owner note".into())]),
             raised_flags: vec![],
             max_excerpt_bytes: 4096,
-            current_evidence: false,
+            current_extraction: false,
         },
     );
     assert!(pack.is_ok(), "{pack:?}");
@@ -972,7 +972,7 @@ fn light_pack_result(annual: &[u8], proxy: &[u8]) -> screener::error::Result<Evi
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 16_000,
-            current_evidence: false,
+            current_extraction: true,
         },
     )
 }
@@ -1098,7 +1098,7 @@ fn deep5_pack_result(annual: &[u8]) -> screener::error::Result<EvidencePack> {
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 24_000,
-            current_evidence: false,
+            current_extraction: true,
         },
     )
 }
