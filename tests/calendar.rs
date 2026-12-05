@@ -2,6 +2,7 @@ use screener::{
     calendar::price_age,
     calendar_source::{PINNED_XNYS_SHA256, generate_xnys_sessions},
 };
+use sha2::Digest;
 
 const CALENDAR: &str = include_str!("../data-sources/xnys-sessions.txt");
 #[test]
