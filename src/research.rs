@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
+mod source_acceptance;
+
 pub const REGISTRY_VERSION: &str = "owner-framework-2026-12-03-v1";
 pub const MAX_PACK_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_QUESTIONS: usize = 512;
@@ -282,6 +284,22 @@ pub struct EvidenceSection {
 }
 fn default_filing_source() -> String {
     "annual_report".into()
+}
+
+pub(crate) fn group_source_evidence_acceptable(pack: &EvidencePack) -> bool {
+    source_acceptance::pack_is_acceptable(pack)
+}
+
+pub(crate) fn light_business_description_candidate(section: &EvidenceSection) -> bool {
+    source_acceptance::is_business_description(section)
+}
+
+pub(crate) fn group_sections_acceptable(
+    stage: &str,
+    filters: &[u8],
+    annual_sections: &[&EvidenceSection],
+) -> bool {
+    source_acceptance::validate_sections(stage, filters, annual_sections).is_ok()
 }
 
 /// Deterministically splits source text by heading lines and selects requested
@@ -1628,6 +1646,8 @@ mod amendment_pack_tests {
         FilterAnswer, PackAssemblyInput, QuestionRegistry, Verdict, hash_bytes, verify_answers,
     };
 
+    const RISK_BODY: &str = "The company's exposure to competition, technology change, supplier dependence, product quality, and customer demand could reduce sales. Management monitors these conditions and maintains operating plans to respond to disruptions. A prolonged recession or failure to execute product improvements may compress margins, weaken customer retention, and diminish the value of the franchise.";
+
     fn input(annual: Vec<u8>) -> PackAssemblyInput {
         PackAssemblyInput {
             subject_id: "issuer-1".into(),
@@ -1654,9 +1674,9 @@ mod amendment_pack_tests {
             return;
         };
         let annual =
-            b"<h2>Risk Factors</h2><p>Original evidence describes risks and uncertainty.</p>"
-                .to_vec();
-        let amendment = b"<h2>Risk Factors</h2><p>Amended evidence describes updated risks and uncertainty.</p>".to_vec();
+            format!("<h2>Risk Factors</h2><p>Original evidence. {RISK_BODY}</p>").into_bytes();
+        let amendment =
+            format!("<h2>Risk Factors</h2><p>Amended evidence. {RISK_BODY}</p>").into_bytes();
         let hash = hash_bytes(&amendment).unwrap_or_default();
         let assembled = EvidencePack::assemble_with_amendments(
             &registry,
@@ -1685,8 +1705,7 @@ mod amendment_pack_tests {
         let unresolved = EvidencePack::assemble_with_amendments(
             &registry,
             input(
-                b"<h2>Risk Factors</h2><p>Original evidence describes risk and uncertainty.</p>"
-                    .to_vec(),
+                format!("<h2>Risk Factors</h2><p>Original evidence. {RISK_BODY}</p>").into_bytes(),
             ),
             vec![AnnualReportAmendmentEvidence {
                 reference: "amendment-without-scope/annual.htm".into(),
@@ -1721,9 +1740,9 @@ mod amendment_pack_tests {
             return;
         };
         let annual =
-            b"<h2>Risk Factors</h2><p>Original evidence describes risks and uncertainty.</p>"
-                .to_vec();
-        let amendment = b"<h2>Risk Factors</h2><p>Amended evidence describes updated risks and uncertainty.</p>".to_vec();
+            format!("<h2>Risk Factors</h2><p>Original evidence. {RISK_BODY}</p>").into_bytes();
+        let amendment =
+            format!("<h2>Risk Factors</h2><p>Amended evidence. {RISK_BODY}</p>").into_bytes();
         let assembled = EvidencePack::assemble_with_amendments(
             &registry,
             input(annual),
@@ -2323,6 +2342,7 @@ impl EvidencePack {
         pack.scope_filters = scope.into_iter().collect();
         pack.source_refs = source_refs;
         pack.extraction_gaps = extraction_gaps;
+        source_acceptance::validate_pack(&pack)?;
         for (key, value) in input.owner_inputs {
             let normalized = key.strip_prefix("owner:").unwrap_or(&key).to_string();
             if value.len() > 16 * 1024

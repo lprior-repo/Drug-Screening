@@ -389,8 +389,23 @@ pub fn qualify(
                     );
                     match extraction {
                         Ok(sections) => {
-                            extracted_sources.push(source.to_string());
-                            section_count = section_count.saturating_add(sections.len());
+                            if source == "annual_report"
+                                && !crate::research::group_sections_acceptable(
+                                    &stage,
+                                    &filters,
+                                    &sections.iter().collect::<Vec<_>>(),
+                                )
+                            {
+                                source_failures.push((
+                                    source.to_string(),
+                                    Error::NotFound(
+                                        "annual excerpt does not satisfy this group's source evidence contract".into(),
+                                    ),
+                                ));
+                            } else {
+                                extracted_sources.push(source.to_string());
+                                section_count = section_count.saturating_add(sections.len());
+                            }
                         }
                         Err(error) => source_failures.push((source.to_string(), error)),
                     }
@@ -444,18 +459,20 @@ pub fn qualify(
                 (Vec::new(), Vec::new(), 0)
             };
             let is_success = result.as_ref().is_ok_and(|pack| {
-                pack.extraction_gaps.iter().all(|gap| {
-                    !gap.starts_with("annual_report_amendment_without_requested_section:")
-                        && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
-                }) && document_sources.iter().all(|source| {
-                    pack.source_refs
-                        .iter()
-                        .any(|reference| reference.kind == **source)
-                        && pack
-                            .sections
+                crate::research::group_source_evidence_acceptable(pack)
+                    && pack.extraction_gaps.iter().all(|gap| {
+                        !gap.starts_with("annual_report_amendment_without_requested_section:")
+                            && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                    })
+                    && document_sources.iter().all(|source| {
+                        pack.source_refs
                             .iter()
-                            .any(|section| section.source == **source)
-                })
+                            .any(|reference| reference.kind == **source)
+                            && pack
+                                .sections
+                                .iter()
+                                .any(|section| section.source == **source)
+                    })
             });
             if is_success {
                 group.passed = group.passed.saturating_add(1);
