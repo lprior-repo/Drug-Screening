@@ -378,6 +378,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             } else {
                 24000
             },
+            current_evidence: answer_context_marker(&saved.inputs.engine).is_some(),
         },
         amendments,
     );

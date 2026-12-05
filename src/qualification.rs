@@ -18,7 +18,8 @@ use crate::{
     policy::Policy,
     research::{
         AnnualReportAmendmentEvidence, EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES,
-        PackAssemblyInput, QuestionRegistry, extract_source_sections, source_excerpt_budget,
+        PackAssemblyInput, QuestionRegistry, extract_source_sections_for_engine,
+        source_excerpt_budget,
     },
     sources::{
         ReconciliationStatus, proxy_filing_for_source, reconcile_companyfacts_for_accession_period,
@@ -347,6 +348,7 @@ pub fn qualify(
                         owner_inputs: BTreeMap::new(),
                         raised_flags: Vec::new(),
                         max_excerpt_bytes: excerpt_cap_bytes,
+                        current_evidence: true,
                     },
                     amendments,
                 )
@@ -1103,7 +1105,7 @@ fn diagnose_source_extraction(
     let html = std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid(format!("{source} text is not UTF-8")))?;
     let scope = filters.iter().copied().collect::<BTreeSet<_>>();
-    extract_source_sections(stage, &scope, source, html, budget)
+    extract_source_sections_for_engine(stage, &scope, source, html, budget, true)
 }
 
 fn check_references(

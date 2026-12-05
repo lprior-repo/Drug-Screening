@@ -2787,6 +2787,84 @@ mod filter6_proxy_extraction_tests {
 }
 
 #[cfg(test)]
+mod current_html_visibility_tests {
+    use std::collections::BTreeSet;
+
+    use super::{
+        extract_html_sections, extract_source_sections_for_engine, without_inert_html_regions,
+    };
+
+    #[test]
+    fn current_renderer_excludes_hidden_heading_body_and_inline_descendants() {
+        let terms = ["succession"];
+        let hidden = concat!(
+            "<h2 style='display:none'>CEO Succession Planning</h2>",
+            "<p hidden>The board reviews CEO and senior executive succession plans and identifies internal successors for leadership transition.</p>",
+            "<h2>Other Governance</h2><p>Visible governance text without the requested evidence.</p>"
+        );
+        assert!(extract_html_sections(hidden, &terms, 4_096).is_ok());
+        let visible = without_inert_html_regions(hidden).unwrap_or_default();
+        assert_eq!(visible.len(), hidden.len());
+        assert_eq!(visible.matches('\n').count(), hidden.matches('\n').count());
+        assert!(extract_html_sections(&visible, &terms, 4_096).is_err());
+        assert!(
+            extract_source_sections_for_engine(
+                "deep",
+                &BTreeSet::from([6]),
+                "annual_report",
+                hidden,
+                4_096,
+                true,
+            )
+            .is_err()
+        );
+
+        let mixed = concat!(
+            "<h2>CEO Succession Planning</h2><p>The committee reviews CEO and senior executive succession plans, ",
+            "<span style='visibility:hidden'>and identifies internal successors</span> ",
+            "while discussing leadership transition with management.</p>"
+        );
+        let visible = without_inert_html_regions(mixed).unwrap_or_default();
+        let sections = extract_html_sections(&visible, &terms, 4_096).unwrap_or_default();
+        assert_eq!(sections.len(), 1);
+        assert!(
+            sections[0]
+                .text
+                .contains("CEO and senior executive succession plans")
+        );
+        assert!(!sections[0].text.contains("identifies internal successors"));
+
+        let legacy = extract_html_sections(mixed, &terms, 4_096).unwrap_or_default();
+        assert!(legacy[0].text.contains("identifies internal successors"));
+        assert!(
+            extract_source_sections_for_engine(
+                "deep",
+                &BTreeSet::from([5]),
+                "annual_report",
+                mixed,
+                4_096,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn current_renderer_handles_aria_hidden_and_ix_hidden_containers() {
+        let html = concat!(
+            "<div aria-hidden='true'><h2>CEO Succession Planning</h2><p>The committee reviews CEO and senior executive succession plans and discusses leadership transition.</p></div>",
+            "<ix:hidden><h2>CEO Succession Planning</h2><p>The committee reviews CEO and senior executive succession plans and discusses leadership transition.</p></ix:hidden>"
+        );
+        let visible = without_inert_html_regions(html).unwrap_or_default();
+        assert!(extract_html_sections(&visible, &["succession"], 4_096).is_err());
+
+        let data_attribute = "<h2>CEO Succession Planning</h2><p data-hidden='true'>The committee reviews CEO and senior executive succession plans and discusses leadership transition.</p>";
+        let visible = without_inert_html_regions(data_attribute).unwrap_or_default();
+        assert!(visible.contains("The committee reviews"));
+    }
+}
+
+#[cfg(test)]
 mod amendment_pack_tests {
     use std::collections::BTreeMap;
 
@@ -2812,6 +2890,7 @@ mod amendment_pack_tests {
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 8_192,
+            current_evidence: false,
         }
     }
 
@@ -3068,6 +3147,9 @@ pub struct PackAssemblyInput {
     pub owner_inputs: BTreeMap<String, String>,
     pub raised_flags: Vec<String>,
     pub max_excerpt_bytes: usize,
+    /// Apply current visibility handling. Historical engines keep the original
+    /// parser output so archived answers and packs remain replayable.
+    pub current_evidence: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3340,12 +3422,13 @@ impl EvidencePack {
                     "annual report hash does not match pack filing hash".into(),
                 ));
             }
-            let mut extracted = extract_source_sections(
+            let mut extracted = extract_source_sections_for_engine(
                 &input.stage,
                 &scope,
                 "annual_report",
                 html,
                 source_budget,
+                input.current_evidence,
             )?;
             for section in &mut extracted {
                 section.source_reference = input.filing_id.clone();
@@ -3374,12 +3457,13 @@ impl EvidencePack {
                     reference: amendment.reference.clone(),
                     hash: amendment.hash.clone(),
                 });
-                let mut extracted = match extract_source_sections(
+                let mut extracted = match extract_source_sections_for_engine(
                     &input.stage,
                     &scope,
                     "annual_report",
                     html,
                     source_budget,
+                    input.current_evidence,
                 ) {
                     Ok(sections) => sections,
                     Err(Error::NotFound(_)) => {
@@ -3404,8 +3488,14 @@ impl EvidencePack {
             })?;
             let html = std::str::from_utf8(bytes)
                 .map_err(|_| Error::Invalid("proxy statement text is not UTF-8".into()))?;
-            let mut extracted =
-                extract_source_sections(&input.stage, &scope, "proxy", html, source_budget)?;
+            let mut extracted = extract_source_sections_for_engine(
+                &input.stage,
+                &scope,
+                "proxy",
+                html,
+                source_budget,
+                input.current_evidence,
+            )?;
             let proxy_id = input
                 .proxy_id
                 .as_deref()
@@ -3666,6 +3756,311 @@ pub(crate) fn extract_source_sections(
     } else {
         extract_html_sections(html, &section_terms(stage, filters), max_bytes)
     }
+}
+
+pub(crate) fn extract_source_sections_for_engine(
+    stage: &str,
+    filters: &BTreeSet<u8>,
+    source: &str,
+    html: &str,
+    max_bytes: usize,
+    current_evidence: bool,
+) -> Result<Vec<EvidenceSection>> {
+    if !current_evidence {
+        return extract_source_sections(stage, filters, source, html, max_bytes);
+    }
+    let visible = without_inert_html_regions(html)?;
+    extract_source_sections(stage, filters, source, &visible, max_bytes)
+}
+
+/// Preserve source byte and line coordinates while blanking explicitly hidden
+/// or inert HTML regions for current evidence extraction. This is deliberately
+/// limited to structural HTML signals; it does not attempt to evaluate CSS.
+fn without_inert_html_regions(html: &str) -> Result<String> {
+    if html.len() > 32 * 1024 * 1024 {
+        return Err(Error::Limit("filing HTML exceeds 32 MiB".into()));
+    }
+    let bytes = html.as_bytes();
+    let mut visible = bytes.to_vec();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
+            cursor = html_comment_end(bytes, cursor).unwrap_or(bytes.len());
+            continue;
+        }
+        if bytes.get(cursor) != Some(&b'<') {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let Some(tag_end) = find_html_tag_end(bytes, cursor, 16 * 1024) else {
+            return Err(Error::Limit(
+                "HTML tag exceeds 16 KiB or is unterminated".into(),
+            ));
+        };
+        let Some(tag) = html.get(cursor..=tag_end) else {
+            return Err(Error::Invalid(
+                "HTML tag boundary is not UTF-8 aligned".into(),
+            ));
+        };
+        let Some(name) = html_tag_name(tag) else {
+            cursor = tag_end.saturating_add(1);
+            continue;
+        };
+        if tag.starts_with("</") {
+            cursor = tag_end.saturating_add(1);
+            continue;
+        }
+        let inert = matches!(
+            name.as_str(),
+            "script"
+                | "style"
+                | "template"
+                | "noscript"
+                | "iframe"
+                | "textarea"
+                | "title"
+                | "ix:hidden"
+        ) || tag_has_boolean_attribute(tag, "hidden")
+            || tag_attribute_value(tag, "aria-hidden")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            || tag_attribute_value(tag, "style").is_some_and(inline_style_is_hidden);
+        let tag_after = tag_end.saturating_add(1);
+        if !inert {
+            cursor = tag_after;
+            continue;
+        }
+        let region_end = if html_tag_is_self_closing(tag) || html_void_element(&name) {
+            tag_after
+        } else {
+            matching_element_end(bytes, tag_after, &name).unwrap_or(bytes.len())
+        };
+        mask_html_range(&mut visible, cursor, region_end);
+        cursor = region_end;
+    }
+    String::from_utf8(visible)
+        .map_err(|_| Error::Invalid("hidden HTML masking changed UTF-8 validity".into()))
+}
+
+fn matching_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    while cursor < bytes.len() {
+        let relative = bytes.get(cursor..)?.iter().position(|byte| *byte == b'<')?;
+        cursor = cursor.checked_add(relative)?;
+        if bytes.get(cursor..cursor.checked_add(4)?) == Some(b"<!--") {
+            cursor = html_comment_end(bytes, cursor)?;
+            continue;
+        }
+        let end = find_html_tag_end(bytes, cursor, 16 * 1024)?;
+        let raw = std::str::from_utf8(bytes.get(cursor..=end)?).ok()?;
+        if html_tag_is(raw, name, true) {
+            depth = depth.checked_sub(1)?;
+            let after = end.checked_add(1)?;
+            if depth == 0 {
+                return Some(after);
+            }
+            cursor = after;
+            continue;
+        }
+        if name != "script" && html_tag_is(raw, "script", false) {
+            cursor = matching_element_end(bytes, end.checked_add(1)?, "script")?;
+            continue;
+        }
+        if name != "style" && html_tag_is(raw, "style", false) {
+            cursor = matching_element_end(bytes, end.checked_add(1)?, "style")?;
+            continue;
+        }
+        if html_tag_is(raw, name, false) && !html_tag_is_self_closing(raw) {
+            depth = depth.checked_add(1)?;
+        }
+        cursor = end.checked_add(1)?;
+    }
+    None
+}
+
+fn mask_html_range(bytes: &mut [u8], start: usize, end: usize) {
+    let stop = end.min(bytes.len());
+    for byte in bytes.get_mut(start..stop).into_iter().flatten() {
+        if !matches!(*byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+}
+
+fn html_tag_name(tag: &str) -> Option<String> {
+    let body = tag.strip_prefix('<')?;
+    let body = body.strip_prefix('/').unwrap_or(body);
+    let name = body
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(*ch, ':' | '-'))
+        .collect::<String>();
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+fn tag_attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut cursor = 1usize;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b':' | b'-'))
+    {
+        cursor = cursor.saturating_add(1);
+    }
+    while cursor < bytes.len() {
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b':' | b'-' | b'_'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if start == cursor {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let name = tag.get(start..cursor)?;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let (value_start, value_end) =
+            if let Some(quote @ (b'\'' | b'"')) = bytes.get(cursor).copied() {
+                cursor = cursor.saturating_add(1);
+                let value_start = cursor;
+                while bytes.get(cursor).is_some_and(|byte| *byte != quote) {
+                    cursor = cursor.saturating_add(1);
+                }
+                let value_end = cursor;
+                cursor = cursor.saturating_add(1);
+                (value_start, value_end)
+            } else {
+                let value_start = cursor;
+                while bytes
+                    .get(cursor)
+                    .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
+                {
+                    cursor = cursor.saturating_add(1);
+                }
+                (value_start, cursor)
+            };
+        if name.eq_ignore_ascii_case(attribute) {
+            return tag.get(value_start..value_end);
+        }
+    }
+    None
+}
+
+fn tag_has_boolean_attribute(tag: &str, attribute: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let mut cursor = 1usize;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b':' | b'-'))
+    {
+        cursor = cursor.saturating_add(1);
+    }
+    while cursor < bytes.len() {
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b':' | b'-' | b'_'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if start == cursor {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let name = tag.get(start..cursor).unwrap_or_default();
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if name.eq_ignore_ascii_case(attribute) && bytes.get(cursor) != Some(&b'=') {
+            return true;
+        }
+        if bytes.get(cursor) == Some(&b'=') {
+            cursor = cursor.saturating_add(1);
+            while bytes
+                .get(cursor)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                cursor = cursor.saturating_add(1);
+            }
+            if let Some(quote @ (b'\'' | b'"')) = bytes.get(cursor).copied() {
+                cursor = cursor.saturating_add(1);
+                while bytes.get(cursor).is_some_and(|byte| *byte != quote) {
+                    cursor = cursor.saturating_add(1);
+                }
+                cursor = cursor.saturating_add(1);
+            } else {
+                while bytes
+                    .get(cursor)
+                    .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
+                {
+                    cursor = cursor.saturating_add(1);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn inline_style_is_hidden(style: &str) -> bool {
+    style.split(';').any(|declaration| {
+        let Some((name, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        (name.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
+            || (name.eq_ignore_ascii_case("visibility") && value.eq_ignore_ascii_case("hidden"))
+    })
+}
+
+fn html_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 pub(crate) fn source_excerpt_budget(
