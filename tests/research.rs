@@ -1034,12 +1034,22 @@ fn light_pack_needs_a_business_description_from_the_annual_report() {
             "Overview",
             "The company supplies equipment and services to industrial and commercial customers.",
         ),
+        (
+            "Item 1. Business",
+            "Our mission is to improve customer access to semiconductor components. We design and sell integrated circuits used in power management and communications. For purposes of this report, product names are trademarks of their owners. See Item 7 for financial results.",
+        ),
+        (
+            "Item 1. Business",
+            "Unless the context otherwise requires, Company refers to the issuer and its subsidiaries.\n\nDescription of Business\n\nWe deliver home improvement products through stores, online ordering, and in-home installation services for retail and professional customers.",
+        ),
+        (
+            "Item 1. Business",
+            "In this report, Company means the issuer and its subsidiaries.\n\nGeneral\n\nOur beverages are sold around the world under our trademarks, with products organized across several beverage categories.",
+        ),
     ] {
         let annual = format!("<h2>{heading}</h2><p>{description}</p>");
-        assert!(
-            light_pack_result(annual.as_bytes(), proxy.as_bytes()).is_ok(),
-            "{heading}"
-        );
+        let accepted = light_pack_result(annual.as_bytes(), proxy.as_bytes());
+        assert!(accepted.is_ok(), "{heading}: {accepted:?}");
     }
 
     for (heading, body) in [
@@ -1060,8 +1070,26 @@ fn light_pack_needs_a_business_description_from_the_annual_report() {
             "The glossary in this report defines selected terms; see Products and Services on pages 10 through 22 for descriptions of products and customers.",
         ),
         (
+            "Item 1. Business",
+            "This report contains forward-looking statements about future financial results, economic conditions, funding needs, and risks that may affect operations. Actual outcomes may differ materially from these projections.",
+        ),
+        (
+            "Item 1. Business",
+            "Definitions of Abbreviations\nABC means a defined term used in this filing.",
+        ),
+        ("Overview", "General"),
+        ("Item 1. Business", "\u{200b}\u{feff}"),
+        (
             "Our Business",
             "Our mission is to increase economic freedom and empower people around the world through an open financial system.",
+        ),
+        (
+            "Coinbase Overview",
+            "Coinbase's mission is to increase economic freedom through an open financial system.",
+        ),
+        (
+            "Item 1. Business",
+            "The company completed a court-approved plan of reorganization, transferred vested liabilities to a debtor entity, and resolved creditor claims through a settlement agreement.",
         ),
     ] {
         let annual = format!("<h2>{heading}</h2><p>{body}</p>");
@@ -1120,6 +1148,10 @@ fn deep5_rejects_reference_only_text_and_recovers_the_authoritative_body() {
         (
             "Significant Customer",
             "North America 62%, Europe 24%, Asia 14%; consolidated customer billing by geography for the period.",
+        ),
+        (
+            "Net Revenue by Region and Customer Billing Location",
+            "North America 1,200 35%\nEurope 900 27%\nAsia 700 21%\nOther regions 600 17%\nNoncontrolling interest loss (12) 3%",
         ),
     ] {
         let annual = format!("<h2>{heading}</h2><p>{body}</p>");

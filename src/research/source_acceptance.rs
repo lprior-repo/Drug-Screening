@@ -69,6 +69,7 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
             "overview",
             "operation",
             "customer",
+            "differentiator",
         ]
         .iter()
         .any(|term| title.contains(term));
@@ -95,7 +96,7 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         return false;
     }
     let body = narrative_body(section);
-    let text = normalize(body);
+    let text = normalize(&body);
     let action = has_any_word(
         &text,
         &[
@@ -191,7 +192,6 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         "institutional clients",
         "aerospace",
         "insurance",
-        "bank",
         "energy",
         "power",
         "utility",
@@ -216,11 +216,7 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         "resort",
         "hotel",
         "financial services",
-        "industry",
         "infrastructure",
-        "sales",
-        "revenue",
-        "office",
         "homes",
         "electric",
         "media",
@@ -235,10 +231,6 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         "credit",
         "trust",
         "securities",
-        "fund",
-        "asset",
-        "capital",
-        "portfolio",
         "distribution",
         "chain",
         "building",
@@ -250,52 +242,169 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         "design and build",
     ]
     .iter()
-    .any(|term| text.contains(term));
-    let definition_only = [
+    .any(|term| contains_term(&text, term));
+    let definition_intro = [
         "in this report",
         "for purposes of this report",
         "the term ",
         "means the corporation",
         "unless the context otherwise requires",
         "forward-looking statement",
+        "the glossary",
+        "glossary",
+        "definitions of",
+        "definition of",
+        "abbreviations",
     ]
     .iter()
-    .any(|term| text.contains(term));
-    let mission_only = text.contains("mission")
-        && !has_any_word(
-            &text,
-            &[
-                "provide",
-                "offers",
-                "designs",
-                "develops",
-                "manufactures",
-                "produces",
-                "sells",
-                "distributes",
-                "delivers",
-                "serves",
-                "operates",
-                "supplies",
-                "supports",
-                "builds",
-                "creates",
-                "manages",
-                "markets",
-                "license",
-                "licenses",
-            ],
-        );
-    let narrative = !body.trim().is_empty()
+    .any(|term| text.trim_start().starts_with(term));
+    let operating_action = has_any_word(
+        &text,
+        &[
+            "provide",
+            "provides",
+            "provided",
+            "offers",
+            "designs",
+            "develops",
+            "manufactures",
+            "produces",
+            "sells",
+            "distributes",
+            "delivers",
+            "serves",
+            "operates",
+            "supplies",
+            "supports",
+            "builds",
+            "creates",
+            "manages",
+            "markets",
+            "licenses",
+            "extracts",
+            "sold",
+            "offered",
+            "designed",
+            "developed",
+            "manufactured",
+            "produced",
+            "distributed",
+            "delivered",
+            "operated",
+            "supplied",
+            "supported",
+            "built",
+            "created",
+            "managed",
+            "licensed",
+            "producing",
+            "selling",
+            "operating",
+            "serving",
+        ],
+    );
+    let description_after_intro = has_business_description_after_intro(&body);
+    let definition_only = definition_intro && !description_after_intro;
+    let forward_looking_only = text.contains("forward-looking statement")
+        && (text.contains("may differ materially")
+            || text.contains("actual results")
+            || text.contains("actual outcomes"))
+        && !description_after_intro;
+    let first_sentence = text.split(['.', '!', '?']).next().unwrap_or("");
+    let mission_intro = first_sentence.split_whitespace().take(5).any(|word| {
+        word.contains("mission") || word.contains("purpose") || word.contains("vision")
+    });
+    let mission_only = mission_intro
+        && !text.split(['.', '!', '?']).skip(1).any(|sentence| {
+            has_any_word(
+                sentence,
+                &[
+                    "provide",
+                    "offers",
+                    "designs",
+                    "develops",
+                    "manufactures",
+                    "produces",
+                    "sells",
+                    "distributes",
+                    "delivers",
+                    "serves",
+                    "operates",
+                    "supplies",
+                    "supports",
+                    "builds",
+                    "creates",
+                    "manages",
+                    "markets",
+                    "licenses",
+                    "sold",
+                    "offered",
+                    "delivered",
+                    "supplied",
+                    "supported",
+                    "built",
+                    "created",
+                    "managed",
+                    "licensed",
+                    "extracts",
+                    "producing",
+                    "selling",
+                    "operating",
+                    "serving",
+                ],
+            ) || [
+                "product",
+                "service",
+                "platform",
+                "software",
+                "equipment",
+                "semiconductor",
+                "food",
+                "beverage",
+                "gas",
+                "data",
+                "network",
+                "technology",
+                "customer",
+                "segment",
+                "distribution",
+                "manufacturing",
+                "property",
+                "real estate",
+            ]
+            .iter()
+            .any(|term| contains_term(sentence, term))
+        });
+    let purpose_only = (text.trim_start().starts_with("purpose and mission")
+        || text.trim_start().starts_with("purpose:"))
+        && !(operating_action && offering);
+    let transaction_only = [
+        "reorganization",
+        "vested liabilities",
+        "plan of reorganization",
+        "court-approved plan",
+        "reverse merger",
+        "bankruptcy",
+        "creditors",
+        "settlement agreement",
+    ]
+    .iter()
+    .any(|term| text.contains(term))
+        && !(operating_action && offering);
+    let narrative = !is_stub_body(&body)
         && !definition_only
+        && !forward_looking_only
         && !mission_only
-        && !reference_dominated_body(body);
+        && !purpose_only
+        && !transaction_only
+        && !reference_dominated_body(&body);
     let structured_business_heading = [
         "business",
         "business segments",
         "our customers",
         "services",
         "overview",
+        "differentiator",
     ]
     .iter()
     .any(|candidate| title.trim() == *candidate || title.ends_with(candidate));
@@ -320,7 +429,10 @@ fn is_deep5_body(section: &EvidenceSection) -> bool {
         return false;
     }
     let body = narrative_body(section);
-    if body.is_empty() || normalize(body).contains("table of contents") {
+    if is_stub_body(&body)
+        || numeric_table_dominated(&body)
+        || normalize(&body).contains("table of contents")
+    {
         return false;
     }
     let narrative_lines: Vec<&str> = body
@@ -405,7 +517,7 @@ fn is_deep5_body(section: &EvidenceSection) -> bool {
     ]
     .iter()
     .any(|term| narrative.contains(term));
-    (mechanism || customer_metric) && impact && !reference_dominated_body(body)
+    (mechanism || customer_metric) && impact && !reference_dominated_body(&body)
 }
 
 fn is_toc_title(title: &str) -> bool {
@@ -418,21 +530,19 @@ fn reference_dominated_body(body: &str) -> bool {
     }
     let mut word_count = 0usize;
     let mut reference_words = 0usize;
-    let mut reference_lines = 0usize;
     for line in body.lines().filter(|line| !line.trim().is_empty()) {
         let words = line.split_whitespace().count();
         word_count = word_count.saturating_add(words);
         if is_reference_line(line) {
             reference_words = reference_words.saturating_add(words);
-            reference_lines = reference_lines.saturating_add(1);
         }
     }
-    reference_lines > 0 && (reference_words.saturating_mul(2) >= word_count || reference_lines >= 2)
+    reference_words > 0 && reference_words == word_count
 }
 
 fn is_reference_line(line: &str) -> bool {
     let lower = line.trim().to_ascii_lowercase();
-    let item_reference = lower.contains("item ")
+    let item_reference = lower.starts_with("item ")
         && (lower.contains("see ")
             || lower.contains("refer")
             || lower.contains("page ")
@@ -457,21 +567,186 @@ fn is_reference_line(line: &str) -> bool {
     item_reference || page_leader || explicit_reference || pages_index
 }
 
-fn narrative_body(section: &EvidenceSection) -> &str {
+fn narrative_body(section: &EvidenceSection) -> String {
     let mut lines = section.text.lines();
-    if lines
-        .next()
-        .is_some_and(|line| line.trim_start().starts_with('#'))
-    {
-        // Observe but do not rewrite the original excerpt or source offsets.
-        let offset = section
-            .text
-            .find('\n')
-            .map_or(section.text.len(), |index| index + 1);
-        section.text.get(offset..).unwrap_or("")
+    let first = lines.next().unwrap_or("");
+    let first_title = first.trim_start().strip_prefix('#').unwrap_or(first).trim();
+    let skip_title =
+        first.trim_start().starts_with('#') || normalize(first_title) == normalize(&section.title);
+    let content = if skip_title {
+        lines.collect::<Vec<_>>().join("\n")
     } else {
-        &section.text
+        section.text.clone()
+    };
+    content
+        .chars()
+        .filter(|character| {
+            !matches!(
+                character,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'
+            )
+        })
+        .collect()
+}
+
+fn is_stub_body(body: &str) -> bool {
+    let nonempty: Vec<String> = body
+        .lines()
+        .map(|line| normalize(line).trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    nonempty.is_empty()
+        || nonempty.iter().all(|line| {
+            let normalized = line.trim_matches(|character: char| !character.is_alphanumeric());
+            [
+                "general",
+                "overview",
+                "business",
+                "contents",
+                "summary",
+                "continued",
+                "page",
+                "pages",
+                "business overview",
+                "purpose and mission",
+                "purpose",
+                "mission",
+                "page",
+                "pages",
+            ]
+            .contains(&normalized)
+                || (normalized.contains('/') && normalized.ends_with(" strategy"))
+                || (normalized.starts_with("business strategy")
+                    && normalized.contains('–')
+                    && !normalized.contains('.'))
+                || (normalized.starts_with("purpose:") && !normalized.contains('.'))
+                || normalized.starts_with("index to ")
+        })
+}
+
+fn has_business_description_after_intro(body: &str) -> bool {
+    body.split("\n\n").skip(1).any(|paragraph| {
+        let text = normalize(paragraph);
+        if [" means ", " refers to ", " defined as ", " abbreviation "]
+            .iter()
+            .any(|term| text.contains(term))
+        {
+            return false;
+        }
+        let subject = has_any_word(&text, &["we", "our", "issuer", "company", "its"]);
+        let action = has_any_word(
+            &text,
+            &[
+                "provide",
+                "provides",
+                "provided",
+                "offers",
+                "offered",
+                "design",
+                "designs",
+                "designed",
+                "develop",
+                "develops",
+                "developed",
+                "manufacture",
+                "manufactures",
+                "manufactured",
+                "produce",
+                "produces",
+                "produced",
+                "sell",
+                "sells",
+                "sold",
+                "distribute",
+                "distributes",
+                "distributed",
+                "deliver",
+                "delivers",
+                "delivered",
+                "serve",
+                "serves",
+                "served",
+                "operate",
+                "operates",
+                "operated",
+                "supply",
+                "supplies",
+                "supplied",
+                "support",
+                "supports",
+                "supported",
+                "build",
+                "builds",
+                "built",
+                "create",
+                "creates",
+                "created",
+                "manage",
+                "manages",
+                "managed",
+                "market",
+                "markets",
+                "license",
+                "licenses",
+                "licensed",
+                "extract",
+                "extracts",
+                "sold",
+                "available",
+            ],
+        );
+        let offering = [
+            "product",
+            "service",
+            "platform",
+            "software",
+            "equipment",
+            "insurance",
+            "beverage",
+            "gas",
+            "semiconductor",
+            "technology",
+            "customer",
+            "segment",
+            "distribution",
+            "channel",
+            "store",
+            "online",
+            "in-home",
+            "client",
+            "manufacturing",
+            "property",
+            "real estate",
+        ]
+        .iter()
+        .any(|term| contains_term(&text, term));
+        let channel_modes = ["store", "online", "home", "retail", "installation"]
+            .iter()
+            .filter(|term| contains_term(&text, term))
+            .count();
+        subject
+            && ((action && offering)
+                || (offering && contains_term(&text, "channel"))
+                || channel_modes >= 2)
+    })
+}
+
+fn numeric_table_dominated(body: &str) -> bool {
+    let mut nonempty_lines = 0usize;
+    let mut numeric_lines = 0usize;
+    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        nonempty_lines = nonempty_lines.saturating_add(1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let has_digit = line.chars().any(|character| character.is_ascii_digit());
+        let alphabetic_words = words
+            .iter()
+            .filter(|word| word.chars().any(char::is_alphabetic))
+            .count();
+        if (has_digit || line.contains('%') || line.contains('$')) && alphabetic_words <= 4 {
+            numeric_lines = numeric_lines.saturating_add(1);
+        }
     }
+    nonempty_lines > 1 && numeric_lines.saturating_mul(2) >= nonempty_lines
 }
 
 fn has_any_word(text: &str, expected: &[&str]) -> bool {
@@ -479,6 +754,58 @@ fn has_any_word(text: &str, expected: &[&str]) -> bool {
         .any(|word| expected.contains(&word))
 }
 
+fn contains_term(text: &str, term: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let expected: Vec<&str> = term.split_whitespace().collect();
+    !expected.is_empty()
+        && words.windows(expected.len()).any(|window| {
+            window
+                .iter()
+                .zip(&expected)
+                .all(|(actual, expected)| actual.starts_with(expected))
+        })
+}
+
 fn normalize(value: &str) -> String {
     value.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_business_description;
+    use crate::research::EvidenceSection;
+
+    fn section(title: &str, text: &str) -> EvidenceSection {
+        EvidenceSection {
+            title: title.into(),
+            start_line: 1,
+            end_line: 1,
+            source: "annual_report".into(),
+            source_reference: "test/annual.htm".into(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn strips_duplicate_titles_and_format_only_bodies() {
+        assert!(!is_business_description(&section(
+            "Overview",
+            "Overview\n\u{200b}\u{feff}"
+        )));
+        assert!(!is_business_description(&section(
+            "Item 1. Business",
+            "Item 1. Business\nDefinitions of Abbreviations\nABC means a filing term."
+        )));
+        assert!(is_business_description(&section(
+            "Item 1. Business",
+            "Item 1. Business\nThe company sells beverage products to retail customers."
+        )));
+        assert!(is_business_description(&section(
+            "Differentiators",
+            "Differentiators\nThe company provides data analytics services to insurance customers."
+        )));
+    }
 }
