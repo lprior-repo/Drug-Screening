@@ -17,6 +17,31 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 const LEGACY_ENGINE_VERSION: &str = "0.2.0";
+const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
+const VERSION_022_ENGINE_VERSION: &str = "0.2.2";
+const VERSION_023_ENGINE_VERSION: &str = "0.2.3";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayEngine {
+    Legacy,
+    Previous,
+    Version022,
+    Version023,
+    Current,
+}
+
+fn replay_engine(version: &str) -> Result<ReplayEngine> {
+    match version {
+        LEGACY_ENGINE_VERSION => Ok(ReplayEngine::Legacy),
+        PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
+        VERSION_022_ENGINE_VERSION => Ok(ReplayEngine::Version022),
+        VERSION_023_ENGINE_VERSION => Ok(ReplayEngine::Version023),
+        ENGINE_VERSION => Ok(ReplayEngine::Current),
+        _ => Err(Error::Invalid(format!(
+            "run requires binary version {version}"
+        ))),
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Frozen {
@@ -198,12 +223,7 @@ fn filing(data: &Snapshot, issuer: &Issuer) -> Result<String> {
 
 fn get_run(a: &Archive, id: &str) -> Result<Saved> {
     let record: Saved = serde_json::from_slice(&a.get_by_hash(id)?)?;
-    if record.inputs.engine != ENGINE_VERSION && record.inputs.engine != LEGACY_ENGINE_VERSION {
-        return Err(Error::Invalid(format!(
-            "run requires binary version {}",
-            record.inputs.engine
-        )));
-    }
+    replay_engine(&record.inputs.engine)?;
     Ok(record)
 }
 
@@ -289,6 +309,25 @@ mod amendment_stamp_tests {
     }
 }
 
+#[cfg(test)]
+mod replay_engine_tests {
+    use super::{ReplayEngine, replay_engine};
+    use screener::ENGINE_VERSION;
+
+    #[test]
+    fn frozen_versions_keep_their_numeric_and_decision_routes() {
+        assert_eq!(replay_engine("0.2.0").ok(), Some(ReplayEngine::Legacy));
+        assert_eq!(replay_engine("0.2.1").ok(), Some(ReplayEngine::Previous));
+        assert_eq!(replay_engine("0.2.2").ok(), Some(ReplayEngine::Version022));
+        assert_eq!(replay_engine("0.2.3").ok(), Some(ReplayEngine::Version023));
+        assert_eq!(
+            replay_engine(ENGINE_VERSION).ok(),
+            Some(ReplayEngine::Current)
+        );
+        assert!(replay_engine("0.1.9").is_err());
+    }
+}
+
 struct RunOptions<'a> {
     id: &'a str,
     policy_path: Option<&'a Path>,
@@ -313,12 +352,11 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
             .map_err(|_| Error::Integrity("policy must be UTF-8".into()))?,
     };
     let registry = text_file(registry_path, 1024 * 1024)?;
-    let reg = QuestionRegistry::from_toml(&registry)?;
-    if let Some(path) = framework {
-        reg.validate_source_lines(&text_file(path, 1024 * 1024)?)?;
-    } else if reg.version == screener::research::REGISTRY_VERSION {
-        reg.validate_source_lines(include_str!("../docs/FRAMEWORK.txt"))?;
-    }
+    let reg = if let Some(path) = framework {
+        QuestionRegistry::from_toml_with_framework(&registry, &text_file(path, 1024 * 1024)?)?
+    } else {
+        QuestionRegistry::load(registry_path)?
+    };
     let cycle_answers: BTreeMap<String, String> = match cycle_path {
         Some(path) => serde_json::from_str(&text_file(path, 256 * 1024)?)?,
         None => BTreeMap::new(),
@@ -443,7 +481,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
             output,
         } => {
             let data = store.verify(&snapshot)?;
-            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            let reg = QuestionRegistry::load(&registry)?;
             let result =
                 screener::qualification::qualify(store, &data, &reg, references.as_deref())?;
             write_export(&output, &serde_json::to_vec_pretty(&result)?)?;
@@ -464,7 +502,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         } => {
             owner_text(&answer)?;
             owner_text(&question)?;
-            let reg = QuestionRegistry::from_toml(&text_file(&registry, 1024 * 1024)?)?;
+            let reg = QuestionRegistry::load(&registry)?;
             if !reg
                 .questions
                 .iter()
@@ -520,7 +558,7 @@ fn log_decision(root: &Path, run: &str, ticker: &str, action: Action, reason: &s
         ));
     }
     if matches!(action, Action::Accept) {
-        let registry = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+        let registry = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
         if registry.questions.iter().any(|q| {
             q.answer_required && q.run_level && !saved.inputs.cycle_answers.contains_key(&q.id)
         }) {
@@ -562,10 +600,14 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         } => {
             let saved = get_run(&a, &run)?;
             let snap = store.verify(&saved.inputs.snapshot)?;
-            let result = if saved.inputs.engine == LEGACY_ENGINE_VERSION {
-                engine::compute_legacy(store, &a, &snap, &saved.inputs)?
-            } else {
-                engine::compute(store, &a, &snap, &saved.inputs)?
+            let result = match replay_engine(&saved.inputs.engine)? {
+                ReplayEngine::Legacy => engine::compute_legacy(store, &a, &snap, &saved.inputs)?,
+                ReplayEngine::Previous => {
+                    engine::compute_previous(store, &a, &snap, &saved.inputs)?
+                }
+                ReplayEngine::Version022 => engine::compute_0_2_2(store, &a, &snap, &saved.inputs)?,
+                ReplayEngine::Version023 => engine::compute_0_2_3(store, &a, &snap, &saved.inputs)?,
+                ReplayEngine::Current => engine::compute(store, &a, &snap, &saved.inputs)?,
             };
             let out = decision::export_json(&result)?;
             if out != decision::export_json(&saved.result)? {
@@ -616,7 +658,7 @@ fn inspect(root: &Path, store: &Store, cmd: Command) -> Result<()> {
         }
         Command::Context { run } => {
             let saved = get_run(&a, &run)?;
-            let reg = QuestionRegistry::from_toml(&saved.inputs.registry)?;
+            let reg = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
             let rows: Vec<_> = reg
                 .questions
                 .iter()

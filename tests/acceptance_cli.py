@@ -24,8 +24,13 @@ AS_OF = '2026-12-03'
 CAPTURED_AT = f'{AS_OF}T00:00:00Z'
 CANDIDATE = 'FULL'
 CIK = '0000000002'
-ANNUAL = 'Imaginary widgets serve diversified customers and recurring demand.'
-PROXY = 'Synthetic executive incentives align with return on capital and risk.'
+ANNUAL = 'Our company produces imaginary widgets for diversified customers and recurring-demand markets.'
+PROXY = 'The Compensation Committee granted named executive officers performance-based RSUs with payouts determined by three-year relative total shareholder return targets.'
+HUMAN_CAPITAL = (
+    'Our workforce plan supports employee retention through annual engagement reviews and manager follow-up. '
+    'Role-specific training prepares teams to serve customers and maintain product quality. '
+    'We monitor vacancies, internal mobility, and completion of required training, then adjust hiring and development programs.'
+)
 DEEP = ('deep12', 'deep3', 'deep4', 'deep5', 'deep6', 'deep7')
 
 
@@ -60,10 +65,17 @@ def fixture(directory, variant='cheap'):
         write_json(company / 'balance.json', [{**balance, 'cashAndCashEquivalents': None}, *balances[1:]])
     sec = root / 'sec' / CIK
     annual_sections = ('Item 1. Business', 'Item 1A. Risk Factors', 'Item 7. Management Discussion and Analysis', 'Item 8. Financial Statements and Supplementary Data')
-    proxy_sections = ('Executive Compensation', 'Corporate Governance', 'Management and Board')
-    for file, headings, quote in [('annual.html', annual_sections, ANNUAL), ('proxy.html', proxy_sections, PROXY)]:
-        html = '\n'.join(f'<h2>{heading}</h2><p>{quote}</p>' for heading in headings)
-        (sec / file).write_text(f'<!doctype html><html><body>{html}</body></html>\n', encoding='utf-8')
+    proxy_sections = ('Executive Compensation', 'Corporate Governance', 'Management and Board', 'Human Capital Matters')
+    annual_html = '\n'.join(
+        f'<h2>{heading}</h2><p>{"Our suppliers may fail to deliver components, which could disrupt production, reduce product sales, and lower revenue from customers." if "Risk Factors" in heading else ANNUAL}</p>'
+        for heading in annual_sections
+    )
+    proxy_html = '\n'.join(
+        f'<h2>{heading}</h2><p>{HUMAN_CAPITAL if "Human Capital" in heading else PROXY}</p>'
+        for heading in proxy_sections
+    )
+    for filename, html in [('annual.html', annual_html), ('proxy.html', proxy_html)]:
+        (sec / filename).write_text(f'<!doctype html><html><body>{html}</body></html>\n', encoding='utf-8')
     index_path = sec / 'submissions.json'
     index = read_json(index_path)
     recent = index['filings']['recent']
@@ -139,6 +151,24 @@ class Screener:
         source = fixture(self.dir, variant)
         return first_hash(self.cli('refresh', '--fixture', source, '--share-basis', self.share_basis,
                                    '--as-of', AS_OF, '--captured-at', CAPTURED_AT, network=True))
+
+    def rejected_supplement_is_archived(self):
+        source = fixture(self.dir, 'rejected-supplement')
+        invalid = self.dir / 'invalid-reported-facts.json'
+        write_json(invalid, {'issuer_id': f'cik:{CIK}', 'facts': []})
+        command = ['unshare', '-Urn', str(self.binary), '--store', str(self.store), 'refresh',
+                   '--fixture', str(source), '--reported-facts', str(invalid), '--as-of', AS_OF,
+                   '--captured-at', CAPTURED_AT]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0, result.stdout
+        assert 'failed-refresh evidence archived as' in result.stderr, result.stderr
+        failures = list((self.store / 'failures').glob('*.json'))
+        assert len(failures) == 1, failures
+        receipt = read_json(failures[0])
+        assert receipt['kind'] == 'blocked_refresh', receipt
+        assert any(attempt['source'] == 'local:reported-facts' and attempt['state'] == 'failed'
+                   for attempt in receipt['attempts']), receipt
+        assert any(gap['code'] == 'reported_facts_rejected' for gap in receipt['gaps']), receipt
 
     def run(self, snapshot, note=CYCLE_NOTE):
         args = [] if note is None else ['--cycle-note', note, '--cycle-answers', self.cycle_answers]
@@ -353,7 +383,9 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='screener-acceptance-') as work:
         binary, directory = args.binary.resolve(), Path(work)
-        test_workflow(Screener(binary, directory))
+        screener = Screener(binary, directory)
+        screener.rejected_supplement_is_archived()
+        test_workflow(screener)
         growth = directory / 'growth-scenario'
         growth.mkdir()
         test_growth_gate(Screener(binary, growth))

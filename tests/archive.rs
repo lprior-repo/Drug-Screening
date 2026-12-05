@@ -58,11 +58,40 @@ fn current_prefix_is_stable_and_read_only_open_does_not_mutate()
     drop(archive);
     let index = directory.path().join("archive/index.sqlite3");
     let before = fs::metadata(&index)?.len();
-    let readonly = Archive::open_read_only(directory.path())?;
+    let mut readonly = Archive::open_read_only(directory.path())?;
     assert_eq!(
         readonly.current(ArtifactKind::Run, &first.key)?,
         Some(first)
     );
+    let objects = directory.path().join("archive/objects");
+    let rejected_object = objects.join(screener::model::sha256(b"new object"));
+    assert!(
+        readonly
+            .put(ArtifactKind::Run, "snapshot:1/new", None, b"new object")
+            .is_err()
+    );
+    assert!(
+        readonly
+            .put_and_select(ArtifactKind::Run, "snapshot:1/new", None, b"new object")
+            .is_err()
+    );
+    assert!(!rejected_object.exists());
     assert_eq!(fs::metadata(index)?.len(), before);
+    Ok(())
+}
+
+#[test]
+fn read_only_open_refuses_wal_without_creating_shared_memory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    drop(Archive::open(directory.path())?);
+    let index = directory.path().join("archive/index.sqlite3");
+    let connection = rusqlite::Connection::open(&index)?;
+    connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.close().map_err(|(_, error)| error)?;
+    let before = fs::metadata(&index)?.len();
+    assert!(Archive::open_read_only(directory.path()).is_err());
+    assert_eq!(fs::metadata(index)?.len(), before);
+    assert!(!directory.path().join("archive/index.sqlite3-shm").exists());
     Ok(())
 }

@@ -41,6 +41,21 @@ fn authoritative_registry_matches_each_source_line() {
 }
 
 #[test]
+fn frozen_registry_parse_does_not_read_mutable_framework_paths() {
+    let registry = std::fs::read_to_string("questions.toml");
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let frozen = registry.replace(
+        "reference = \"docs/FRAMEWORK.txt\"",
+        "reference = \"missing/FRAMEWORK.txt\"",
+    );
+    assert!(QuestionRegistry::from_frozen_toml(&frozen).is_ok());
+    assert!(QuestionRegistry::from_toml(&frozen).is_err());
+}
+
+#[test]
 fn only_light_and_filter_five_deep_packs_carry_quality_flags() {
     assert!(screener::research::carries_flags("light", &[1, 2, 3]));
     assert!(screener::research::carries_flags("deep", &[5]));
@@ -49,6 +64,132 @@ fn only_light_and_filter_five_deep_packs_carry_quality_flags() {
     assert!(!screener::research::carries_flags("deep", &[4]));
     assert!(!screener::research::carries_flags("deep", &[6]));
     assert!(!screener::research::carries_flags("deep", &[7]));
+}
+
+#[test]
+fn computed_framework_answer_cannot_cite_an_unrelated_fact() {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let mut facts = BTreeMap::new();
+    facts.insert(
+        "normalized_operating_income".into(),
+        r#"{"state":"amount","value":"1"}"#.into(),
+    );
+    facts.insert("arbitrary_fact".into(), "true".into());
+    let pack = EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-1".into(),
+            stage: "deep".into(),
+            group_filters: vec![4],
+            filing_id: "10-k".into(),
+            filing_hash: "b".repeat(64),
+            proxy_id: None,
+            annual_report_html: None,
+            proxy_html: None,
+            web_evidence: vec![],
+            computed_facts: facts,
+            owner_inputs: BTreeMap::new(),
+            raised_flags: vec![],
+            max_excerpt_bytes: 4096,
+            current_extraction: false,
+        },
+    );
+    assert!(pack.is_ok(), "{pack:?}");
+    let Some(pack) = pack.ok() else {
+        return;
+    };
+    let answers: Vec<Answer> = pack
+        .questions
+        .iter()
+        .map(|question| {
+            let targeted = question.id == "framework_line_081";
+            Answer {
+                question_id: question.id.clone(),
+                answer: if targeted { "1" } else { "unknown" }.into(),
+                assessment: if targeted {
+                    Assessment::Neutral
+                } else {
+                    Assessment::Unknown
+                },
+                quote: if targeted { "true" } else { "" }.into(),
+                location: if targeted {
+                    "computed:arbitrary_fact"
+                } else {
+                    ""
+                }
+                .into(),
+                confidence: Confidence::Low,
+            }
+        })
+        .collect();
+    let mut oversized_answers = answers.clone();
+    if let Some(answer) = oversized_answers
+        .iter_mut()
+        .find(|answer| answer.question_id == "framework_line_081")
+    {
+        answer.answer = "x".repeat(1_001);
+    }
+    let oversized_result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers: oversized_answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(oversized_result.is_err());
+    let result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(result.is_ok());
+    if let Ok(verified) = result {
+        let answer = verified
+            .answers
+            .iter()
+            .find(|answer| answer.question_id == "framework_line_081");
+        assert!(answer.is_some_and(|answer| answer.assessment == Assessment::Unknown));
+    }
 }
 
 #[test]
@@ -119,13 +260,14 @@ fn oversized_inline_xbrl_relationship_is_ignored_with_exact_source_provenance() 
     let relationship = format!(
         "<ix:relationship arcrole=\"{value} > </ix:resources></ix:header> Risk Factors fake hidden quote\" />"
     );
+    let risk_body = LONG_RISK_DISCLOSURE;
     let html = format!(
-        "<div style=\"display:none\"><ix:header><ix:hidden><h2>Risk Factors</h2><p>Hidden header quote must never appear.</p></ix:hidden><ix:resources>{relationship}</ix:resources></ix:header></div><h2>Risk Factors</h2><!-- Risk Factors hidden comment quote --><p>Visible report body describes genuine business risks and uncertainty.</p>"
+        "<div style=\"display:none\"><ix:header><ix:hidden><h2>Risk Factors</h2><p>Hidden header quote must never appear.</p></ix:hidden><ix:resources>{relationship}</ix:resources></ix:header></div><h2>Risk Factors</h2><!-- Risk Factors hidden comment quote --><p>Visible report body {risk_body}</p>"
     );
-    let clean_control = "<h2>Risk Factors</h2><p>Visible report body describes genuine business risks and uncertainty.</p>";
+    let clean_control = format!("<h2>Risk Factors</h2><p>Visible report body {risk_body}</p>");
     let terms = ["risk", "competition", "adversity"];
     let extracted = extract_html_sections(&html, &terms, 4096);
-    let control = extract_html_sections(clean_control, &terms, 4096);
+    let control = extract_html_sections(&clean_control, &terms, 4096);
     assert!(extracted.is_ok(), "{extracted:?}");
     assert!(control.is_ok(), "{control:?}");
     let Some(sections) = extracted.ok() else {
@@ -166,6 +308,7 @@ fn oversized_inline_xbrl_relationship_is_ignored_with_exact_source_provenance() 
             owner_inputs: BTreeMap::new(),
             raised_flags: Vec::new(),
             max_excerpt_bytes: 4096,
+            current_extraction: false,
         },
     );
     assert!(assembled.is_ok(), "{assembled:?}");
@@ -661,6 +804,7 @@ fn owner_input_overrides_model_and_never_supports_failure() {
             owner_inputs,
             raised_flags: vec![],
             max_excerpt_bytes: 4096,
+            current_extraction: false,
         },
     );
     assert!(pack.is_ok(), "{pack:?}");
@@ -716,4 +860,350 @@ fn owner_input_overrides_model_and_never_supports_failure() {
             Some(&Verdict::Unknown)
         );
     }
+}
+
+#[test]
+fn owner_replacement_cannot_bypass_the_60_word_answer_limit() {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
+    assert!(registry.is_ok());
+    let Some(registry) = registry.ok() else {
+        return;
+    };
+    let owner_q = registry.questions.iter().find(|q| q.framework_line == 90);
+    assert!(owner_q.is_some());
+    let Some(owner_q) = owner_q else {
+        return;
+    };
+    let long_owner_text = std::iter::repeat_n("evidence", 61)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pack = EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-1".into(),
+            stage: "deep".into(),
+            group_filters: vec![4],
+            filing_id: "10-k".into(),
+            filing_hash: "b".repeat(64),
+            proxy_id: None,
+            annual_report_html: None,
+            proxy_html: None,
+            web_evidence: vec![],
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::from([(owner_q.id.clone(), "short owner note".into())]),
+            raised_flags: vec![],
+            max_excerpt_bytes: 4096,
+            current_extraction: false,
+        },
+    );
+    assert!(pack.is_ok(), "{pack:?}");
+    let Some(mut pack) = pack.ok() else {
+        return;
+    };
+    // Simulate an older registered pack that predates the owner word cap.
+    pack.owner_inputs
+        .insert(owner_q.id.clone(), long_owner_text);
+    pack.hash.clear();
+    if let Ok(bytes) = serde_json::to_vec(&pack) {
+        pack.hash = format!("{:x}", Sha256::digest(bytes));
+    } else {
+        return;
+    }
+    let answers = pack
+        .questions
+        .iter()
+        .map(|question| Answer {
+            question_id: question.id.clone(),
+            answer: "short model response".into(),
+            assessment: Assessment::Unknown,
+            quote: String::new(),
+            location: String::new(),
+            confidence: Confidence::Low,
+        })
+        .collect();
+    let result = verify_answers(
+        &pack,
+        &registry,
+        AnswerFile {
+            schema_version: 1,
+            pack_hash: pack.hash.clone(),
+            registry_version: pack.registry_version.clone(),
+            prompt_version: "test-1".into(),
+            model_name: "test".into(),
+            answered_at: "2026-12-04".into(),
+            answers,
+            filters: vec![FilterAnswer {
+                filter: 4,
+                verdict: Verdict::Unknown,
+                fail_basis: vec![],
+            }],
+            certainty_tier: None,
+            owner_notes: BTreeMap::new(),
+            run_note: None,
+            session_input_tokens: None,
+            session_output_tokens: None,
+            flag_answers: BTreeMap::new(),
+        },
+    );
+    assert!(result.is_err());
+}
+
+const LONG_BUSINESS_DESCRIPTION: &str = "The company designs and manufactures specialized equipment for industrial and healthcare customers. Its products are sold through direct sales teams and distribution partners across North America, Europe, and Asia. Recurring maintenance, replacement parts, and service contracts support customer retention. Management describes the principal markets, product families, customer needs, manufacturing footprint, and competitive alternatives in this section.";
+const LONG_RISK_DISCLOSURE: &str = "Competition in the company's markets includes established suppliers and new entrants with access to capital, talent, and changing technology. Customers may defer purchases during recessions, and execution failures could delay product launches or increase manufacturing costs. The company relies on key suppliers and must continue investing in research, quality, and service. These business risks could reduce demand, compress margins, and weaken the franchise if management does not respond effectively.";
+
+fn light_pack_result(annual: &[u8], proxy: &[u8]) -> screener::error::Result<EvidencePack> {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"))?;
+    let mut digest = Sha256::new();
+    digest.update(annual);
+    let hash = format!("{:x}", digest.finalize());
+    EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-light-source-test".into(),
+            stage: "light".into(),
+            group_filters: vec![1, 2, 3],
+            filing_id: "annual-accession/annual.htm".into(),
+            filing_hash: hash,
+            proxy_id: Some("proxy-accession/proxy.htm".into()),
+            annual_report_html: Some(annual.to_vec()),
+            proxy_html: Some(proxy.to_vec()),
+            web_evidence: Vec::new(),
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            max_excerpt_bytes: 16_000,
+            current_extraction: true,
+        },
+    )
+}
+
+#[test]
+fn light_pack_needs_a_business_description_from_the_annual_report() {
+    let annual = format!("<h2>Business</h2><p>{LONG_BUSINESS_DESCRIPTION}</p>");
+    let proxy =
+        "<h2>Executive Compensation</h2><p>".to_owned() + &LONG_BUSINESS_DESCRIPTION + "</p>";
+    let assembled = light_pack_result(annual.as_bytes(), proxy.as_bytes());
+    assert!(assembled.is_ok(), "{assembled:?}");
+    let Some(pack) = assembled.ok() else {
+        return;
+    };
+    assert!(pack.sections.iter().any(|section| {
+        section.source == "annual_report"
+            && section.title.to_ascii_lowercase().contains("business")
+            && section.text.contains("specialized equipment")
+    }));
+
+    for (heading, description) in [
+        (
+            "Item 1. Business",
+            "Datadog, Inc. is a monitoring and security platform for cloud applications.",
+        ),
+        (
+            "Item 1. Business",
+            "Boeing is one of the world's major aerospace firms and supports airlines, defense customers, and commercial operators.",
+        ),
+        (
+            "Lines of Business",
+            "State Street provides investment servicing and investment management to institutional customers.",
+        ),
+        (
+            "Through its Pharmaceutical Distribution businesses",
+            "Cardinal Health distributes pharmaceutical products and services to pharmacies, hospitals, and other customers.",
+        ),
+        (
+            "Products",
+            "NIKE designs and sells footwear, apparel, and equipment for athletes and customers around the world.",
+        ),
+        (
+            "Item 1. Business",
+            "The company's operating segments serve distinct markets and offer services through regional business units.",
+        ),
+        (
+            "Business Segments",
+            "The company reports its operations in several segments that serve customers across the United States.",
+        ),
+        (
+            "Our Customers",
+            "Retailers, contractors, and homeowners use the company's products and services for building projects.",
+        ),
+        (
+            "Services",
+            "The company provides locomotive maintenance, repair, modernization, and fleet support services.",
+        ),
+        (
+            "Overview",
+            "The company supplies equipment and services to industrial and commercial customers.",
+        ),
+        (
+            "Item 1. Business",
+            "Our mission is to improve customer access to semiconductor components. We design and sell integrated circuits used in power management and communications. For purposes of this report, product names are trademarks of their owners. See Item 7 for financial results.",
+        ),
+        (
+            "Item 1. Business",
+            "Unless the context otherwise requires, Company refers to the issuer and its subsidiaries.\n\nDescription of Business\n\nWe deliver home improvement products through stores, online ordering, and in-home installation services for retail and professional customers.",
+        ),
+        (
+            "Item 1. Business",
+            "In this report, Company means the issuer and its subsidiaries.\n\nGeneral\n\nOur beverages are sold around the world under our trademarks, with products organized across several beverage categories.",
+        ),
+    ] {
+        let annual = format!("<h2>{heading}</h2><p>{description}</p>");
+        let accepted = light_pack_result(annual.as_bytes(), proxy.as_bytes());
+        assert!(accepted.is_ok(), "{heading}: {accepted:?}");
+    }
+
+    for (heading, body) in [
+        (
+            "Business Unit Audit and Divestiture",
+            "The company completed an audit, recorded a divestiture, and disclosed transaction costs for the acquired business unit.",
+        ),
+        (
+            "BDS Business Acquisition",
+            "The company acquired manufacturing assets and assumed obligations under the transaction agreement, with purchase accounting adjustments recorded during integration.",
+        ),
+        (
+            "Company Definition",
+            "In this report, Company means the corporation and its consolidated subsidiaries as defined under applicable accounting rules.",
+        ),
+        (
+            "Item 1. Business",
+            "The glossary in this report defines selected terms; see Products and Services on pages 10 through 22 for descriptions of products and customers.",
+        ),
+        (
+            "Item 1. Business",
+            "This report contains forward-looking statements about future financial results, economic conditions, funding needs, and risks that may affect operations. Actual outcomes may differ materially from these projections.",
+        ),
+        (
+            "Item 1. Business",
+            "Definitions of Abbreviations\nABC means a defined term used in this filing.",
+        ),
+        ("Overview", "General"),
+        ("Item 1. Business", "\u{200b}\u{feff}"),
+        (
+            "Our Business",
+            "Our mission is to increase economic freedom and empower people around the world through an open financial system.",
+        ),
+        (
+            "Coinbase Overview",
+            "Coinbase's mission is to increase economic freedom through an open financial system.",
+        ),
+        (
+            "Item 1. Business",
+            "The company completed a court-approved plan of reorganization, transferred vested liabilities to a debtor entity, and resolved creditor claims through a settlement agreement.",
+        ),
+    ] {
+        let annual = format!("<h2>{heading}</h2><p>{body}</p>");
+        let rejected = light_pack_result(annual.as_bytes(), proxy.as_bytes());
+        assert!(rejected.is_err(), "{heading}: {rejected:?}");
+    }
+
+    let unrelated_annual = format!("<h2>Risk Factors</h2><p>{LONG_RISK_DISCLOSURE}</p>");
+    let proxy_business = format!("<h2>Business</h2><p>{LONG_BUSINESS_DESCRIPTION}</p>");
+    assert!(matches!(
+        light_pack_result(unrelated_annual.as_bytes(), proxy_business.as_bytes()),
+        Err(screener::error::Error::NotFound(_))
+    ));
+}
+
+fn deep5_pack_result(annual: &[u8]) -> screener::error::Result<EvidencePack> {
+    let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"))?;
+    let mut digest = Sha256::new();
+    digest.update(annual);
+    let hash = format!("{:x}", digest.finalize());
+    EvidencePack::assemble(
+        &registry,
+        PackAssemblyInput {
+            subject_id: "issuer-deep5-source-test".into(),
+            stage: "deep".into(),
+            group_filters: vec![5],
+            filing_id: "annual-accession/annual.htm".into(),
+            filing_hash: hash,
+            proxy_id: None,
+            annual_report_html: Some(annual.to_vec()),
+            proxy_html: None,
+            web_evidence: Vec::new(),
+            computed_facts: BTreeMap::new(),
+            owner_inputs: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            max_excerpt_bytes: 24_000,
+            current_extraction: true,
+        },
+    )
+}
+
+#[test]
+fn deep5_rejects_reference_only_text_and_recovers_the_authoritative_body() {
+    let references = "<h2>Risk Factors</h2><p>See Item 1A, Risk Factors, on pages 12 through 18 for discussion of competition, technology, customers, recession exposure, supplier concentration, product liability, and changing industry conditions.</p><p>Refer to Item 7, Management's Discussion and Analysis, on pages 33 through 48 for additional discussion of market risks, operating trends, pricing pressure, strategic plans, and financial exposure.</p>";
+    assert!(matches!(
+        deep5_pack_result(references.as_bytes()),
+        Err(screener::error::Error::NotFound(_))
+    ));
+
+    for (heading, body) in [
+        ("Risk Factors", "Pages -"),
+        (
+            "Risk Factors",
+            "This information is incorporated by reference from another filing; see Item 7 on page 45 for the discussion.",
+        ),
+        (
+            "Significant Customer",
+            "North America 62%, Europe 24%, Asia 14%; consolidated customer billing by geography for the period.",
+        ),
+        (
+            "Net Revenue by Region and Customer Billing Location",
+            "North America 1,200 35%\nEurope 900 27%\nAsia 700 21%\nOther regions 600 17%\nNoncontrolling interest loss (12) 3%",
+        ),
+        (
+            "Item 3. Legal Proceedings",
+            "Certain ordinary-course legal matters are described in Note 22. That discussion is incorporated by reference into this report.",
+        ),
+        (
+            "Item 12. Security Ownership of Beneficial Owners and Management",
+            "Beneficial owners and management\nCommon stock 1,250,000\nOptions 75,000\nRestricted units 14,000\nEquity compensation plans 3,000,000",
+        ),
+    ] {
+        let annual = format!("<h2>{heading}</h2><p>{body}</p>");
+        let rejected = deep5_pack_result(annual.as_bytes());
+        assert!(rejected.is_err(), "{heading}: {rejected:?}");
+    }
+
+    for (heading, body) in [
+        (
+            "Industry and Market Risks",
+            "Oil and gas price volatility can hurt demand for the issuer's products and services.",
+        ),
+        (
+            "Item 1A. Risk Factors",
+            "Pricing and loss-estimation uncertainty may adversely affect underwriting results and earnings.",
+        ),
+        (
+            "Significant Customer",
+            "No customer accounted for 10% or more of NIKE revenue in fiscal 2026.",
+        ),
+    ] {
+        let annual = format!("<h2>{heading}</h2><p>{body}</p>");
+        let accepted = deep5_pack_result(annual.as_bytes());
+        assert!(accepted.is_ok(), "{heading}: {accepted:?}; {body}");
+    }
+
+    let html = format!(
+        "<h2>Table of Contents</h2><p>Item 1A. Risk Factors ........ 12</p><h2>Part I</h2><h2>Item 1A. Risk Factors</h2><p>{LONG_RISK_DISCLOSURE}</p>"
+    );
+    let assembled = deep5_pack_result(html.as_bytes());
+    assert!(assembled.is_ok(), "{assembled:?}");
+    let Some(pack) = assembled.ok() else {
+        return;
+    };
+    assert!(pack.sections.iter().any(|section| {
+        section.source == "annual_report"
+            && section.title.to_ascii_lowercase().contains("risk")
+            && section
+                .text
+                .contains("Competition in the company's markets")
+    }));
+    assert!(
+        pack.sections
+            .iter()
+            .all(|section| !section.text.contains("........ 12"))
+    );
 }

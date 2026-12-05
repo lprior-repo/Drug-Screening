@@ -74,6 +74,7 @@ pub struct ArtifactRef {
 pub struct Archive {
     root: PathBuf,
     connection: Connection,
+    read_only: bool,
 }
 
 impl Archive {
@@ -111,6 +112,7 @@ impl Archive {
         Ok(Self {
             root: base,
             connection,
+            read_only: false,
         })
     }
 
@@ -121,6 +123,7 @@ impl Archive {
         require_directory(&base.join("objects"))?;
         let database = base.join("index.sqlite3");
         require_file(&database)?;
+        validate_read_only_header(&database)?;
         let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -132,6 +135,7 @@ impl Archive {
         Ok(Self {
             root: base,
             connection,
+            read_only: true,
         })
     }
 
@@ -166,6 +170,9 @@ impl Archive {
         bytes: &[u8],
         select: bool,
     ) -> Result<ArtifactRef> {
+        if self.read_only {
+            return Err(Error::Invalid("archive is read-only".into()));
+        }
         validate_key(key)?;
         if bytes.is_empty() {
             return Err(Error::Invalid("archive artifact must not be empty".into()));
@@ -483,6 +490,21 @@ fn validate_artifact_ref(reference: &ArtifactRef) -> Result<()> {
     }
     if let Some(fingerprint) = &reference.source_fingerprint {
         validate_hash(fingerprint)?;
+    }
+    Ok(())
+}
+
+fn validate_read_only_header(database: &Path) -> Result<()> {
+    let mut file = File::open(database)?;
+    let mut header = [0_u8; 100];
+    file.read_exact(&mut header)?;
+    if header.get(..16) != Some(b"SQLite format 3\0")
+        || header.get(18) != Some(&1)
+        || header.get(19) != Some(&1)
+    {
+        return Err(Error::Integrity(
+            "read-only archive requires a SQLite rollback-journal database".into(),
+        ));
     }
     Ok(())
 }

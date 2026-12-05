@@ -32,7 +32,7 @@ use transport::{Provider, ReadState, Request, Service, read_bounded};
 pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
-    reconcile_companyfacts_for_accession,
+    reconcile_companyfacts_for_accession, reconcile_companyfacts_legacy,
 };
 pub use sec::proxy_filing_for_source;
 
@@ -154,6 +154,27 @@ pub fn refresh_into_with_share_basis(
     Ok(snapshot)
 }
 
+fn distinct_validated_issuer_count<'a>(issuer_ids: impl Iterator<Item = &'a str>) -> usize {
+    issuer_ids
+        .filter(|issuer_id| issuer_id.starts_with("cik:"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+#[cfg(test)]
+mod membership_count_tests {
+    use super::distinct_validated_issuer_count;
+
+    #[test]
+    fn multi_class_tickers_do_not_inflate_whole_index_count() {
+        let companies: Vec<String> = (0..450).map(|number| format!("cik:{number:010}")).collect();
+        let mut securities: Vec<&str> = companies.iter().map(String::as_str).collect();
+        securities.extend(companies.iter().take(50).map(String::as_str));
+        assert_eq!(securities.len(), 500);
+        assert_eq!(distinct_validated_issuer_count(securities.into_iter()), 450);
+    }
+}
+
 fn read_share_basis(path: &Path, captured_at: &str) -> Result<RawPayload> {
     let read = read_bounded(File::open(path)?, MAX_PAYLOAD_BYTES)?;
     if !matches!(read.state, ReadState::Complete) {
@@ -271,10 +292,24 @@ fn acquire(
     provider: &mut Provider,
     collector: &mut Collector,
 ) -> Result<Snapshot> {
-    let membership = universe::collect(options, provider, collector)?;
+    let mut membership = universe::collect(options, provider, collector)?;
     let mut members = membership.members;
     entities::resolve_missing_ciks(&mut members, provider, collector)?;
     let mut entities = entities::collect(members, provider, collector)?;
+    // Count resolved issuer identities, not tickers: share classes collapse
+    // under one CIK and conflicting/unresolved CIKs cannot certify coverage.
+    let validated_issuer_count =
+        distinct_validated_issuer_count(entities.issuers.keys().map(String::as_str));
+    membership.universe.membership_complete &= validated_issuer_count >= 500;
+    if !provider.synthetic() && validated_issuer_count < 500 {
+        add_gap(
+            &mut collector.gaps,
+            None,
+            Dataset::Constituents,
+            "universe_issuer_count_sanity_check",
+            "fewer than 500 distinct reconciled issuer CIKs; full S&P 500 membership has not been established",
+        )?;
+    }
     enrich::entities(options, policy, provider, collector, &mut entities)?;
     let mut macro_series = enrich::macro_series(options, policy, provider, collector)?;
     add_gap(

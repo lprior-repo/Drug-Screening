@@ -1,3 +1,4 @@
+use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::{error::Error, fs, path::Path, process::Command};
 use tempfile::TempDir;
@@ -88,9 +89,69 @@ fn operator_reported_ffo_has_verifiable_provenance_and_sector_value() -> Result<
     let price = company["metrics"]["sector_value"]["value"]
         .as_str()
         .ok_or("missing FFO value")?;
-    assert_eq!(
-        rust_decimal::Decimal::from_str_exact(price)?,
-        rust_decimal::Decimal::from(17)
+    let actual = Decimal::from_str_exact(price)?;
+    let policy = screener::policy::load(&pol)?.0;
+    let series = verified
+        .macro_series
+        .iter()
+        .find(|series| series.series_id == policy.data.cpi_series)
+        .ok_or("missing CPI series")?;
+    let current_end = series
+        .observations
+        .iter()
+        .rposition(|item| item.date.as_str() <= "2026-12-03")
+        .ok_or("missing current CPI endpoint")?;
+    let current = trailing_mean(&series.observations, current_end)?;
+    let first_year = 2025_i32
+        .checked_sub(i32::try_from(policy.data.target_annual_years).map_err(|_| "target years")?)
+        .ok_or("FFO start year underflow")?
+        .checked_add(1)
+        .ok_or("FFO start year")?;
+    let mut inflation_factors = Decimal::ZERO;
+    for year in first_year..=2025 {
+        let prefix = format!("{year:04}-12-");
+        let end = series
+            .observations
+            .iter()
+            .rposition(|item| item.date.starts_with(&prefix))
+            .ok_or("missing fiscal December CPI endpoint")?;
+        let factor = current
+            .checked_div(trailing_mean(&series.observations, end)?)
+            .ok_or("CPI factor")?;
+        inflation_factors = inflation_factors
+            .checked_add(factor)
+            .ok_or("inflation factor sum")?;
+    }
+    let mean_factor = inflation_factors
+        .checked_div(Decimal::from(policy.data.target_annual_years))
+        .ok_or("mean inflation factor")?;
+    // The source contributes the same $20m nominal FFO for every target year,
+    // so real normalization scales the existing $17 nominal sector value by
+    // the independently calculated mean CPI restatement factor.
+    let expected = Decimal::from(17)
+        .checked_mul(mean_factor)
+        .ok_or("expected sector value")?;
+    assert!(
+        actual
+            .checked_sub(expected)
+            .ok_or("sector value difference")?
+            .abs()
+            <= Decimal::new(1, 25)
     );
     Ok(())
+}
+
+fn trailing_mean(
+    observations: &[screener::model::DatedObservation],
+    end: usize,
+) -> Result<Decimal, Box<dyn Error>> {
+    let start = end.checked_sub(11).ok_or("CPI history is too short")?;
+    let window = observations.get(start..=end).ok_or("CPI window missing")?;
+    let total = window
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, item| {
+            item.value.amount().and_then(|value| sum.checked_add(value))
+        })
+        .ok_or("CPI window value missing or overflowed")?;
+    Ok(total.checked_div(Decimal::from(12)).ok_or("CPI mean")?)
 }

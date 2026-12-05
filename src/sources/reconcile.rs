@@ -47,7 +47,17 @@ pub fn reconcile_companyfacts(
     as_of: &str,
     tolerance: Decimal,
 ) -> Result<ReconciliationReport> {
-    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, None, None)
+    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, None, None, true)
+}
+
+/// Reconcile with the pre-0.2.3 selection semantics for archived run replay.
+pub fn reconcile_companyfacts_legacy(
+    issuer: &Issuer,
+    payload: &[u8],
+    as_of: &str,
+    tolerance: Decimal,
+) -> Result<ReconciliationReport> {
+    reconcile_companyfacts_for_accession_inner(issuer, payload, as_of, tolerance, None, None, false)
 }
 
 /// Reconcile only CompanyFacts rows attributed to the indexed filing accession.
@@ -68,6 +78,7 @@ pub fn reconcile_companyfacts_for_accession(
         tolerance,
         Some(accession),
         None,
+        true,
     )
 }
 
@@ -91,6 +102,7 @@ pub(crate) fn reconcile_companyfacts_for_accession_period(
         tolerance,
         Some(accession),
         Some(period_end),
+        true,
     )
 }
 
@@ -101,6 +113,7 @@ fn reconcile_companyfacts_for_accession_inner(
     tolerance: Decimal,
     accession: Option<&str>,
     period_end: Option<&str>,
+    strict_latest_conflicts: bool,
 ) -> Result<ReconciliationReport> {
     validate_date(as_of)?;
     if tolerance < Decimal::ZERO || tolerance > Decimal::ONE {
@@ -213,13 +226,18 @@ fn reconcile_companyfacts_for_accession_inner(
         ),
     ] {
         let feed = feed_value(annual, field);
+        let query = FactQuery {
+            unit,
+            annual,
+            as_of,
+            duration,
+            accession,
+            strict_latest_conflicts,
+        };
         let (filing, filing_reason) = if combine {
-            (
-                sum_concepts(us_gaap, concepts, unit, annual, as_of, duration, accession),
-                None,
-            )
+            (sum_concepts(us_gaap, concepts, query), None)
         } else {
-            select_concepts(us_gaap, concepts, unit, annual, as_of, duration, accession)
+            select_concepts(us_gaap, concepts, query)
         };
         let filing = if unit != "shares" && !currency_supported {
             None
@@ -272,19 +290,29 @@ fn feed_value(annual: &AnnualRecord, field: &str) -> Option<Decimal> {
     Some(total)
 }
 
+#[derive(Clone, Copy)]
+struct FactQuery<'a> {
+    unit: &'a str,
+    annual: &'a AnnualRecord,
+    as_of: &'a str,
+    duration: bool,
+    accession: Option<&'a str>,
+    strict_latest_conflicts: bool,
+}
+
 fn sum_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
+    query: FactQuery<'_>,
 ) -> Option<Decimal> {
     let mut sum = Decimal::ZERO;
     let mut found = false;
     for (concept, _) in concepts {
-        let amount = fact_value(taxonomy, concept, unit, annual, as_of, duration, accession)?;
+        let (amount, conflicted) = fact_value(taxonomy, concept, query);
+        if conflicted {
+            return None;
+        }
+        let amount = amount?;
         sum = sum.checked_add(amount)?;
         found = true;
     }
@@ -294,15 +322,18 @@ fn sum_concepts(
 fn select_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
+    query: FactQuery<'_>,
 ) -> (Option<Decimal>, Option<String>) {
     let mut values = Vec::new();
     for (concept, _) in concepts {
-        if let Some(value) = fact_value(taxonomy, concept, unit, annual, as_of, duration, accession)
+        let (value, conflicted) = fact_value(taxonomy, concept, query);
+        if conflicted {
+            return (
+                None,
+                Some("SEC companyfacts concept has conflicting values for this period".into()),
+            );
+        }
+        if let Some(value) = value
             && !values.contains(&value)
         {
             values.push(value);
@@ -323,18 +354,22 @@ fn select_concepts(
 fn fact_value(
     taxonomy: &serde_json::Map<String, Value>,
     concept: &str,
-    unit: &str,
-    annual: &AnnualRecord,
-    as_of: &str,
-    duration: bool,
-    accession: Option<&str>,
-) -> Option<Decimal> {
-    let fact = taxonomy.get(concept)?;
-    let units = fact.get("units")?.as_object()?;
-    let rows = units.get(unit)?.as_array()?;
+    query: FactQuery<'_>,
+) -> (Option<Decimal>, bool) {
+    let Some(fact) = taxonomy.get(concept) else {
+        return (None, false);
+    };
+    let Some(units) = fact.get("units").and_then(Value::as_object) else {
+        return (None, false);
+    };
+    let Some(rows) = units.get(query.unit).and_then(Value::as_array) else {
+        return (None, false);
+    };
     let mut selected: Option<(String, Decimal)> = None;
+    let mut selected_conflicted = false;
     for row in rows {
-        if accession
+        if query
+            .accession
             .is_some_and(|expected| row.get("accn").and_then(Value::as_str) != Some(expected))
         {
             continue;
@@ -348,7 +383,7 @@ fn fact_value(
         if validate_date(filed).is_err() || validate_date(end).is_err() {
             continue;
         }
-        if filed > as_of || end != annual.period_end {
+        if filed > query.as_of || end != query.annual.period_end {
             continue;
         }
         let form = row.get("form").and_then(Value::as_str).unwrap_or("");
@@ -358,12 +393,12 @@ fn fact_value(
         ) {
             continue;
         }
-        if row.get("fy").and_then(Value::as_i64) != Some(i64::from(annual.fiscal_year))
+        if row.get("fy").and_then(Value::as_i64) != Some(i64::from(query.annual.fiscal_year))
             || row.get("fp").and_then(Value::as_str) != Some("FY")
         {
             continue;
         }
-        let valid_period = if duration {
+        let valid_period = if query.duration {
             let Some(start) = row.get("start").and_then(Value::as_str) else {
                 continue;
             };
@@ -377,17 +412,41 @@ fn fact_value(
         if !valid_period {
             continue;
         }
-        let Some(value) = decimal_value(row.get("val")?) else {
-            continue;
+        let value = if query.strict_latest_conflicts {
+            let Some(value) = row.get("val").and_then(decimal_value) else {
+                continue;
+            };
+            value
+        } else {
+            let Some(raw_value) = row.get("val") else {
+                return (None, false);
+            };
+            let Some(value) = decimal_value(raw_value) else {
+                continue;
+            };
+            value
         };
-        if selected
-            .as_ref()
-            .is_none_or(|(previous_filed, _)| filed > previous_filed.as_str())
-        {
-            selected = Some((filed.into(), value));
+        match selected.as_ref() {
+            None => selected = Some((filed.into(), value)),
+            Some((previous_filed, _)) if filed > previous_filed.as_str() => {
+                selected = Some((filed.into(), value));
+                selected_conflicted = false;
+            }
+            Some((previous_filed, previous_value))
+                if filed == previous_filed.as_str()
+                    && query.strict_latest_conflicts
+                    && value != *previous_value =>
+            {
+                selected_conflicted = true;
+            }
+            _ => {}
         }
     }
-    selected.map(|(_, value)| value)
+    if selected_conflicted {
+        (None, true)
+    } else {
+        (selected.map(|(_, value)| value), false)
+    }
 }
 
 fn period_days(start: &str, end: &str) -> Option<i32> {
@@ -464,7 +523,10 @@ mod tests {
 
     use rust_decimal::Decimal;
 
-    use super::{ReconciliationStatus, reconcile_companyfacts_for_accession_period};
+    use super::{
+        ReconciliationStatus, reconcile_companyfacts_for_accession_period,
+        reconcile_companyfacts_legacy,
+    };
     use crate::model::{AnnualRecord, Issuer, Observation, Provenance};
 
     fn annual(fiscal_year: i32, period_end: &str, amount: i64) -> AnnualRecord {
@@ -518,6 +580,35 @@ mod tests {
         assert!(report.is_ok());
         if let Ok(report) = report {
             assert_eq!(report.period_end.as_deref(), Some("2025-12-31"));
+            assert!(report.findings.iter().any(|finding| {
+                finding.field == "revenue"
+                    && finding.status
+                        == ReconciliationStatus::Checked {
+                            feed: Decimal::from(150),
+                            filing: Decimal::from(150),
+                        }
+            }));
+        }
+    }
+
+    #[test]
+    fn legacy_replay_keeps_first_same_date_companyfacts_value() {
+        let issuer = Issuer {
+            id: "issuer-2".into(),
+            cik: Some("0000000002".into()),
+            cik_provenance: None,
+            name: "Reference Test".into(),
+            sector: None,
+            industry: None,
+            annuals: vec![annual(2025, "2025-12-31", 150)],
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let facts = br#"{"cik":2,"facts":{"us-gaap":{"RevenueFromContractWithCustomerExcludingAssessedTax":{"units":{"USD":[{"end":"2025-12-31","start":"2025-01-01","val":150,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"},{"end":"2025-12-31","start":"2025-01-01","val":149,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}}}}"#;
+        let report =
+            reconcile_companyfacts_legacy(&issuer, facts, "2026-12-02", Decimal::new(1, 2));
+        assert!(report.is_ok());
+        if let Ok(report) = report {
             assert!(report.findings.iter().any(|finding| {
                 finding.field == "revenue"
                     && finding.status

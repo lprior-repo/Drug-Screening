@@ -1,6 +1,6 @@
 # Release verification
 
-The release uses Rust package `seven-filter-screener` v0.2.0 and the pinned `nightly-2026-12-02` toolchain. The acceptance harness runs the same command-line executable that an operator uses. Its companies, prices, filing text and research answers are invented. The acquisition transport was also probed separately over HTTPS with an intentionally invalid public placeholder.
+The current release candidate uses Rust package `seven-filter-screener` v0.2.4 and the pinned `nightly-2026-12-02` toolchain. Earlier versioned reports and replay receipts remain historical. The acceptance harness runs the same command-line executable that an operator uses. Its companies, prices, filing text and research answers are invented. The acquisition transport was also probed separately over HTTPS with an intentionally invalid public placeholder.
 
 ## Evidence
 
@@ -27,13 +27,13 @@ The first refresh was stopped after FMP throttled profile collection. The comple
 | SEC annual report downloaded | 494/504 positions |
 | SEC proxy downloaded | 490/504 positions |
 | Initial qualification before extraction repairs | 200/504 positions; 1,718/2,520 groups |
-| Final qualification: all five groups extracted | **383/504 (76.0%)** against a 95% target |
+| Historical qualification at that release stage: all five groups extracted | **383/504 (76.0%)** against a 95% target |
 | Final filing groups extracted | 2,324/2,520 (92.2%) |
 | Run status | 504 data_incomplete |
 | Seeded rejection audit | 0 eligible entries |
 | Overall live filing qualification | **false** |
 
-The final qualification uses the same completed snapshot as the initial qualification. It attributes failures to each filing source independently while keeping a group pass conditional on canonical assembly of all required sources. Per-source extraction was 1,938/2,016 annual-report groups, 1,374/1,512 proxy groups, and 0/504 optional web sources. The remaining document failures were 74 annual source-or-section-missing, four annual extraction-limit, and 138 proxy source-or-section-missing outcomes. Compared with the initial qualification, 608 group outcomes changed from fail to pass and two changed from pass to fail. An independent offline check confirmed that the two reversals contained only encoded-whitespace lines where body text was required; they are no longer counted as extracted sections. The extractor now decodes common SEC HTML entities and can leave a table-of-contents lockout at a relevant heading followed by a prose line, while still skipping fragment-linked TOC entries and rejecting page-number dot leaders as the prose signal.
+The qualification at this earlier capture stage used the same completed snapshot as its initial report. It attributed failures to each filing source independently while keeping a group pass conditional on canonical assembly of all required sources. Per-source extraction was 1,938/2,016 annual-report groups, 1,374/1,512 proxy groups, and 0/504 optional web sources. The remaining document failures were 74 annual source-or-section-missing, four annual extraction-limit, and 138 proxy source-or-section-missing outcomes. Compared with the initial qualification, 608 group outcomes changed from fail to pass and two changed from pass to fail. An independent offline check confirmed that the two reversals contained only encoded-whitespace lines where body text was required; they are no longer counted as extracted sections. The extractor now decodes common SEC HTML entities and can leave a table-of-contents lockout at a relevant heading followed by a prose line, while still skipping fragment-linked TOC entries and rejecting page-number dot leaders as the prose signal.
 
 The completed snapshot had zero closing prices and zero issuers with seven years of annual statements. FMP returned 15 HTTP 429 responses during this refresh. The cooldown recorded the skipped requests across constituents, profiles, statements, prices and splits. Both FRED series were captured, with one missing monthly CPI observation and nine missing yield observations. EDGAR returned 499 Company Facts and 499 submissions payloads. Five submissions exceeded the 5,000-row parser limit, and 52 issuer records lacked verified five-year filing histories. The full snapshot retains 5,127 named acquisition gaps. Full-index membership remains unverified, all 504 companies remain `data_incomplete`, and the seeded rejection audit has no eligible entries. The original private pilot cohort yielded eight usable final-release packs out of ten; AFL and AIZ exceeded the conservative byte ceiling. Two other eligible light packs were generated under the same cap, leaving ten distinct usable private packs total. These are local pack artifacts, not external usage receipts. No external Claude usage receipts or independent filing attestations were supplied.
 
@@ -90,7 +90,7 @@ This capture measured the SEC large-index and annual-amendment retrieval changes
 | Sponsor positions / issuers | 504 securities / 501 issuers; same dated sponsor roster |
 | Captured SEC filing inputs | 496 annual originals, 13 amendments, 492 proxies, 499 Company Facts payloads |
 | SEC submission history | 156 historical chunks, including all five formerly over-cap sources |
-| Qualification before KIM tag-bound repair | 2,362/2,520 groups (93.73%); 401/504 holdings have all five groups (79.56%) |
+| Historical qualification before KIM tag-bound repair | 2,362/2,520 groups (93.73%); 401/504 holdings have all five groups (79.56%) |
 | Compared with final candidate on prior snapshot | 25 additional group passes; 0 pass-to-fail changes, all gains in BAC, C, GS, JPM and MS |
 | Annual source extraction | 1,958/2,016 (prior candidate 1,938/2,016) |
 | Proxy source extraction | 1,402/1,512 (prior candidate 1,387/1,512) |
@@ -105,19 +105,43 @@ The production CLI created run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b3
 | [Per-holding screen status](../evidence/live-recovery-2026-12-03/screen-status.csv) | 504 | `4256e62b97d5763ce5fbad74440f3a181a2c130ab1f9fbf2024317cbd25721e5` |
 | [Per-holding filing extraction outcomes](../evidence/live-recovery-2026-12-03/filing-qualification.csv) | 2,520 | `d27252e0824aaa8e6d88b48023c08633961ba892a38eebc55a51bcf9e6579cf0` |
 
-### KIM oversized iXBRL metadata repair
+### KIM oversized iXBRL metadata repair (historical qualification)
 
 The archived KIM annual report (`0001193125-26-060760`, `kim-20251231.htm`, report period 2025-12-31) is 18,962,785 bytes and retains raw SHA-256 `d59015eb2530b0fdb6cc8ce0c8583e443f7e4b1aaa409491dc06fe1f8826f0be`. Its HTML contained three 21–22 KiB self-closing `ix:relationship` tags inside the hidden `ix:header` → `ix:resources` metadata structure. The existing 16 KiB HTML tag bound correctly rejected these tags, even though they contain reference attributes rather than filing prose.
 
 The extractor now preserves the original path verbatim whenever it succeeds. Only after the original parser returns the exact 16 KiB tag-limit error does a bounded validator consider recovery. It requires a single balanced `ix:header` directly inside the report's sole `display:none` wrapper, one direct `ix:resources` child, and at least one direct, self-closing `ix:relationship` tag from 16–32 KiB. It suppresses that complete hidden wrapper, plus comments in the fallback-only input, before rerunning the unchanged extractor. Malformed, duplicate, oversized, visible, nested, or otherwise ambiguous structures retain the original limit failure. The raw 32 MiB input cap, normalized-text cap, section and pack budgets, registry, terms, and denominator remain unchanged. A comparison to the same frozen filing with the hidden wrapper removed gave identical selected titles, excerpt text and section line ranges.
 
-On the unchanged recovery snapshot, the final qualification is **2,366/2,520 groups (93.89%)** and **402/504 holdings with all five groups (79.76%)**. Exactly four KIM groups changed from failure to pass: light Filters 1–3 (3 sections), deep Filters 1–2 (7), deep Filter 5 (8), and deep Filter 6 (7; annual and proxy sources). No other group's outcome changed. Annual extraction is 1,962/2,016; proxy remains 1,402/1,512. KIM's prior deep Filter 3 proxy group remains unchanged. This is technical excerpt extraction, not human-validated research. The 95% target is not met. Among failed deep Filter 6 groups, annual evidence is missing for five without an indexed annual accession and five with a requested-section/context gap (one original annual lacks a requested section and four captured amendments lack a requested section); proxy evidence is missing for nine without an indexed accession and 80 with no requested section. Other group gaps and missing FMP price, statement, membership and human-review evidence remain as reported above.
+At the KIM-repair qualification stage on the unchanged recovery snapshot, the result was **2,366/2,520 groups (93.89%)** and **402/504 holdings with all five groups (79.76%)**. Exactly four KIM groups changed from failure to pass: light Filters 1–3 (3 sections), deep Filters 1–2 (7), deep Filter 5 (8), and deep Filter 6 (7; annual and proxy sources). No other group's outcome changed at that stage. Annual extraction was 1,962/2,016; proxy was 1,402/1,512. KIM's prior deep Filter 3 proxy group remained unchanged. This was technical excerpt extraction, not human-validated research. The 95% target was not met at that stage. Among failed deep Filter 6 groups then, annual evidence was missing for five without an indexed annual accession and five with a requested-section/context gap (one original annual lacks a requested section and four captured amendments lack a requested section).
 
-The final CLI generated run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` against the same snapshot, under `unshare -Urn`. Run replay verified result SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`; snapshot replay returned the unchanged snapshot ID. No acquisition was repeated. Final release executable SHA-256 is `adbef570b7fe91a16967e820bfc9f662d8b8a0bc7a42fdeac916c06420ab78fb`, and final qualification JSON SHA-256 is `5e4be5953a9a4ac4162b1560b59835a63ec6cc8cc74bcca8f73025c5a56be73f`. The per-holding CSV above changes exactly four KIM rows; the screen-status CSV is unchanged.
+The KIM-stage CLI generated run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` against the same snapshot, under `unshare -Urn`. Run replay verified result SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`; snapshot replay returned the unchanged snapshot ID. No acquisition was repeated at that stage. The KIM-stage release executable SHA-256 was `adbef570b7fe91a16967e820bfc9f662d8b8a0bc7a42fdeac916c06420ab78fb`, and its qualification JSON SHA-256 was `5e4be5953a9a4ac4162b1560b59835a63ec6cc8cc74bcca8f73025c5a56be73f`. Those per-holding artifacts are retained as historical evidence.
+
+### Baseline filing-gap diagnosis
+
+The immutable snapshot initially had 102 holdings with at least one failed required filing group: 82 had proxy-source failures only, 12 had annual-source failures only, and eight had failures in both source types. Across the 154 failed groups at that baseline, there were 164 required-source failure incidences. The KIM-stage qualification measured 402/504 holdings and 2,366/2,520 groups; the later current extraction result is recorded below.
+
+The metadata-only [baseline filing-gap causes CSV](../evidence/live-recovery-2026-12-03/filing-gap-causes-baseline.csv) has one row per required source/group failure. For captured objects it records source path, archived-object SHA-256 and byte count; blank source fields mean no corresponding captured object was present. `source_type` names annual original, annual amendment or proxy, and `cause` distinguishes a missing indexed accession from a captured document that yielded no requested section. Counts retain the cash (`-`) and contra (`2602335D`) sponsor rows. The CSV contains no filing excerpts or provider payload values; its SHA-256 is `678fe29c6d929d0cf97e9467c5e7dc60b184ad2b6b3704ab6575dd2875cf169c`. This is a baseline diagnosis, not a candidate requalification.
 
 ### December 4 FMP retry
 
 At `2026-12-04T05:42:14Z`, one serial request to the FMP stable constituents endpoint returned HTTP 402. The response had no `Retry-After` header and reported server `Date: Fri, 04 Dec 2026 05:42:14 GMT`. Redirects were disabled; the response body was not read. No annual-history or price endpoint was tested on December 4, and no bulk refresh was started. The entitlement response stops this FMP retry attempt; its status alone does not identify the account or plan cause. No query string, credential, or provider payload was retained in the redacted local receipt.
+
+### December 5 FMP endpoint coverage probe
+
+After the Dec. 4 receipt was checked and its absent `Retry-After` confirmed, one serial request was made for each endpoint needed by the normal production path, using the existing `FMP_API_KEY` binding. The sample was AAPL, the production annual-statement limit was 11, and the EOD window was `2026-11-02` through the frozen roster's `as_of=2026-12-02`. Requests were spaced by at least three seconds. Redirects, retries and parallel requests were disabled. No key, full URL/query, response body, or financial amount was logged. Error bodies were not read.
+
+| Production dataset | HTTP | Sanitized schema/coverage result |
+| --- | ---: | --- |
+| Profile | 200 | One exact-symbol row; USD currency and sector/industry fields present |
+| Annual income statement (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Annual balance sheet (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Annual cash flow (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Historical non-split-adjusted EOD, as of 2026-12-02 | 200 | 22 daily rows from 2026-11-02 through 2026-12-02; latest `adjClose` field present |
+| Splits | 200 | Five rows through 2020-08-31; date, numerator and denominator fields present |
+| S&P 500 constituents | 402 | No response body read; no constituent data available |
+
+All seven requests returned without a 429; each 402 had no `Retry-After`. No rate-limit or quota limit/remaining/reset headers were recorded; the status receipt retained the server `Date` and response `Content-Type`. The probe ended after the constituents result. No bulk refresh was attempted: this sample could not supply the constituent list or 11-year financial histories needed for a fully populated live screen. Profile, EOD and split access is confirmed only for this AAPL sample. Before paying for an upgrade, obtain provider confirmation that it includes the stable constituents endpoint and at least 11 annual rows for each of the three statement endpoints; the 402 statuses alone do not identify the account-level or plan cause. No additional FMP calls were made.
+
+The redacted private status receipt is named `fmp-endpoint-probe-2026-12-05/receipt.json` (SHA-256 `e8addcca9147b3e076545a78ac408497950c39c1e66a8ca7403bda7af39e58da`). It contains status/schema metadata only and is not a provider payload.
 
 ### Evidence still needed
 
@@ -147,3 +171,29 @@ The Rust implementation review consulted `nasa-jpl-standards.md`, `latency-throu
 | `cargo test --locked --all-targets` | 113 passed, 0 failed |
 
 The earlier `84 passed` nextest run and `5e75c384...` acceptance executable belong to the previous review revision and are retained in the repository history; they are not final-revision claims. The KIM repair release also passed the full locked test suite (113 tests), formatting, and strict library/binary Clippy. Its network-isolated qualification and run replay used the executable whose hash is recorded above.
+
+### Current filing extraction on the frozen recovery snapshot (December 5)
+
+The current v0.2.4 release qualifies the same frozen December 2 roster and recovery snapshot `f6e03706cdac53277e6d5b4e89ce39a804e04aa97cb12e4eac8cd0364013ff73`; it does not change the 504-position denominator. The Rust program and tests match reviewed source commit `9414ad45abe2edcdea6081f30bd91365f520bdfce381c7ddd65355175e6dd7a0`. The public-parent integration commit adds documentation and sanitized CSV evidence only. Current executable SHA-256: `8b8d77382c027bbdc408334ed7bafc7fd5b11bd3cf3690a143451fbf01b7b101`. Qualification JSON SHA-256: `ae5c4e1ae991c663ed0c492edcae837baa85397a57726e66f690b23ce7970c4f`.
+
+| Measure | Current result |
+| --- | ---: |
+| Holdings with all five required filing groups | **483/504 (95.83%)** |
+| Required groups extracted | **2,449/2,520 (97.18%)** |
+| Light Filters 1–3 | 485/504 |
+| Deep Filters 1–2 | 489/504 |
+| Deep Filter 3 | 494/504 |
+| Deep Filter 5 | 490/504 |
+| Deep Filter 6 | 491/504 |
+| Annual source excerpts | 1,965/2,016 |
+| Proxy source excerpts | 1,482/1,512 |
+| Optional web source excerpts | 0/504 |
+| Live filing qualification | **false** |
+
+Compared with the historical KIM-stage 402/504 result, 91 group outcomes changed from fail to pass and eight from pass to fail, for a net gain of 83 groups. Eighty-three holdings gained all five group passes and two lost that status. The final incomplete cohort has 21 holdings and 71 failed required groups: 19 Light, 15 Deep 1–2, 10 Deep 3, 14 Deep 5 and 13 Deep 6. Required-source failure incidences comprise 20 annual groups without an indexed original, 31 captured annual groups without qualifying group evidence, 27 proxy groups without an indexed proxy, and three captured proxy groups without a qualifying section. Ten groups have both annual and proxy failures; the 81 source incidences therefore overlap within 71 groups. The web source is optional and its absence is not a required filing failure. APTV's annual evidence did not meet the business-description contract; AMP and DVN amendments did not supply qualifying Light business evidence. The EXC utility-sales passage now supplies the Deep 1–2 evidence.
+
+The [current per-holding group table](../evidence/live-recovery-2026-12-03/filing-qualification-current.csv) contains 2,520 sanitized rows with historical and prior-candidate pass states, final pass states, deltas, section counts, required filing sources and optional-web availability. SHA-256: `8f5689777e76d0de2398513ee80632ee99000f3d3454a12492227b8e031c2056`. The [current per-holding screen status](../evidence/live-recovery-2026-12-03/screen-status-current.csv) contains 504 rows, all `data_incomplete` with no available price or trigger. SHA-256: `4256e62b97d5763ce5fbad74440f3a181a2c130ab1f9fbf2024317cbd25721e5`. The prior `filing-qualification.csv` and `screen-status.csv` remain unchanged as historical artifacts.
+
+`live_filing_qualification_passed` remains false because the roster is not membership-cross-checked and the human reference set is incomplete (0/10 entries and 0/60 values). The independent 95% extraction threshold and authoritative registry checks pass. FMP financial history and prices are absent; there are also zero external Claude receipts and no owner judgments, which separately block comparative screening and the research/owner workflow. The 95.83% figure is technical filing excerpt extraction, not validated investment answers or completed live qualification.
+
+The exact release passed `python3 tests/acceptance_cli.py /workspace/work/implementation-target/release/screener`, `cargo fmt --check`, strict library/binary Clippy, and `cargo test --locked --offline --all-targets` (195 passed, 0 failed). Network-isolated replay of run `1a28f96138ce884062f28fb08a0ccc6a8bc4878f8c5493b370709bafa31fa394` reproduced the saved output SHA-256 `9f42bc40bb40ada24c9a4af78658145890942c8242f0fa3376ed9fb36ba4979b`. No provider traffic or acquisition was made for this requalification.

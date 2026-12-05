@@ -404,6 +404,7 @@ fn sec_sources(
                 None => filing_history_complete = false,
             }
         }
+        filing_history_complete &= documents.history_complete;
         if let Some(detail) = &documents.annual_selection_issue {
             add_gap(
                 &mut collector.gaps,
