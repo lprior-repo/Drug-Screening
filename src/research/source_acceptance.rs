@@ -390,7 +390,7 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
     ]
     .iter()
     .any(|term| text.contains(term))
-        && !(operating_action && offering);
+        && !has_standalone_business_description(&body);
     let narrative = !is_stub_body(&body)
         && !definition_only
         && !forward_looking_only
@@ -413,6 +413,18 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
 
 fn is_deep5_body(section: &EvidenceSection) -> bool {
     let title = normalize(&section.title);
+    let administrative_title = [
+        "beneficial owner",
+        "ownership",
+        "stockholder",
+        "shareholder",
+        "equity compensation",
+    ]
+    .iter()
+    .any(|term| title.contains(term));
+    if administrative_title && !title.contains("risk") {
+        return false;
+    }
     let relevant_title = [
         "risk",
         "competition",
@@ -432,6 +444,8 @@ fn is_deep5_body(section: &EvidenceSection) -> bool {
     if is_stub_body(&body)
         || numeric_table_dominated(&body)
         || normalize(&body).contains("table of contents")
+        || (title.contains("legal proceeding")
+            && normalize(&body).contains("incorporated by reference"))
     {
         return false;
     }
@@ -608,6 +622,8 @@ fn is_stub_body(body: &str) -> bool {
                 "page",
                 "pages",
                 "business overview",
+                "our business",
+                "executive overview",
                 "purpose and mission",
                 "purpose",
                 "mission",
@@ -731,6 +747,92 @@ fn has_business_description_after_intro(body: &str) -> bool {
     })
 }
 
+fn has_standalone_business_description(body: &str) -> bool {
+    body.split("\n\n").any(|paragraph| {
+        let text = normalize(paragraph);
+        let subject = has_any_word(&text, &["we", "our", "issuer", "company", "its"]);
+        let action = has_any_word(
+            &text,
+            &[
+                "provide",
+                "provides",
+                "provided",
+                "offers",
+                "offered",
+                "design",
+                "designs",
+                "designed",
+                "develop",
+                "develops",
+                "developed",
+                "manufacture",
+                "manufactures",
+                "manufactured",
+                "produce",
+                "produces",
+                "produced",
+                "sell",
+                "sells",
+                "sold",
+                "distribute",
+                "distributes",
+                "distributed",
+                "deliver",
+                "delivers",
+                "delivered",
+                "serve",
+                "serves",
+                "served",
+                "operate",
+                "operates",
+                "operated",
+                "supply",
+                "supplies",
+                "supplied",
+                "support",
+                "supports",
+                "supported",
+                "build",
+                "builds",
+                "built",
+                "create",
+                "creates",
+                "created",
+                "manage",
+                "manages",
+                "managed",
+                "market",
+                "markets",
+                "license",
+                "licenses",
+                "licensed",
+                "extract",
+                "extracts",
+                "available",
+            ],
+        );
+        let offering = [
+            "product",
+            "service",
+            "platform",
+            "software",
+            "equipment",
+            "automotive",
+            "industrial",
+            "technology",
+            "customer",
+            "segment",
+            "distribution",
+            "manufacturing",
+            "property",
+            "real estate",
+        ]
+        .iter()
+        .any(|term| contains_term(&text, term));
+        subject && action && offering
+    })
+}
+
 fn numeric_table_dominated(body: &str) -> bool {
     let mut nonempty_lines = 0usize;
     let mut numeric_lines = 0usize;
@@ -806,6 +908,18 @@ mod tests {
         assert!(is_business_description(&section(
             "Differentiators",
             "Differentiators\nThe company provides data analytics services to insurance customers."
+        )));
+        assert!(!is_business_description(&section(
+            "Executive Overview",
+            "Executive Overview\nOur Business"
+        )));
+        assert!(!is_business_description(&section(
+            "Item 1. Business",
+            "Item 1. Business\nAptiv completed a court-approved plan of reorganization, vested liabilities in a debtor entity, and stated that automotive operations were unchanged."
+        )));
+        assert!(is_business_description(&section(
+            "Item 1. Business",
+            "Item 1. Business\nAptiv completed a court-approved plan of reorganization and vested liabilities in a debtor entity.\n\nAptiv is a global industrial technology company. We deliver software and products to automotive customers around the world."
         )));
     }
 }

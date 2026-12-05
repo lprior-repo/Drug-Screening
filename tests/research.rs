@@ -1153,6 +1153,14 @@ fn deep5_rejects_reference_only_text_and_recovers_the_authoritative_body() {
             "Net Revenue by Region and Customer Billing Location",
             "North America 1,200 35%\nEurope 900 27%\nAsia 700 21%\nOther regions 600 17%\nNoncontrolling interest loss (12) 3%",
         ),
+        (
+            "Item 3. Legal Proceedings",
+            "Certain ordinary-course legal matters are described in Note 22. That discussion is incorporated by reference into this report.",
+        ),
+        (
+            "Item 12. Security Ownership of Beneficial Owners and Management",
+            "Beneficial owners and management\nCommon stock 1,250,000\nOptions 75,000\nRestricted units 14,000\nEquity compensation plans 3,000,000",
+        ),
     ] {
         let annual = format!("<h2>{heading}</h2><p>{body}</p>");
         let rejected = deep5_pack_result(annual.as_bytes());
