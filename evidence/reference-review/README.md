@@ -32,78 +32,12 @@ The tag map also shows current reconciliation limitations: the bank and insurer 
 
 ## Convert a completed worksheet
 
-Only after all ten roles are explicitly marked `confirmed`, each confirmation has a reviewer and filing locator, every field has a reviewer citation, all sixty amount cells are filled, and comparison bindings are verified, convert the CSV to the exact `ReferenceSet` JSON accepted by `qualify --references`. This standard-library snippet deliberately aborts on any blank required value, unresolved/duplicate role or issuer, changed accession/period, invalid payload hash, or non-decimal amount; it omits worksheet-only review notes:
+Only after all ten roles are explicitly marked `confirmed`, each confirmation has a reviewer and filing locator, every field has a reviewer citation, all sixty amount cells are filled, and comparison bindings are verified, convert the CSV to the exact `ReferenceSet` JSON accepted by `qualify --references`. The Rust importer validates the role set, unique issuer/ticker bindings, human-review locators, original and comparison filing identity, payload hashes, units, and all sixty plain-decimal amounts before creating the output. It rejects decimal values Rust cannot represent exactly instead of rounding them. A blank worksheet or incomplete review is rejected. The destination is created exclusively; if it already exists, the importer fails without changing it. It omits worksheet-only review notes and uses the verified comparison payload hash in the emitted reference entry:
 
 ```sh
-python3 - "$PRIVATE_DIR/worksheet.csv" "$PRIVATE_DIR/references-completed.json" <<'PY'
-import csv, json, re, sys
-
-source, destination = sys.argv[1:]
-fields = [
-    ("revenue", "revenue_expected", "revenue_unit"),
-    ("operatingIncome", "operatingIncome_expected", "operatingIncome_unit"),
-    ("netIncome", "netIncome_expected", "netIncome_unit"),
-    ("weightedAverageShsOutDil", "weightedAverageShsOutDil_expected", "weightedAverageShsOutDil_unit"),
-    ("totalDebt", "totalDebt_expected", "totalDebt_unit"),
-    ("cashAndCashEquivalents", "cashAndCashEquivalents_expected", "cashAndCashEquivalents_unit"),
-]
-entries = []
-with open(source, newline="", encoding="utf-8") as stream:
-    rows = list(csv.DictReader(stream))
-if len(rows) != 10:
-    raise SystemExit("worksheet must have exactly ten candidate rows")
-roles = {"bank", "insurer", "equity_reit", "cyclical", "recent_spinoff",
-         "serial_acquirer", "negative_equity", "dual_class",
-         "non_calendar_fiscal_year", "plain_industrial"}
-if {row["role"].strip() for row in rows} != roles:
-    raise SystemExit("worksheet must contain each required role exactly once")
-if len({row["ticker"].strip() for row in rows}) != 10 or len({row["issuer_id"].strip() for row in rows}) != 10:
-    raise SystemExit("worksheet tickers and issuers must be unique")
-comparison_ids = {row.get("comparison_snapshot_id", "").strip() for row in rows}
-if len(comparison_ids) != 1 or not re.fullmatch(r"[0-9a-f]{64}", next(iter(comparison_ids))):
-    raise SystemExit("all rows must bind to one valid comparison snapshot ID")
-for row in rows:
-    required = ["role", "ticker", "issuer_id", "accession", "source_url",
-                "source_payload_hash", "period_end", "attested_by", "role_confirmed_by",
-                "role_evidence_reviewed_locator", "field_evidence_locator", "reviewed_on",
-                "comparison_snapshot_id", "comparison_accession", "comparison_period_end",
-                "comparison_payload_hash", "comparison_binding_verified_by",
-                "comparison_binding_verified_on"]
-    missing = [name for name in required if not row.get(name, "").strip()]
-    if row.get("role_decision", "").strip() != "confirmed":
-        missing.append("role_decision must be confirmed")
-    missing += [amount for _, amount, _ in fields if not row.get(amount, "").strip()]
-    if missing:
-        raise SystemExit(f"{row.get('ticker') or '<row>'}: blank fields: {', '.join(missing)}")
-    if row["comparison_accession"].strip() != row["accession"].strip() or row["comparison_period_end"].strip() != row["period_end"].strip():
-        raise SystemExit(f"{row['ticker']}: comparison filing identity changed; start a new review")
-    if not re.fullmatch(r"[0-9a-f]{64}", row["comparison_payload_hash"].strip()):
-        raise SystemExit(f"{row['ticker']}: invalid comparison payload hash")
-    checks = []
-    for field, amount, unit in fields:
-        token = row.get(unit, "").strip()
-        if token != ("shares" if field == "weightedAverageShsOutDil" else "USD"):
-            raise SystemExit(f"{row['ticker']}: invalid unit for {field}")
-        value = row[amount].strip()
-        if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
-            raise SystemExit(f"{row['ticker']}: {field} must be a plain decimal string")
-        checks.append({"field": field, "expected": value, "unit": token})
-    entries.append({
-        "role": row["role"].strip(),
-        "ticker": row["ticker"].strip(),
-        "issuer_id": row["issuer_id"].strip(),
-        "accession": row["accession"].strip(),
-        "source_url": row["source_url"].strip(),
-        "source_payload_hash": row["comparison_payload_hash"].strip(),
-        "period_end": row["period_end"].strip(),
-        "attested_by": row["attested_by"].strip(),
-    })
-    entries[-1]["checks"] = checks
-with open(destination, "x", encoding="utf-8") as stream:
-    json.dump({"version": 1, "entries": entries}, stream, indent=2)
-    stream.write("\n")
-print("ReferenceSet comparison snapshot ID:", next(iter(comparison_ids)))
-PY
+cargo run --locked --offline --bin reference-worksheet-import -- \
+  "$PRIVATE_DIR/worksheet.csv" \
+  "$PRIVATE_DIR/references-completed.json"
 ```
 
 The generated JSON remains a human attestation and must be checked before running. Keep the private signed worksheet alongside the report; the CLI schema intentionally omits the role and page-level review notes.
