@@ -1,5 +1,7 @@
-use screener::calendar::price_age;
-use sha2::{Digest, Sha256};
+use screener::{
+    calendar::price_age,
+    calendar_source::{PINNED_XNYS_SHA256, generate_xnys_sessions},
+};
 
 const CALENDAR: &str = include_str!("../data-sources/xnys-sessions.txt");
 #[test]
@@ -12,9 +14,12 @@ fn holiday_weekend_and_unscheduled_closure() {
 
 #[test]
 fn committed_calendar_has_pinned_provenance_and_expected_bounds() {
+    let regenerated = generate_xnys_sessions().unwrap_or_default();
+    assert_eq!(regenerated, CALENDAR);
+    assert!(regenerated.ends_with('\n'));
     assert_eq!(
-        format!("{:x}", Sha256::digest(CALENDAR.as_bytes())),
-        "f1bbab29eae7342dc8502d320a8f3d7a8e7567d33b4828ab348fecf64f886945"
+        format!("{:x}", sha2::Sha256::digest(regenerated.as_bytes())),
+        PINNED_XNYS_SHA256
     );
     let days: Vec<&str> = CALENDAR.lines().collect();
     assert_eq!(days.len(), 11_577);

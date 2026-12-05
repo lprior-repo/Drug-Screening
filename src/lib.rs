@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod calendar;
+pub mod calendar_source;
 pub mod decision;
 pub mod error;
 pub mod model;
