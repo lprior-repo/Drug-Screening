@@ -45,6 +45,7 @@ struct Tag {
 struct Candidate {
     start: usize,
     end: usize,
+    section_end: usize,
     title: String,
 }
 
@@ -103,14 +104,12 @@ pub(crate) fn extract_annual_source_sections(
     }
     let mut recovered = Vec::new();
     let mut recovered_bytes = 0usize;
-    for (index, candidate) in non_overlapping.iter().enumerate() {
+    for candidate in &non_overlapping {
         let remaining = max_bytes.saturating_sub(recovered_bytes);
         if remaining == 0 {
             break;
         }
-        let end = non_overlapping
-            .get(index.saturating_add(1))
-            .map_or(html.len(), |next| next.start);
+        let end = candidate.section_end;
         let Some(suffix) = html.get(candidate.end..end) else {
             continue;
         };
@@ -130,20 +129,10 @@ pub(crate) fn extract_annual_source_sections(
                 prior.title.eq_ignore_ascii_case(&section.title) && prior.text == section.text
             })
         {
-            let source_line_start = html
-                .get(..candidate.start)
-                .map(|prefix| {
-                    prefix
-                        .bytes()
-                        .filter(|byte| *byte == b'\n')
-                        .count()
-                        .saturating_add(1)
-                })
-                .unwrap_or(1);
+            let source_line_start = source_line(html, candidate.start);
             let mut section = section;
             section.start_line = source_line_start;
-            section.end_line =
-                source_line_start.saturating_add(section.text.lines().count().saturating_sub(1));
+            section.end_line = source_line(html, candidate.section_end).max(source_line_start);
             recovered_bytes = recovered_bytes.saturating_add(section.text.len());
             recovered.push(section);
         }
@@ -281,7 +270,7 @@ fn recoverable_headings(html: &str, terms: &[&str], business_mode: bool) -> Resu
                             hidden: node.hidden || stack.iter().any(|item| item.hidden),
                         },
                     )
-                    && has_adjacent_body(
+                    && let Some(section_end) = has_adjacent_body(
                         html,
                         tag.end,
                         &node.name,
@@ -294,6 +283,7 @@ fn recoverable_headings(html: &str, terms: &[&str], business_mode: bool) -> Resu
                     candidates.push(Candidate {
                         start: node.content_start,
                         end: inner_end,
+                        section_end,
                         title,
                     });
                 }
@@ -478,7 +468,7 @@ fn has_adjacent_body(
     mut cursor: usize,
     heading_tag: &str,
     parent_tag: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<usize>> {
     let end_bound = cursor
         .saturating_add(MAX_SIBLING_SCAN_BYTES)
         .min(html.len());
@@ -496,7 +486,7 @@ fn has_adjacent_body(
                 .get(cursor..)
                 .and_then(|tail| tail.windows(3).position(|window| window == b"-->"))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             cursor = cursor
                 .checked_add(relative_end)
@@ -505,49 +495,104 @@ fn has_adjacent_body(
             continue;
         }
         if bytes.get(cursor).copied() != Some(b'<') {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(tag) = parse_tag(bytes, cursor)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if tag.closing {
             if tag.name == heading_tag
                 || parent_tag.is_some_and(|parent| parent == tag.name && parent != "table")
             {
-                return Ok(false);
+                return Ok(None);
             }
             cursor = tag.end;
             continue;
         }
         if !matches!(tag.name.as_str(), "p" | "div" | "span") || tag.self_closing || tag.hidden {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(close_start) = matching_close(bytes, tag.end, &tag.name, MAX_SIBLING_SCAN_BYTES)
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        if contains_hidden_descendant(bytes, tag.end, close_start)? {
+            return Ok(None);
+        }
         let body = html.get(tag.end..close_start).unwrap_or_default();
         let lower_body = body.to_ascii_lowercase();
         if lower_body.contains("display:none") || lower_body.contains("display: none") {
-            return Ok(false);
+            return Ok(None);
         }
         let text = plain_html_text(body);
         if text.is_empty() {
             if tag.name == "p" && empty_paragraphs < 2 {
                 let close = parse_tag(bytes, close_start)?;
                 let Some(close) = close else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 cursor = close.end;
                 empty_paragraphs = empty_paragraphs.saturating_add(1);
                 continue;
             }
-            return Ok(false);
+            return Ok(None);
         }
         if is_navigation_or_reference(&text) {
-            return Ok(false);
+            return Ok(None);
         }
-        return Ok(true);
+        let Some(close) = parse_tag(bytes, close_start)? else {
+            return Ok(None);
+        };
+        return Ok(Some(close.end));
+    }
+    Ok(None)
+}
+
+fn source_line(html: &str, byte_offset: usize) -> usize {
+    html.get(..byte_offset)
+        .map(|prefix| {
+            prefix
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+                .saturating_add(1)
+        })
+        .unwrap_or(1)
+}
+
+fn contains_hidden_descendant(bytes: &[u8], start: usize, end: usize) -> Result<bool> {
+    let mut cursor = start;
+    while cursor < end {
+        let Some(relative) = bytes
+            .get(cursor..end)
+            .and_then(|tail| tail.iter().position(|byte| *byte == b'<'))
+        else {
+            return Ok(false);
+        };
+        cursor = cursor.saturating_add(relative);
+        if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
+            let Some(comment_end) = bytes
+                .get(cursor..end)
+                .and_then(|tail| tail.windows(3).position(|window| window == b"-->"))
+            else {
+                return Ok(true);
+            };
+            cursor = cursor.saturating_add(comment_end).saturating_add(3);
+            continue;
+        }
+        let Some(tag) = parse_tag(bytes, cursor)? else {
+            return Ok(true);
+        };
+        if !tag.closing
+            && (tag.hidden
+                || matches!(
+                    tag.name.as_str(),
+                    "script" | "style" | "template" | "textarea" | "iframe" | "noscript" | "title"
+                ))
+        {
+            return Ok(true);
+        }
+        cursor = tag.end;
     }
     Ok(false)
 }
@@ -616,7 +661,7 @@ fn parse_tag(bytes: &[u8], start: usize) -> Result<Option<Tag>> {
         || lower.contains("font-weight:700")
         || lower.contains("font-weight: 700")
         || matches!(name.as_str(), "b" | "strong");
-    let hidden = style_is_display_none(raw);
+    let hidden = style_is_display_none(raw) || has_boolean_attribute(raw, "hidden");
     Ok(Some(Tag {
         name,
         closing,
@@ -855,6 +900,70 @@ fn style_is_display_none(tag: &str) -> bool {
     false
 }
 
+fn has_boolean_attribute(tag: &str, attribute: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let mut cursor = 1usize;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
+    {
+        cursor = cursor.saturating_add(1);
+    }
+    while cursor < bytes.len() {
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b':'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if start == cursor {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let name = tag.get(start..cursor).unwrap_or_default();
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if name.eq_ignore_ascii_case(attribute) && bytes.get(cursor) != Some(&b'=') {
+            return true;
+        }
+        if bytes.get(cursor) == Some(&b'=') {
+            cursor = cursor.saturating_add(1);
+            while bytes
+                .get(cursor)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+            {
+                cursor = cursor.saturating_add(1);
+            }
+            if let Some(quote @ (b'\'' | b'"')) = bytes.get(cursor).copied() {
+                cursor = cursor.saturating_add(1);
+                while bytes.get(cursor).is_some_and(|byte| *byte != quote) {
+                    cursor = cursor.saturating_add(1);
+                }
+                cursor = cursor.saturating_add(1);
+            } else {
+                while bytes
+                    .get(cursor)
+                    .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>')
+                {
+                    cursor = cursor.saturating_add(1);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn append_visible(out: &mut String, ch: char, needs_space: &mut bool) {
     if ch.is_whitespace() {
         *needs_space = true;
@@ -965,8 +1074,21 @@ mod tests {
             .find(|section| section.title.eq_ignore_ascii_case("Risk Factors"))
             .expect("risk title should be retained");
         assert_eq!(section.start_line, 2);
-        assert!(section.end_line >= section.start_line);
+        assert_eq!(section.end_line, 3);
         assert!(section.text.contains("supplier disruptions"));
+    }
+
+    #[test]
+    fn recovered_end_line_uses_raw_source_boundaries() {
+        let html = "<div style=\"font-weight:bold\">Risk Factors</div>\n<p>Suppliers, customers, and operations face material risks.\nThese risks may increase costs and reduce demand.</p>\n<section><p>Unrelated content.</p></section>";
+        let sections = extract("deep", &[5], html).expect("bounded visible body");
+        let section = sections
+            .iter()
+            .find(|section| section.title.eq_ignore_ascii_case("Risk Factors"))
+            .expect("recovered risk section");
+        assert_eq!(section.start_line, 1);
+        assert_eq!(section.end_line, 3);
+        assert!(!section.text.contains("Unrelated content"));
     }
 
     #[test]
@@ -1023,6 +1145,24 @@ mod tests {
             super::recoverable_headings(reference, &["risk"], false)
                 .expect("scan reference-first section")
                 .is_empty()
+        );
+
+        let nested_hidden = "<div style=\"font-weight:bold\">Risk Factors</div><p><span hidden>hidden narrative about risk exposures, customers, and suppliers</span></p>";
+        assert!(
+            super::recoverable_headings(nested_hidden, &["risk"], false)
+                .expect("scan nested hidden body")
+                .is_empty()
+        );
+
+        let parent_boundary = "<section><div style=\"font-weight:bold\">Risk Factors</div><p>General.</p></section><section><p>Risk exposures affect suppliers, customers, and operations across our business.</p></section>";
+        let scoped = super::recoverable_headings(parent_boundary, &["risk"], false)
+            .expect("scan bounded body");
+        assert_eq!(scoped.len(), 1);
+        assert!(
+            parent_boundary
+                .get(scoped[0].section_end..)
+                .is_some_and(|suffix| suffix.contains("Risk exposures")),
+            "the candidate boundary must stop before the unrelated sibling section"
         );
 
         let script = "<script>const fake = '<div style=\\\"font-weight:bold\\\">Risk Factors</div>';</script><div style=\"font-weight:bold\">Risk Factors</div><p>Supply risks can affect customer demand and product availability.</p>";
