@@ -125,6 +125,24 @@ The metadata-only [baseline filing-gap causes CSV](../evidence/live-recovery-202
 
 At `2026-12-04T05:42:14Z`, one serial request to the FMP stable constituents endpoint returned HTTP 402. The response had no `Retry-After` header and reported server `Date: Fri, 04 Dec 2026 05:42:14 GMT`. Redirects were disabled; the response body was not read. No annual-history or price endpoint was tested on December 4, and no bulk refresh was started. The entitlement response stops this FMP retry attempt; its status alone does not identify the account or plan cause. No query string, credential, or provider payload was retained in the redacted local receipt.
 
+### December 5 FMP endpoint coverage probe
+
+After the Dec. 4 receipt was checked and its absent `Retry-After` confirmed, one serial request was made for each endpoint needed by the normal production path, using the existing `FMP_API_KEY` binding. The sample was AAPL, the production annual-statement limit was 11, and the EOD window was `2026-11-02` through the frozen roster's `as_of=2026-12-02`. Requests were spaced by at least three seconds. Redirects, retries and parallel requests were disabled. No key, full URL/query, response body, or financial amount was logged. Error bodies were not read.
+
+| Production dataset | HTTP | Sanitized schema/coverage result |
+| --- | ---: | --- |
+| Profile | 200 | One exact-symbol row; USD currency and sector/industry fields present |
+| Annual income statement (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Annual balance sheet (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Annual cash flow (`period=annual`, `limit=11`) | 402 | No response body read; annual rows unavailable |
+| Historical non-split-adjusted EOD, as of 2026-12-02 | 200 | 22 daily rows from 2026-11-02 through 2026-12-02; latest `adjClose` field present |
+| Splits | 200 | Five rows through 2020-08-31; date, numerator and denominator fields present |
+| S&P 500 constituents | 402 | No response body read; no constituent data available |
+
+All seven requests returned without a 429; each 402 had no `Retry-After`. Only the standard `Date` header was present; no rate-limit or quota headers were returned. The probe ended after the constituents result. No bulk capture followed: the sample could not establish S&P membership or 11-year income, balance-sheet and cash-flow coverage, so normal live refresh prerequisites were not met. Profile, EOD and split access is confirmed only for this AAPL sample. Before paying for an upgrade, obtain provider confirmation that it includes the stable constituents endpoint and at least 11 annual rows for each of the three statement endpoints; the 402 statuses alone do not identify the account-level or plan cause. No additional FMP calls were made.
+
+The redacted private status receipt is named `fmp-endpoint-probe-2026-12-05/receipt.json` (SHA-256 `e8addcca9147b3e076545a78ac408497950c39c1e66a8ca7403bda7af39e58da`). It contains status/schema metadata only and is not a provider payload.
+
 ### Evidence still needed
 
 | Check | Evidence to supply |
