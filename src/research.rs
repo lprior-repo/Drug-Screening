@@ -518,7 +518,7 @@ fn extract_raw_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSec
         if body.trim().is_empty() {
             continue;
         }
-        let source_end_line = end.line;
+        let source_end_line = end.line.saturating_sub(1).max(start.line);
         let mut section = EvidenceSection {
             title: start.title.clone(),
             start_line: start.line,
@@ -5387,7 +5387,7 @@ mod business_body_tests {
         assert!(body.title.to_ascii_lowercase().contains("item 1"));
         assert!(body.text.contains("manufacture products"));
         assert_eq!(body.start_line, 2);
-        assert_eq!(body.end_line, 4);
+        assert_eq!(body.end_line, 3);
         assert!(!body.text.contains("Excluded risk discussion"));
         assert!(!body.text.contains("href"));
     }
