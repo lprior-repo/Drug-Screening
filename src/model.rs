@@ -47,6 +47,95 @@ pub enum SnapshotMode {
     Live,
 }
 
+/// Selects the issuer-level annual history used by the current screen.
+/// Provider-normalized records remain the default for all historical snapshots;
+/// free SEC-derived records are used only when a snapshot declares that basis.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FinancialBasis {
+    SecCompanyFacts,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SecFactState {
+    Value,
+    Missing,
+    Conflict,
+}
+
+/// Queryable SEC Company Facts value plus the exact source rows used (or the
+/// reason no unambiguous value was selected).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecFactValue {
+    pub state: SecFactState,
+    pub amount: Option<Decimal>,
+    pub unit: String,
+    pub concepts: Vec<String>,
+    pub locations: Vec<String>,
+    pub start_date: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecAnnualRecord {
+    pub fiscal_year: Option<i32>,
+    pub period_end: String,
+    pub currency: String,
+    pub accession: String,
+    pub form: String,
+    pub filing_date: String,
+    pub report_date: String,
+    pub payload_hash: String,
+    pub source: String,
+    pub retrieved_at: String,
+    pub fields: BTreeMap<String, SecFactValue>,
+}
+
+impl SecAnnualRecord {
+    /// Projects the separately stored SEC observations into the screen's
+    /// numeric input shape without mutating provider-normalized annuals.
+    pub fn as_annual_record(&self) -> Option<AnnualRecord> {
+        let fiscal_year = self.fiscal_year?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|(field, fact)| {
+                let observation = match (&fact.state, fact.amount) {
+                    (SecFactState::Value, Some(amount)) => Observation::Value {
+                        amount,
+                        provenance: Provenance {
+                            payload_hash: self.payload_hash.clone(),
+                            source: self.source.clone(),
+                            location: fact.locations.join(";"),
+                            fiscal_period: Some(self.period_end.clone()),
+                            unit: fact.unit.clone(),
+                            retrieved_at: self.retrieved_at.clone(),
+                            transformations: vec![format!(
+                                "SEC Company Facts accession {} ({})",
+                                self.accession, self.form
+                            )],
+                        },
+                    },
+                    (_, _) => Observation::Missing {
+                        reason: fact
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "SEC fact is unavailable or ambiguous".into()),
+                    },
+                };
+                (field.clone(), observation)
+            })
+            .collect();
+        Some(AnnualRecord {
+            fiscal_year,
+            period_end: self.period_end.clone(),
+            currency: self.currency.clone(),
+            fields,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PayloadRef {
     pub hash: String,
@@ -140,6 +229,9 @@ pub struct Issuer {
     pub sector: Option<String>,
     pub industry: Option<String>,
     pub annuals: Vec<AnnualRecord>,
+    /// SEC-derived annual facts, kept separate from independent provider data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sec_annuals: Vec<SecAnnualRecord>,
     /// Normalized recent SEC filing-index rows. Raw submissions JSON remains
     /// separately content-addressed for complete provenance and re-parsing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,10 +297,24 @@ pub struct Security {
     pub price: Observation,
     pub price_date: Option<String>,
     pub splits: Vec<Split>,
+    /// Provider-reported split history coverage. `Some(false)` retains the
+    /// observed price/split rows but blocks comparisons that need verified
+    /// split-adjusted share basis. `None` preserves historical semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_history_coverage: Option<SplitHistoryCoverage>,
     pub share_basis: Option<String>,
     /// Explicit owner supplied price/share basis for this listed class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_basis_override: Option<ShareBasisMetadata>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SplitHistoryCoverage {
+    pub from_date: Option<String>,
+    pub through_date: String,
+    pub complete: bool,
+    pub source: String,
+    pub limitation: Option<String>,
 }
 
 impl Security {
@@ -307,6 +413,9 @@ pub struct Snapshot {
     pub captured_at: String,
     pub mode: SnapshotMode,
     pub policy_hash: String,
+    /// Absent on historical and provider-normalized snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub financial_basis: Option<FinancialBasis>,
     pub universe: Universe,
     pub issuers: Vec<Issuer>,
     pub securities: Vec<Security>,

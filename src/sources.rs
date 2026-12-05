@@ -347,6 +347,7 @@ fn acquire(
             SnapshotMode::Live
         },
         policy_hash: policy_hash.into(),
+        financial_basis: None,
         universe: membership.universe,
         issuers,
         securities,

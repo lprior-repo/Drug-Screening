@@ -150,6 +150,7 @@ pub(super) fn collect(
             security: Security {
                 ticker: member.ticker, issuer_id, exchange,
                 price: Observation::Missing { reason: "closing price not received".into() }, price_date: None, splits: Vec::new(),
+                split_history_coverage: None,
                 share_basis: Some("FMP non-split-adjusted endpoint adjClose; annual diluted shares as reported; no split adjustment or class allocation applied".into()),
                 share_basis_override: None,
             }, currency,
@@ -258,6 +259,7 @@ fn identify(
         sector,
         industry,
         annuals: Vec::new(),
+        sec_annuals: Vec::new(),
         filings: Vec::new(),
         filing_history_complete: None,
     })
