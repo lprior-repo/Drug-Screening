@@ -46,6 +46,14 @@ pub(super) fn pack_is_acceptable(pack: &EvidencePack) -> bool {
     validate_pack(pack).is_ok()
 }
 
+/// Current-only Deep 1–2 contract. Callers must keep this out of historical
+/// assembly/replay paths so saved 0.2.0–0.2.3 behavior remains stable.
+pub(super) fn deep12_business_sections_acceptable(annual_sections: &[&EvidenceSection]) -> bool {
+    annual_sections
+        .iter()
+        .any(|section| is_deep12_business_body(section))
+}
+
 fn source_is_bound(pack: &EvidencePack, section: &EvidenceSection) -> bool {
     !section.source_reference.is_empty()
         && pack.source_refs.iter().any(|source| {
@@ -57,7 +65,7 @@ fn source_is_bound(pack: &EvidencePack, section: &EvidenceSection) -> bool {
 }
 
 pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
-    let title = normalize(&section.title);
+    let title = normalize_heading(&section.title);
     let canonical_item1_business = title.starts_with("item 1") && title.contains("business");
     let business_title = canonical_item1_business
         || [
@@ -412,7 +420,7 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
 }
 
 fn is_deep5_body(section: &EvidenceSection) -> bool {
-    let title = normalize(&section.title);
+    let title = normalize_heading(&section.title);
     let administrative_title = [
         "beneficial owner",
         "ownership",
@@ -444,8 +452,7 @@ fn is_deep5_body(section: &EvidenceSection) -> bool {
     if is_stub_body(&body)
         || numeric_table_dominated(&body)
         || normalize(&body).contains("table of contents")
-        || (title.contains("legal proceeding")
-            && normalize(&body).contains("incorporated by reference"))
+        || (title.contains("legal proceeding") && contains_incorporation_by_reference(&body))
     {
         return false;
     }
@@ -532,6 +539,143 @@ fn is_deep5_body(section: &EvidenceSection) -> bool {
     .iter()
     .any(|term| narrative.contains(term));
     (mechanism || customer_metric) && impact && !reference_dominated_body(&body)
+}
+
+fn is_deep12_business_body(section: &EvidenceSection) -> bool {
+    let title = normalize_heading(&section.title);
+    let administrative_title = [
+        "compensation",
+        "ethics",
+        "governance",
+        "nominee",
+        "director",
+        "executive officer",
+        "human capital",
+    ]
+    .iter()
+    .any(|term| title.contains(term));
+    if administrative_title || is_toc_title(&title) {
+        return false;
+    }
+
+    let business_title = [
+        "business",
+        "description",
+        "product",
+        "service",
+        "segment",
+        "operation",
+        "customer",
+        "merchant",
+        "market",
+        "industry",
+        "competition",
+        "overview",
+        "risk",
+        "exposure",
+    ]
+    .iter()
+    .any(|term| title.contains(term));
+    if !business_title {
+        return false;
+    }
+
+    let body = narrative_body(section);
+    if is_stub_body(&body) || numeric_table_dominated(&body) || reference_dominated_body(&body) {
+        return false;
+    }
+    let text = normalize(&body);
+    let issuer_context = has_any_word(
+        &text,
+        &["we", "our", "company", "issuer", "its", "business"],
+    );
+    let operating_activity = has_any_word(
+        &text,
+        &[
+            "provide",
+            "provides",
+            "provided",
+            "offer",
+            "offers",
+            "offered",
+            "design",
+            "designs",
+            "develop",
+            "develops",
+            "manufacture",
+            "manufactures",
+            "produce",
+            "produces",
+            "sell",
+            "sells",
+            "sold",
+            "distribute",
+            "distributes",
+            "deliver",
+            "delivers",
+            "serve",
+            "serves",
+            "operate",
+            "operates",
+            "supply",
+            "supplies",
+            "support",
+            "supports",
+            "connect",
+            "connects",
+            "facilitate",
+            "facilitates",
+            "enable",
+            "enables",
+            "market",
+            "markets",
+            "license",
+            "licenses",
+            "manage",
+            "manages",
+            "generate",
+            "generates",
+        ],
+    );
+    let business_economics = [
+        "product",
+        "service",
+        "platform",
+        "software",
+        "customer",
+        "client",
+        "merchant",
+        "consumer",
+        "marketplace",
+        "demand",
+        "industry",
+        "competition",
+        "segment",
+        "operating model",
+        "transaction volume",
+        "payment volume",
+        "purchase volume",
+        "merchant fee",
+        "take rate",
+        "pricing",
+        "sales",
+        "advertising",
+        "delivery",
+        "distribution",
+        "equipment",
+        "real estate",
+        "business model",
+    ]
+    .iter()
+    .any(|term| contains_term(&text, term));
+    let tied_risk = (text.contains("risk") || text.contains("exposure"))
+        && business_economics
+        && [
+            "may", "could", "might", "threaten", "reduce", "harm", "disrupt", "pressure",
+        ]
+        .iter()
+        .any(|term| text.contains(term));
+    issuer_context && business_economics && (operating_activity || tied_risk)
 }
 
 fn is_toc_title(title: &str) -> bool {
@@ -875,6 +1019,38 @@ fn normalize(value: &str) -> String {
     value.to_ascii_lowercase()
 }
 
+fn normalize_heading(value: &str) -> String {
+    normalize(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn contains_incorporation_by_reference(body: &str) -> bool {
+    let normalized = normalize(body);
+    let words: Vec<&str> = normalized
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(index, word)| {
+        word.starts_with("incorporat")
+            && words
+                .get(index.saturating_add(1)..index.saturating_add(17).min(words.len()))
+                .is_some_and(|between| {
+                    between
+                        .iter()
+                        .position(|word| *word == "by")
+                        .is_some_and(|by_index| {
+                            between
+                                .get(by_index.saturating_add(1)..)
+                                .is_some_and(|after_by| {
+                                    after_by.iter().any(|word| word.starts_with("reference"))
+                                })
+                        })
+                })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_business_description;
@@ -921,5 +1097,49 @@ mod tests {
             "Item 1. Business",
             "Item 1. Business\nAptiv completed a court-approved plan of reorganization and vested liabilities in a debtor entity.\n\nAptiv is a global industrial technology company. We deliver software and products to automotive customers around the world."
         )));
+    }
+
+    #[test]
+    fn deep5_rejects_spaced_incorporation_reference_and_admin_tables() {
+        assert!(!super::is_deep5_body(&section(
+            "Item 3.    Legal Proceedings",
+            "Item 3. Legal Proceedings\nThat information is incorporated into this report by reference."
+        )));
+        assert!(!super::is_deep5_body(&section(
+            "Item 12. Security Ownership of Beneficial Owners and Management",
+            "Item 12. Security Ownership\nCommon stock 1,250,000\nOptions 75,000\nRestricted units 14,000"
+        )));
+        assert!(super::is_deep5_body(&section(
+            "Litigation Risk",
+            "Litigation and product liability claims could disrupt product sales, increase costs, and harm our customer relationships."
+        )));
+    }
+
+    #[test]
+    fn deep12_accepts_business_economics_and_rejects_admin_text() {
+        let dash = section(
+            "Description of Business",
+            "We operate an online marketplace that connects local merchants with consumers and provides delivery and advertising services. Merchant partners sell products through the platform, which generates transaction fees from local commerce.",
+        );
+        let dvn = section(
+            "Compensation Program and Risk-Taking",
+            "Our compensation program aligns executive salary, annual incentive awards, and long-term stock awards with performance and risk oversight.",
+        );
+        let echo = section(
+            "Risk Assessment",
+            "The committee reviews salary levels, equity awards, and compensation mix for employees and executives.",
+        );
+        let tsla = section(
+            "Code of Business Ethics and Corporate Governance Guidelines",
+            "Employees and directors are expected to act with integrity and follow the company's ethics and governance policies.",
+        );
+        let dash_refs = [&dash];
+        let dvn_refs = [&dvn];
+        let echo_refs = [&echo];
+        let tsla_refs = [&tsla];
+        assert!(super::deep12_business_sections_acceptable(&dash_refs));
+        assert!(!super::deep12_business_sections_acceptable(&dvn_refs));
+        assert!(!super::deep12_business_sections_acceptable(&echo_refs));
+        assert!(!super::deep12_business_sections_acceptable(&tsla_refs));
     }
 }
