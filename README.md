@@ -31,7 +31,8 @@ The fixture contains four securities and three issuers. An empty Ready list is e
 cargo test --locked
 cargo build --locked --release --bin screener
 SCREENER_ACCEPTANCE_BIN="$PWD/target/release/screener" \
-  cargo test --locked --offline --test acceptance
+  cargo test --locked --offline --test acceptance -- \
+    --exact synthetic_cli_acceptance_full_workflow --include-ignored
 ```
 
 The Rust acceptance harness exercises the CLI and synthetic workflow with network-isolated subprocesses. Linux `unshare` support is required. The release executable is selected explicitly so the acceptance result applies to the same binary intended for use. The Linux release binary can also run the demo directly from this directory without compiling.

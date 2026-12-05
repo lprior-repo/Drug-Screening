@@ -50,7 +50,7 @@ jobs:
         run: cargo +nightly-2026-12-02 check --locked --all-targets
 
       - name: Run strict library and binary Clippy
-        run: cargo +nightly-2026-12-02 clippy --locked --lib --bin screener -- -D warnings
+        run: cargo +nightly-2026-12-02 clippy --locked --lib --bin screener --bin reference-worksheet-import -- -D warnings
 
       - name: Run Rust tests
         run: cargo +nightly-2026-12-02 test --locked --all-targets
@@ -61,4 +61,4 @@ jobs:
       - name: Run Rust CLI acceptance against release executable
         env:
           SCREENER_ACCEPTANCE_BIN: ${{ github.workspace }}/target/release/screener
-        run: cargo +nightly-2026-12-02 test --locked --offline --test acceptance
+        run: cargo +nightly-2026-12-02 test --locked --offline --test acceptance -- --exact synthetic_cli_acceptance_full_workflow --include-ignored
