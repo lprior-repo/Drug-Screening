@@ -11,6 +11,7 @@ pub mod policy;
 pub mod qualification;
 pub mod report;
 pub mod research;
+pub mod research_annual;
 pub mod sources;
 pub mod store;
 
