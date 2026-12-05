@@ -483,6 +483,457 @@ pub fn extract_html_sections(
     }
 }
 
+/// Extract the issuer's Item 1 business description from the full annual filing.
+/// This is a narrow fallback for source review: a linked table-of-contents entry
+/// is not a heading, and the candidate must end at the filing's Item 1A risk
+/// heading before it can be returned.
+pub fn extract_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSection> {
+    if max_bytes == 0 || max_bytes > MAX_EXCERPT_BYTES {
+        return Err(Error::Limit(
+            "business excerpt size outside configured bound".into(),
+        ));
+    }
+    extract_raw_business_body(html, max_bytes)
+}
+
+fn extract_raw_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSection> {
+    let headings = business_headings(html)?;
+    for start in headings
+        .iter()
+        .filter(|heading| is_item_one_business_title(&heading.title))
+    {
+        let Some(end) = headings
+            .iter()
+            .find(|heading| heading.start > start.end && is_item_one_a_title(&heading.title))
+        else {
+            continue;
+        };
+        let body_html = html
+            .get(start.end..end.start)
+            .ok_or_else(|| Error::Invalid("business section source range changed".into()))?;
+        if body_html.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let body = normalize_business_text(&business_visible_text(body_html)?);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let source_end_line = end.line;
+        let mut section = EvidenceSection {
+            title: start.title.clone(),
+            start_line: start.line,
+            end_line: end.line,
+            source: "annual_report".into(),
+            source_reference: String::new(),
+            text: body,
+        };
+        if section.text.len() > max_bytes {
+            truncate_section(&mut section, max_bytes);
+        }
+        section.end_line = source_end_line;
+        if section.text.trim().is_empty() {
+            continue;
+        }
+        return Ok(section);
+    }
+    Err(Error::NotFound(
+        "no substantive structural Item 1 business body was found".into(),
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct BusinessHeading {
+    title: String,
+    start: usize,
+    end: usize,
+    line: usize,
+}
+
+#[derive(Clone, Debug)]
+struct BusinessOpenTag {
+    name: String,
+    start: usize,
+    content_start: usize,
+    line: usize,
+    hidden: bool,
+    linked_toc: bool,
+    candidate: bool,
+}
+
+fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
+    const MAX_TAG_DEPTH: usize = 128;
+    const MAX_CANDIDATES: usize = 256;
+    const MAX_TAG_BYTES: usize = 16 * 1024;
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut stack: Vec<BusinessOpenTag> = Vec::new();
+    let mut headings = Vec::new();
+    let mut comment = false;
+    let mut raw_text: Option<String> = None;
+    let xbrl_header = validated_inline_xbrl_header(html);
+    let mut line = 1usize;
+    while cursor < bytes.len() {
+        if xbrl_header.is_some_and(|(start, _)| cursor == start)
+            && let Some((_, end)) = xbrl_header
+        {
+            line = line.saturating_add(count_newlines(bytes.get(cursor..end).unwrap_or(&[])));
+            cursor = end;
+            continue;
+        }
+        if comment {
+            let Some(relative_end) = bytes
+                .get(cursor..)
+                .and_then(|tail| tail.windows(3).position(|window| window == b"-->"))
+            else {
+                return Err(Error::NotFound("unterminated HTML comment".into()));
+            };
+            let end = cursor.saturating_add(relative_end).saturating_add(3);
+            line = line.saturating_add(count_newlines(bytes.get(cursor..end).unwrap_or(&[])));
+            cursor = end;
+            comment = false;
+            continue;
+        }
+        if let Some(name) = &raw_text {
+            let needle = format!("</{name}");
+            let Some(close) = find_ascii_case_insensitive(bytes, needle.as_bytes(), cursor) else {
+                return Err(Error::NotFound("unterminated hidden HTML block".into()));
+            };
+            let Some(end) = find_html_tag_end(bytes, close, MAX_TAG_BYTES) else {
+                return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
+            };
+            line = line.saturating_add(count_newlines(
+                bytes.get(cursor..end.saturating_add(1)).unwrap_or(&[]),
+            ));
+            cursor = end.saturating_add(1);
+            raw_text = None;
+            if let Some(position) = stack.iter().rposition(|entry| entry.name == *name) {
+                stack.truncate(position);
+            }
+            continue;
+        }
+        if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
+            line = line.saturating_add(count_newlines(
+                bytes.get(cursor..cursor.saturating_add(4)).unwrap_or(&[]),
+            ));
+            cursor = cursor.saturating_add(4);
+            comment = true;
+            continue;
+        }
+        if bytes.get(cursor).copied() != Some(b'<') {
+            if bytes.get(cursor).copied() == Some(b'\n') {
+                line = line.saturating_add(1);
+            }
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let relation_tag = bytes
+            .get(cursor..cursor.saturating_add(16))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<ix:relationship"));
+        let tag_limit = if relation_tag {
+            MAX_INLINE_XBRL_RELATIONSHIP_TAG_BYTES
+        } else {
+            MAX_TAG_BYTES
+        };
+        let Some(tag_end) = find_html_tag_end(bytes, cursor, tag_limit) else {
+            return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
+        };
+        let tag_line = line;
+        let tag = html
+            .get(cursor..tag_end.saturating_add(1))
+            .ok_or_else(|| Error::Invalid("HTML tag range changed".into()))?;
+        let Some((closing, self_closing, name_start, name_end)) = parse_tag_name(tag, cursor)
+        else {
+            line = line.saturating_add(count_newlines(
+                bytes.get(cursor..tag_end.saturating_add(1)).unwrap_or(&[]),
+            ));
+            cursor = tag_end.saturating_add(1);
+            continue;
+        };
+        let name = html
+            .get(name_start..name_end)
+            .ok_or_else(|| Error::Invalid("HTML tag name range changed".into()))?
+            .to_ascii_lowercase();
+        if tag_end.saturating_add(1).saturating_sub(cursor) > MAX_TAG_BYTES
+            && !(relation_tag && name == "ix:relationship" && self_closing)
+        {
+            return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
+        }
+        if closing {
+            if let Some(position) = stack.iter().rposition(|entry| entry.name == name) {
+                let open = stack
+                    .get(position)
+                    .cloned()
+                    .ok_or_else(|| Error::Invalid("HTML tag stack changed".into()))?;
+                stack.truncate(position);
+                if open.candidate && !open.hidden && !open.linked_toc {
+                    let inner = html.get(open.content_start..cursor).unwrap_or("");
+                    if inner.len() <= 2 * 1024
+                        && !contains_fragment_link(inner)
+                        && let Some(title) = structural_business_title(inner)
+                    {
+                        headings.push(BusinessHeading {
+                            title,
+                            start: open.start,
+                            end: tag_end.saturating_add(1),
+                            line: open.line,
+                        });
+                        if headings.len() > MAX_CANDIDATES {
+                            return Err(Error::Limit("too many filing headings".into()));
+                        }
+                    }
+                }
+            }
+        } else if name == "script" || name == "style" {
+            raw_text = Some(name.clone());
+        } else if !self_closing && !is_html_void_name(name.as_bytes()) {
+            if stack.len() >= MAX_TAG_DEPTH {
+                return Err(Error::Limit("HTML nesting exceeds 128 tags".into()));
+            }
+            let inherited_hidden = stack.iter().any(|entry| entry.hidden);
+            let inherited_link = stack.iter().any(|entry| entry.linked_toc);
+            let lower_tag = tag.to_ascii_lowercase();
+            let hidden = inherited_hidden
+                || lower_tag.contains(" hidden")
+                || lower_tag.contains("display:none")
+                || lower_tag.contains("display: none")
+                || lower_tag.contains("visibility:hidden")
+                || lower_tag.contains("visibility: hidden")
+                || div_style_is_hidden(tag)
+                || name == "ix:header"
+                || name == "ix:hidden";
+            let linked_toc = inherited_link || (name == "a" && contains_fragment_link(tag));
+            let candidate = matches!(
+                name.as_str(),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "tr" | "td" | "span"
+            );
+            stack.push(BusinessOpenTag {
+                name,
+                start: cursor,
+                content_start: tag_end.saturating_add(1),
+                line: tag_line,
+                hidden,
+                linked_toc,
+                candidate,
+            });
+        }
+        line = line.saturating_add(count_newlines(
+            bytes.get(cursor..tag_end.saturating_add(1)).unwrap_or(&[]),
+        ));
+        cursor = tag_end.saturating_add(1);
+    }
+    headings.sort_by_key(|heading| (heading.start, heading.end));
+    headings.dedup_by(|left, right| {
+        left.start == right.start && left.end == right.end && left.title == right.title
+    });
+    Ok(headings)
+}
+
+fn structural_business_title(inner: &str) -> Option<String> {
+    let title = plain_html_text(inner);
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.len() > 160 || title.split_whitespace().count() > 15 {
+        return None;
+    }
+    (is_item_one_business_title(&title) || is_item_one_a_title(&title)).then_some(title)
+}
+
+fn contains_fragment_link(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    [
+        "href=\"#",
+        "href='#",
+        "href = \"#",
+        "href = '#",
+        "href=#",
+        "href = #",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|byte| **byte == b'\n').count()
+}
+
+fn business_visible_text(html: &str) -> Result<String> {
+    const MAX_TAG_DEPTH: usize = 128;
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    let mut out = String::with_capacity(html.len().min(8 * 1024 * 1024));
+    while cursor < bytes.len() {
+        if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
+            let Some(end) = html_comment_end(bytes, cursor) else {
+                return Err(Error::NotFound("unterminated HTML comment".into()));
+            };
+            cursor = end;
+            continue;
+        }
+        if bytes.get(cursor).copied() == Some(b'<') {
+            let Some(end) = find_html_tag_end(bytes, cursor, 16 * 1024) else {
+                return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
+            };
+            let tag = html
+                .get(cursor..end.saturating_add(1))
+                .ok_or_else(|| Error::Invalid("HTML tag range changed".into()))?;
+            let Some((closing, self_closing, name_start, name_end)) = parse_tag_name(tag, cursor)
+            else {
+                cursor = end.saturating_add(1);
+                continue;
+            };
+            let name = html
+                .get(name_start..name_end)
+                .ok_or_else(|| Error::Invalid("HTML tag name range changed".into()))?
+                .to_ascii_lowercase();
+            let lower = tag.to_ascii_lowercase();
+            if closing {
+                if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
+                    stack.truncate(position);
+                }
+                if business_block_tag(&name) && !stack.iter().any(|(_, hidden)| *hidden) {
+                    out.push('\n');
+                }
+            } else {
+                let parent_hidden = stack.iter().any(|(_, hidden)| *hidden);
+                let hidden = parent_hidden
+                    || name == "script"
+                    || name == "style"
+                    || name == "ix:header"
+                    || name == "ix:hidden"
+                    || lower.contains(" hidden")
+                    || lower.contains("display:none")
+                    || lower.contains("display: none")
+                    || lower.contains("visibility:hidden")
+                    || lower.contains("visibility: hidden")
+                    || div_style_is_hidden(tag);
+                if !self_closing && !is_html_void_name(name.as_bytes()) {
+                    if stack.len() >= MAX_TAG_DEPTH {
+                        return Err(Error::Limit("HTML nesting exceeds 128 tags".into()));
+                    }
+                    stack.push((name.clone(), hidden));
+                }
+                if business_block_tag(&name) && !stack.iter().any(|(_, hidden)| *hidden) {
+                    out.push('\n');
+                }
+                if name == "script" || name == "style" {
+                    let needle = format!("</{name}");
+                    let Some(close) = find_ascii_case_insensitive(
+                        bytes,
+                        needle.as_bytes(),
+                        end.saturating_add(1),
+                    ) else {
+                        return Err(Error::NotFound("unterminated hidden HTML block".into()));
+                    };
+                    let Some(close_end) = find_html_tag_end(bytes, close, 16 * 1024) else {
+                        return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
+                    };
+                    cursor = close_end.saturating_add(1);
+                    if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
+                        stack.truncate(position);
+                    }
+                    continue;
+                }
+            }
+            cursor = end.saturating_add(1);
+            continue;
+        }
+        let hidden = stack.iter().any(|(_, hidden)| *hidden);
+        if !hidden && bytes.get(cursor).copied() == Some(b'&') {
+            if let Some((decoded, length)) = html_entity(html.get(cursor..).unwrap_or("")) {
+                out.push(decoded);
+                cursor = cursor.saturating_add(length);
+                continue;
+            }
+        }
+        let Some(character) = html.get(cursor..).and_then(|tail| tail.chars().next()) else {
+            break;
+        };
+        if !hidden && (!character.is_control() || character == '\n' || character == '\t') {
+            out.push(character);
+        }
+        cursor = cursor.saturating_add(character.len_utf8());
+    }
+    Ok(out)
+}
+
+fn business_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "p" | "div" | "tr" | "td" | "li" | "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+    )
+}
+
+fn normalize_business_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut line_space = false;
+    let mut pending_newline = false;
+    for character in value.chars() {
+        if character == '\n' || character == '\r' {
+            pending_newline = !out.is_empty();
+            line_space = false;
+        } else if character.is_whitespace() {
+            line_space = true;
+        } else {
+            if pending_newline {
+                while out.ends_with(' ') {
+                    out.pop();
+                }
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                pending_newline = false;
+            } else if line_space && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            out.push(character);
+            line_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn normalize_heading(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_space = true;
+    for character in value.chars() {
+        if character.is_ascii_alphanumeric() {
+            normalized.push(character.to_ascii_lowercase());
+            previous_space = false;
+        } else if !previous_space {
+            normalized.push(' ');
+            previous_space = true;
+        }
+    }
+    normalized.trim().to_string()
+}
+
+fn is_item_one_business_title(title: &str) -> bool {
+    let normalized = normalize_heading(title);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let Some(first) = words.first() else {
+        return false;
+    };
+    if *first != "item" && *first != "items" {
+        return false;
+    }
+    if words.get(1).is_none_or(|word| *word != "1") {
+        return false;
+    }
+    if *first == "items" && !words.iter().take(5).any(|word| *word == "2") {
+        return false;
+    }
+    words.iter().take(10).any(|word| *word == "business")
+}
+
+fn is_item_one_a_title(title: &str) -> bool {
+    let normalized = normalize_heading(title);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    (words.first() == Some(&"item") || words.first() == Some(&"items"))
+        && words.get(1).is_some_and(|word| *word == "1a")
+        && words.iter().take(6).any(|word| *word == "risk")
+        && words.iter().take(8).any(|word| *word == "factors")
+}
+
 fn extract_html_sections_legacy(
     html: &str,
     terms: &[&str],
@@ -4919,4 +5370,69 @@ fn is_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod business_body_tests {
+    use super::extract_business_body;
+
+    const OPERATING_DESCRIPTION: &str = "We design and manufacture products for customers in several markets. We operate facilities across the country and provide services through our business segments. Our products serve industrial and commercial customers. We develop systems, deliver support, and sell equipment through a network of distributors. Our operations include research, production, and maintenance activities that are performed by employees in multiple regions. We continue to invest in the products and services that support our customers.";
+
+    #[test]
+    fn returns_actual_business_body_and_excludes_linked_toc_and_item_1a() {
+        let html = format!(
+            "<table><tr><td><a href=\"#item1\">Item 1. Business</a></td></tr><tr><td><a href=\"#item1a\">Item 1A. Risk Factors</a></td></tr></table>\n<h2 id=\"item1\">Items 1 and 2. Business and Properties</h2>\n<p>{OPERATING_DESCRIPTION}</p>\n<h2 id=\"item1a\">Item 1A. Risk Factors</h2>\n<p>Excluded risk discussion follows.</p>"
+        );
+        let body = extract_business_body(&html, 4_000).unwrap();
+        assert!(body.title.to_ascii_lowercase().contains("item 1"));
+        assert!(body.text.contains("manufacture products"));
+        assert_eq!(body.start_line, 2);
+        assert_eq!(body.end_line, 4);
+        assert!(!body.text.contains("Excluded risk discussion"));
+        assert!(!body.text.contains("href"));
+    }
+
+    #[test]
+    fn handles_headings_joined_across_inline_markup() {
+        let html = format!(
+            "<p><strong>Item 1.</strong><span> Business</span></p><p>We manu<span>facture</span> products for customers and operate facilities across the country. {OPERATING_DESCRIPTION}</p><p><strong>Item 1A.</strong><span> Risk Factors</span></p>"
+        );
+        let body = extract_business_body(&html, 4_000).unwrap();
+        assert!(body.text.contains("customers"));
+        assert!(body.text.contains("manufacture products"));
+    }
+
+    #[test]
+    fn does_not_apply_a_minimum_word_count() {
+        let html = "<h2>Item 1. Business</h2><p>We design products for customers and operate facilities across three regions.</p><h2>Item 1A. Risk Factors</h2>";
+        let body = extract_business_body(html, 1_000);
+        assert!(body.is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_heading_and_cross_reference_only() {
+        let empty = "<h2>Item 1. Business</h2><h2>Item 1A. Risk Factors</h2>";
+        assert!(extract_business_body(empty, 4_000).is_err());
+        let cross_reference = format!(
+            "<p>See Item 1. Business for a description of the issuer.</p><h2>Item 1A. Risk Factors</h2>{OPERATING_DESCRIPTION}"
+        );
+        assert!(extract_business_body(&cross_reference, 4_000).is_err());
+    }
+
+    #[test]
+    fn safely_bounds_safe_harbor_and_definition_candidates_for_shared_gate() {
+        let safe_harbor = "<h2>Item 1. Business</h2><p>Forward-looking statements are subject to risks and uncertainties. Readers should review the filing's cautionary language and other disclosure for a discussion of assumptions and factors that could cause future results to differ from expectations.</p><h2>Item 1A. Risk Factors</h2>";
+        let safe_harbor_body = extract_business_body(safe_harbor, 4_000).unwrap();
+        assert!(safe_harbor_body.text.contains("Forward-looking statements"));
+        let definitions = "<h2>Item 1. Business</h2><p>Definitions: the terms used in this report describe the issuer's subsidiaries and the meanings of their legal names. These definitions explain abbreviations and cross references throughout the filing. They do not describe products, customers, facilities, sales, or operations.</p><h2>Item 1A. Risk Factors</h2>";
+        let definitions_body = extract_business_body(definitions, 4_000).unwrap();
+        assert!(definitions_body.text.contains("Definitions"));
+    }
+
+    #[test]
+    fn keeps_aptv_like_reorganization_candidate_for_shared_rejection() {
+        let aptv_like = "<h2>Item 1. Business</h2><p>In December, the former parent completed a reorganization transaction. A newly listed parent was established and shares were exchanged on a one-for-one basis. The former parent became a wholly owned subsidiary, and its shareholders became shareholders of the new parent. The section describes the transaction structure and the resulting corporate ownership relationships, but does not describe issuer operations, products, services, customers, or facilities.</p><h2>Item 1A. Risk Factors</h2>";
+        let candidate = extract_business_body(aptv_like, 4_000).unwrap();
+        assert!(candidate.text.contains("reorganization transaction"));
+    }
 }
