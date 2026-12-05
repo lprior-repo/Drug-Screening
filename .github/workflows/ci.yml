@@ -58,6 +58,13 @@ jobs:
       - name: Build release executable
         run: cargo +nightly-2026-12-02 build --locked --release --bin screener
 
+      - name: Verify acceptance test registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          listing="$(cargo +nightly-2026-12-02 test --locked --offline --test acceptance -- --list)"
+          grep -Fxq 'synthetic_cli_acceptance_full_workflow: test' <<<"$listing"
+
       - name: Run Rust CLI acceptance against release executable
         env:
           SCREENER_ACCEPTANCE_BIN: ${{ github.workspace }}/target/release/screener

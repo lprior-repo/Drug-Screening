@@ -35,6 +35,8 @@ SCREENER_ACCEPTANCE_BIN="$PWD/target/release/screener" \
     --exact synthetic_cli_acceptance_full_workflow --include-ignored
 ```
 
+CI first checks that `synthetic_cli_acceptance_full_workflow` appears in the registered test list, then runs that exact test against the release executable.
+
 The Rust acceptance harness exercises the CLI and synthetic workflow with network-isolated subprocesses. Linux `unshare` support is required. The release executable is selected explicitly so the acceptance result applies to the same binary intended for use. The Linux release binary can also run the demo directly from this directory without compiling.
 
 ## Live capture
