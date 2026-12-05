@@ -251,6 +251,8 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
     ]
     .iter()
     .any(|term| contains_term(&text, term));
+    let issuer_subject = has_any_word(&text, &["we", "our", "issuer", "company", "its"])
+        || has_named_subject_action(&body);
     let definition_intro = [
         "in this report",
         "for purposes of this report",
@@ -416,7 +418,69 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
     ]
     .iter()
     .any(|candidate| title.trim() == *candidate || title.ends_with(candidate));
-    narrative && (canonical_item1_business || (action && offering) || structured_business_heading)
+    narrative
+        && (canonical_item1_business
+            || (issuer_subject && action && offering)
+            || (issuer_subject && structured_business_heading))
+}
+
+fn has_named_subject_action(body: &str) -> bool {
+    const ACTIONS: &[&str] = &[
+        "provide",
+        "provides",
+        "provided",
+        "offer",
+        "offers",
+        "offered",
+        "design",
+        "designs",
+        "develop",
+        "develops",
+        "manufacture",
+        "manufactures",
+        "produce",
+        "produces",
+        "sell",
+        "sells",
+        "distribute",
+        "distributes",
+        "deliver",
+        "delivers",
+        "serve",
+        "serves",
+        "operate",
+        "operates",
+        "supply",
+        "supplies",
+        "manage",
+        "manages",
+        "generate",
+        "generates",
+        "is",
+    ];
+    body.split("\n\n").any(|paragraph| {
+        let words: Vec<&str> = paragraph
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let mut capitalized = 0usize;
+        for word in &words {
+            let first = word.chars().next();
+            if first.is_some_and(|character| character.is_ascii_uppercase()) {
+                capitalized = capitalized.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let acronym_subject = capitalized == 1
+            && words.first().is_some_and(|word| {
+                word.len() >= 2 && word.bytes().all(|byte| byte.is_ascii_uppercase())
+            });
+        (capitalized >= 2 || acronym_subject)
+            && words
+                .get(capitalized)
+                .is_some_and(|action| ACTIONS.contains(&action.to_ascii_lowercase().as_str()))
+    })
 }
 
 fn is_deep5_body(section: &EvidenceSection) -> bool {
@@ -675,7 +739,14 @@ fn is_deep12_business_body(section: &EvidenceSection) -> bool {
         ]
         .iter()
         .any(|term| text.contains(term));
-    issuer_context && business_economics && (operating_activity || tied_risk)
+    let utility_customer_revenue = contains_term(&text, "customer")
+        && has_any_word(&text, &["revenue", "sales"])
+        && ["electric", "electricity", "natural gas", "tariff"]
+            .iter()
+            .any(|term| contains_term(&text, term));
+    issuer_context
+        && business_economics
+        && (operating_activity || tied_risk || utility_customer_revenue)
 }
 
 fn is_toc_title(title: &str) -> bool {
@@ -1085,6 +1156,18 @@ mod tests {
             "Differentiators",
             "Differentiators\nThe company provides data analytics services to insurance customers."
         )));
+        assert!(is_business_description(&section(
+            "Lines of Business",
+            "Lines of Business\nState Street provides investment servicing and investment management to institutional customers."
+        )));
+        assert!(!is_business_description(&section(
+            "Shorter Product Development Cycles",
+            "Shorter Product Development Cycles\nRapid product and technology changes can shorten product development cycles across the automotive industry. Suppliers may face costs and design changes as vehicle platforms evolve."
+        )));
+        assert!(is_business_description(&section(
+            "Product Development",
+            "Product Development\nOur company designs and sells automotive control products to vehicle manufacturers and provides related engineering services."
+        )));
         assert!(!is_business_description(&section(
             "Executive Overview",
             "Executive Overview\nOur Business"
@@ -1133,13 +1216,19 @@ mod tests {
             "Code of Business Ethics and Corporate Governance Guidelines",
             "Employees and directors are expected to act with integrity and follow the company's ethics and governance policies.",
         );
+        let utility_sales = section(
+            "Electric and Gas Revenue by Customer Class (Utility Registrants)",
+            "The company reports electric sales, natural gas sales, and tariff sales by major customer classes, including residential and commercial customers.",
+        );
         let dash_refs = [&dash];
         let dvn_refs = [&dvn];
         let echo_refs = [&echo];
         let tsla_refs = [&tsla];
+        let utility_refs = [&utility_sales];
         assert!(super::deep12_business_sections_acceptable(&dash_refs));
         assert!(!super::deep12_business_sections_acceptable(&dvn_refs));
         assert!(!super::deep12_business_sections_acceptable(&echo_refs));
         assert!(!super::deep12_business_sections_acceptable(&tsla_refs));
+        assert!(super::deep12_business_sections_acceptable(&utility_refs));
     }
 }

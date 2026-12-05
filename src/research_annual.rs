@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use crate::{
     error::{Error, Result},
     research::{
-        EvidenceSection, MAX_EXCERPT_BYTES, extract_html_sections, group_sections_acceptable,
-        section_terms,
+        EvidenceSection, MAX_EXCERPT_BYTES, current_annual_source_acceptable,
+        extract_html_sections, section_terms,
     },
 };
 
@@ -80,13 +80,23 @@ pub(crate) fn extract_annual_source_sections(
     }
     let ordinary_sections = ordinary.as_ref().ok();
     let filter_values: Vec<u8> = filters.iter().copied().collect();
-    let acceptance_required = stage == "light" || (stage == "deep" && filter_values == [5]);
+    let acceptance_required =
+        stage == "light" || (stage == "deep" && (filter_values == [5] || filter_values == [1, 2]));
     let ordinary_acceptable = ordinary_sections.is_some_and(|sections| {
         let references: Vec<&EvidenceSection> = sections.iter().collect();
-        group_sections_acceptable(stage, &filter_values, &references)
+        current_annual_source_acceptable(stage, &filter_values, &references)
     });
     if ordinary_sections.is_some() && (!acceptance_required || ordinary_acceptable) {
         return ordinary;
+    }
+    if stage == "light"
+        && !ordinary_acceptable
+        && let Ok(mut section) = crate::research::extract_business_body(html, max_bytes)
+        && crate::research::light_business_description_candidate(&section)
+        && crate::research::group_sections_acceptable(stage, &filter_values, &[&section])
+    {
+        section.source = "annual_report".into();
+        return Ok(vec![section]);
     }
 
     let candidates = recoverable_headings(html, &terms, stage == "light")?;
@@ -139,7 +149,7 @@ pub(crate) fn extract_annual_source_sections(
     }
     if acceptance_required {
         let references: Vec<&EvidenceSection> = recovered.iter().collect();
-        if !group_sections_acceptable(stage, &filter_values, &references) {
+        if !current_annual_source_acceptable(stage, &filter_values, &references) {
             return ordinary;
         }
     }
@@ -1093,12 +1103,12 @@ mod tests {
 
     #[test]
     fn recovers_two_cell_item_1a_title_but_not_linked_toc_or_reference_table() {
-        let body = "<table><tr><td><a href=\"#\">Item 1A.</a></td><td><b>Risk Factors</b></td></tr></table><p></p><p>Customers and suppliers face material demand changes, product disruptions, regulatory events, and competition that can affect our financial results.</p>";
+        let body = "<table><tr><td><a href=\"#\">Item 1A.</a></td><td><b>Risk Factors</b></td></tr></table><p></p><p>These risks may reduce customer demand, disrupt products, and affect our financial results when suppliers, customers, or competitors change their practices.</p>";
         let sections = extract("deep", &[1, 2], body).expect("two-cell body title should recover");
         assert!(
             sections
                 .iter()
-                .any(|section| section.text.contains("material demand changes"))
+                .any(|section| section.text.contains("reduce customer demand"))
         );
 
         let toc = "<table><tr><td><a href=\"#item1a\">Item 1A Risk Factors</a></td><td>12</td></tr></table><p>See Item 1A incorporated by reference.</p>";
@@ -1114,6 +1124,24 @@ mod tests {
                 .expect("scan reference row")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn deep12_falls_back_from_amendment_style_pay_to_business_economics() {
+        let html = concat!(
+            "<div style=\"font-weight:bold\">Compensation Committee Report</div><div>Our executive compensation program links salary, equity awards, and ethics rules to responsible conduct.</div>",
+            "<div style=\"font-weight:bold\">Business</div>",
+            "<div>We operate an online marketplace connecting merchants with consumers and provide delivery, advertising, and commerce services.</div>"
+        );
+        let sections = extract("deep", &[1, 2], html)
+            .expect("substantive business section should replace pay-only section");
+        assert!(sections.iter().any(|section| {
+            section.title.eq_ignore_ascii_case("Business")
+                && section.text.contains("online marketplace")
+        }));
+
+        let compensation_only = "<div style=\"font-weight:bold\">Compensation Committee Report</div><div>Our executive compensation program links salary, equity awards, and ethics rules to responsible conduct.</div>";
+        assert!(extract("deep", &[1, 2], compensation_only).is_err());
     }
 
     #[test]

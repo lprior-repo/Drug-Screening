@@ -302,9 +302,7 @@ pub(crate) fn group_sections_acceptable(
     source_acceptance::validate_sections(stage, filters, annual_sections).is_ok()
 }
 
-pub(crate) fn deep12_business_sections_acceptable(
-    annual_sections: &[&EvidenceSection],
-) -> bool {
+pub(crate) fn deep12_business_sections_acceptable(annual_sections: &[&EvidenceSection]) -> bool {
     source_acceptance::deep12_business_sections_acceptable(annual_sections)
 }
 
@@ -518,19 +516,19 @@ fn extract_raw_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSec
         if body.trim().is_empty() {
             continue;
         }
-        let source_end_line = end.line.saturating_sub(1).max(start.line);
+        let source_start_line = business_source_line(html, start.end);
         let mut section = EvidenceSection {
             title: start.title.clone(),
-            start_line: start.line,
-            end_line: end.line,
+            start_line: source_start_line,
+            end_line: source_start_line,
             source: "annual_report".into(),
             source_reference: String::new(),
             text: body,
         };
         if section.text.len() > max_bytes {
-            truncate_section(&mut section, max_bytes);
+            truncate_business_section(&mut section, max_bytes);
         }
-        section.end_line = source_end_line;
+        section.end_line = business_excerpt_end_line(&section);
         if section.text.trim().is_empty() {
             continue;
         }
@@ -541,12 +539,51 @@ fn extract_raw_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSec
     ))
 }
 
+fn truncate_business_section(section: &mut EvidenceSection, max_bytes: usize) {
+    let mut end = max_bytes.min(section.text.len());
+    while end > 0 && !section.text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    if let Some(last_line) = section.text.get(..end).and_then(|text| text.rfind('\n')) {
+        end = last_line;
+    }
+    section.text.truncate(end);
+    section.end_line = business_excerpt_end_line(section);
+}
+
+fn business_source_line(html: &str, offset: usize) -> usize {
+    html.as_bytes()
+        .get(..offset.min(html.len()))
+        .unwrap_or(&[])
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+        .saturating_add(1)
+}
+
+fn business_excerpt_end_line(section: &EvidenceSection) -> usize {
+    let last_content = section
+        .text
+        .char_indices()
+        .rev()
+        .find(|(_, character)| !character.is_whitespace())
+        .map_or(0, |(offset, _)| offset);
+    section.start_line.saturating_add(
+        section
+            .text
+            .get(..last_content)
+            .unwrap_or("")
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count(),
+    )
+}
+
 #[derive(Clone, Debug)]
 struct BusinessHeading {
     title: String,
     start: usize,
     end: usize,
-    line: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -554,7 +591,6 @@ struct BusinessOpenTag {
     name: String,
     start: usize,
     content_start: usize,
-    line: usize,
     hidden: bool,
     linked_toc: bool,
     candidate: bool,
@@ -571,12 +607,10 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
     let mut comment = false;
     let mut raw_text: Option<String> = None;
     let xbrl_header = validated_inline_xbrl_header(html);
-    let mut line = 1usize;
     while cursor < bytes.len() {
         if xbrl_header.is_some_and(|(start, _)| cursor == start)
             && let Some((_, end)) = xbrl_header
         {
-            line = line.saturating_add(count_newlines(bytes.get(cursor..end).unwrap_or(&[])));
             cursor = end;
             continue;
         }
@@ -588,41 +622,31 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
                 return Err(Error::NotFound("unterminated HTML comment".into()));
             };
             let end = cursor.saturating_add(relative_end).saturating_add(3);
-            line = line.saturating_add(count_newlines(bytes.get(cursor..end).unwrap_or(&[])));
             cursor = end;
             comment = false;
             continue;
         }
-        if let Some(name) = &raw_text {
+        if let Some(name) = raw_text.clone() {
             let needle = format!("</{name}");
-            let Some(close) = find_ascii_case_insensitive(bytes, needle.as_bytes(), cursor) else {
+            let Some(close) = find_raw_close(bytes, needle.as_bytes(), name.len(), cursor) else {
                 return Err(Error::NotFound("unterminated hidden HTML block".into()));
             };
             let Some(end) = find_html_tag_end(bytes, close, MAX_TAG_BYTES) else {
                 return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
             };
-            line = line.saturating_add(count_newlines(
-                bytes.get(cursor..end.saturating_add(1)).unwrap_or(&[]),
-            ));
             cursor = end.saturating_add(1);
             raw_text = None;
-            if let Some(position) = stack.iter().rposition(|entry| entry.name == *name) {
+            if let Some(position) = stack.iter().rposition(|entry| entry.name == name) {
                 stack.truncate(position);
             }
             continue;
         }
         if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
-            line = line.saturating_add(count_newlines(
-                bytes.get(cursor..cursor.saturating_add(4)).unwrap_or(&[]),
-            ));
             cursor = cursor.saturating_add(4);
             comment = true;
             continue;
         }
         if bytes.get(cursor).copied() != Some(b'<') {
-            if bytes.get(cursor).copied() == Some(b'\n') {
-                line = line.saturating_add(1);
-            }
             cursor = cursor.saturating_add(1);
             continue;
         }
@@ -637,15 +661,11 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
         let Some(tag_end) = find_html_tag_end(bytes, cursor, tag_limit) else {
             return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
         };
-        let tag_line = line;
         let tag = html
             .get(cursor..tag_end.saturating_add(1))
             .ok_or_else(|| Error::Invalid("HTML tag range changed".into()))?;
         let Some((closing, self_closing, name_start, name_end)) = parse_tag_name(tag, cursor)
         else {
-            line = line.saturating_add(count_newlines(
-                bytes.get(cursor..tag_end.saturating_add(1)).unwrap_or(&[]),
-            ));
             cursor = tag_end.saturating_add(1);
             continue;
         };
@@ -675,7 +695,6 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
                             title,
                             start: open.start,
                             end: tag_end.saturating_add(1),
-                            line: open.line,
                         });
                         if headings.len() > MAX_CANDIDATES {
                             return Err(Error::Limit("too many filing headings".into()));
@@ -683,7 +702,7 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
                     }
                 }
             }
-        } else if name == "script" || name == "style" {
+        } else if business_raw_content_tag(&name) {
             raw_text = Some(name.clone());
         } else if !self_closing && !is_html_void_name(name.as_bytes()) {
             if stack.len() >= MAX_TAG_DEPTH {
@@ -710,15 +729,11 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
                 name,
                 start: cursor,
                 content_start: tag_end.saturating_add(1),
-                line: tag_line,
                 hidden,
                 linked_toc,
                 candidate,
             });
         }
-        line = line.saturating_add(count_newlines(
-            bytes.get(cursor..tag_end.saturating_add(1)).unwrap_or(&[]),
-        ));
         cursor = tag_end.saturating_add(1);
     }
     headings.sort_by_key(|heading| (heading.start, heading.end));
@@ -751,10 +766,6 @@ fn contains_fragment_link(html: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|byte| **byte == b'\n').count()
-}
-
 fn business_visible_text(html: &str) -> Result<String> {
     const MAX_TAG_DEPTH: usize = 128;
     let bytes = html.as_bytes();
@@ -766,6 +777,7 @@ fn business_visible_text(html: &str) -> Result<String> {
             let Some(end) = html_comment_end(bytes, cursor) else {
                 return Err(Error::NotFound("unterminated HTML comment".into()));
             };
+            append_source_newlines(&mut out, bytes.get(cursor..end).unwrap_or(&[]));
             cursor = end;
             continue;
         }
@@ -787,17 +799,18 @@ fn business_visible_text(html: &str) -> Result<String> {
                 .to_ascii_lowercase();
             let lower = tag.to_ascii_lowercase();
             if closing {
+                let was_hidden = stack.iter().any(|(_, hidden)| *hidden);
                 if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
                     stack.truncate(position);
                 }
-                if business_block_tag(&name) && !stack.iter().any(|(_, hidden)| *hidden) {
-                    out.push('\n');
+                append_source_newlines(&mut out, tag.as_bytes());
+                if business_block_tag(&name) && !was_hidden {
+                    out.push(' ');
                 }
             } else {
                 let parent_hidden = stack.iter().any(|(_, hidden)| *hidden);
                 let hidden = parent_hidden
-                    || name == "script"
-                    || name == "style"
+                    || business_raw_content_tag(&name)
                     || name == "ix:header"
                     || name == "ix:hidden"
                     || lower.contains(" hidden")
@@ -806,6 +819,10 @@ fn business_visible_text(html: &str) -> Result<String> {
                     || lower.contains("visibility:hidden")
                     || lower.contains("visibility: hidden")
                     || div_style_is_hidden(tag);
+                if business_block_tag(&name) && !hidden {
+                    out.push(' ');
+                }
+                append_source_newlines(&mut out, tag.as_bytes());
                 if !self_closing && !is_html_void_name(name.as_bytes()) {
                     if stack.len() >= MAX_TAG_DEPTH {
                         return Err(Error::Limit("HTML nesting exceeds 128 tags".into()));
@@ -813,20 +830,24 @@ fn business_visible_text(html: &str) -> Result<String> {
                     stack.push((name.clone(), hidden));
                 }
                 if business_block_tag(&name) && !stack.iter().any(|(_, hidden)| *hidden) {
-                    out.push('\n');
+                    out.push(' ');
                 }
-                if name == "script" || name == "style" {
+                if business_raw_content_tag(&name) {
                     let needle = format!("</{name}");
-                    let Some(close) = find_ascii_case_insensitive(
-                        bytes,
-                        needle.as_bytes(),
-                        end.saturating_add(1),
-                    ) else {
+                    let Some(close) =
+                        find_raw_close(bytes, needle.as_bytes(), name.len(), end.saturating_add(1))
+                    else {
                         return Err(Error::NotFound("unterminated hidden HTML block".into()));
                     };
                     let Some(close_end) = find_html_tag_end(bytes, close, 16 * 1024) else {
                         return Err(Error::Limit("HTML tag exceeds 16 KiB".into()));
                     };
+                    append_source_newlines(
+                        &mut out,
+                        bytes
+                            .get(end.saturating_add(1)..close_end.saturating_add(1))
+                            .unwrap_or(&[]),
+                    );
                     cursor = close_end.saturating_add(1);
                     if let Some(position) = stack.iter().rposition(|(open, _)| *open == name) {
                         stack.truncate(position);
@@ -838,22 +859,35 @@ fn business_visible_text(html: &str) -> Result<String> {
             continue;
         }
         let hidden = stack.iter().any(|(_, hidden)| *hidden);
-        if !hidden && bytes.get(cursor).copied() == Some(b'&') {
-            if let Some((decoded, length)) = html_entity(html.get(cursor..).unwrap_or("")) {
+        if !hidden
+            && bytes.get(cursor).copied() == Some(b'&')
+            && let Some((decoded, length)) = html_entity(html.get(cursor..).unwrap_or(""))
+        {
+            if matches!(decoded, '\n' | '\r') {
+                out.push(' ');
+            } else {
                 out.push(decoded);
-                cursor = cursor.saturating_add(length);
-                continue;
             }
+            cursor = cursor.saturating_add(length);
+            continue;
         }
         let Some(character) = html.get(cursor..).and_then(|tail| tail.chars().next()) else {
             break;
         };
-        if !hidden && (!character.is_control() || character == '\n' || character == '\t') {
+        if hidden && character == '\n' {
+            out.push('\n');
+        } else if !hidden && (!character.is_control() || character == '\n' || character == '\t') {
             out.push(character);
         }
         cursor = cursor.saturating_add(character.len_utf8());
     }
     Ok(out)
+}
+
+fn append_source_newlines(output: &mut String, source: &[u8]) {
+    for _ in 0..source.iter().filter(|byte| **byte == b'\n').count() {
+        output.push('\n');
+    }
 }
 
 fn business_block_tag(name: &str) -> bool {
@@ -863,33 +897,44 @@ fn business_block_tag(name: &str) -> bool {
     )
 }
 
+fn business_raw_content_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "script" | "style" | "textarea" | "template" | "iframe" | "noscript" | "title"
+    )
+}
+
 fn normalize_business_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
     let mut line_space = false;
-    let mut pending_newline = false;
-    for character in value.chars() {
-        if character == '\n' || character == '\r' {
-            pending_newline = !out.is_empty();
+    while let Some(character) = chars.next() {
+        if character == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+            line_space = false;
+        } else if character == '\n' {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
             line_space = false;
         } else if character.is_whitespace() {
             line_space = true;
         } else {
-            if pending_newline {
-                while out.ends_with(' ') {
-                    out.pop();
-                }
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                pending_newline = false;
-            } else if line_space && !out.is_empty() && !out.ends_with('\n') {
+            if line_space && !out.is_empty() && !out.ends_with('\n') {
                 out.push(' ');
             }
             out.push(character);
             line_space = false;
         }
     }
-    out.trim().to_string()
+    out.trim_matches(' ').to_string()
 }
 
 fn normalize_heading(value: &str) -> String {
@@ -3648,18 +3693,22 @@ mod amendment_pack_tests {
             html: dash.as_bytes().to_vec(),
             chronology_ambiguous: false,
         });
-        let assembled = EvidencePack::assemble_with_amendments(
-            &registry,
-            deep12_input(original),
-            amendments,
-        );
+        let assembled =
+            EvidencePack::assemble_with_amendments(&registry, deep12_input(original), amendments);
         assert!(assembled.is_ok(), "{assembled:?}");
-        let Some(pack) = assembled.ok() else { return; };
+        let Some(pack) = assembled.ok() else {
+            return;
+        };
         for (reference, _) in bad_amendments {
             assert!(pack.extraction_gaps.iter().any(|gap| {
                 gap == &format!("annual_report_amendment_without_requested_section:{reference}")
             }));
-            assert!(!pack.sections.iter().any(|section| section.source_reference == reference));
+            assert!(
+                !pack
+                    .sections
+                    .iter()
+                    .any(|section| section.source_reference == reference)
+            );
         }
         assert!(pack.sections.iter().any(|section| {
             section.source_reference == "dash-amendment/annual.htm"
@@ -3675,7 +3724,9 @@ mod amendment_pack_tests {
     fn current_deep12_amendment_cannot_rescue_an_unqualified_original() {
         let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
         assert!(registry.is_ok());
-        let Some(registry) = registry.ok() else { return; };
+        let Some(registry) = registry.ok() else {
+            return;
+        };
         let original = b"<h2>Risk Assessment</h2><p>Our executive compensation program uses equity awards and ethics rules to encourage responsible executive behavior.</p>".to_vec();
         let dash = b"<h2>Description of Business</h2><p>We operate local commerce delivery marketplaces and provide delivery and merchant services for restaurants, retailers, and consumers.</p>".to_vec();
         let assembled = EvidencePack::assemble_with_amendments(
@@ -3696,7 +3747,9 @@ mod amendment_pack_tests {
     fn historical_deep12_pack_generation_keeps_pre_gate_behavior() {
         let registry = QuestionRegistry::load(std::path::Path::new("questions.toml"));
         assert!(registry.is_ok());
-        let Some(registry) = registry.ok() else { return; };
+        let Some(registry) = registry.ok() else {
+            return;
+        };
         let original = b"<h2>Risk Assessment</h2><p>Our executive compensation program uses equity awards and ethics rules to encourage responsible executive behavior.</p>".to_vec();
         let mut legacy = deep12_input(original);
         legacy.current_extraction = false;
@@ -5280,7 +5333,7 @@ fn parse_section_location(location: &str) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod quote_location_tests {
-    use super::{EvidencePack, EvidenceSection, quote_location_valid};
+    use super::{EvidencePack, EvidenceSection, extract_business_body, quote_location_valid};
     use std::collections::BTreeMap;
 
     #[test]
@@ -5320,6 +5373,65 @@ mod quote_location_tests {
             "Repeated text.",
             "section:0:21"
         ));
+    }
+
+    #[test]
+    fn raw_business_body_quotes_keep_physical_lines_through_truncation() {
+        let minified = format!(
+            "{}<h2>Item 1. Business</h2><p>Our company sells essential products to customers. Quote target is on this single physical line, followed by additional operating context that exceeds the excerpt cap.</p><h2>Item 1A. Risk Factors</h2>",
+            "\n".repeat(8)
+        );
+        let section = extract_business_body(&minified, 120).unwrap();
+        assert_eq!(section.start_line, 9);
+        assert_eq!(section.end_line, 9);
+        assert!(section.text.contains("Quote target"));
+        let pack = evidence_pack_with_section(section);
+        assert!(quote_location_valid(&pack, "Quote target", "section:0:9"));
+        assert!(!quote_location_valid(&pack, "Quote target", "section:0:10"));
+
+        let multiline = concat!(
+            "<h2>Item 1. Business</h2>\n",
+            "<p>Introductory issuer description.</p>\n",
+            "<p>Multiline quote target is on line three.</p>\n",
+            "<p>Additional operating context follows beyond the excerpt budget with enough prose to force truncation.</p>\n",
+            "<h2>Item 1A. Risk Factors</h2>"
+        );
+        let section = extract_business_body(multiline, 90).unwrap();
+        assert_eq!(section.start_line, 1);
+        assert_eq!(section.end_line, 3);
+        assert!(section.text.contains("Multiline quote target"));
+        let pack = evidence_pack_with_section(section);
+        assert!(quote_location_valid(
+            &pack,
+            "Multiline quote target",
+            "section:0:3"
+        ));
+        assert!(!quote_location_valid(
+            &pack,
+            "Multiline quote target",
+            "section:0:4"
+        ));
+    }
+
+    fn evidence_pack_with_section(section: EvidenceSection) -> EvidencePack {
+        EvidencePack {
+            schema_version: 1,
+            registry_version: "r1".into(),
+            registry_hash: "0".repeat(64),
+            stage: "light".into(),
+            subject_id: "i1".into(),
+            filing_id: "f1".into(),
+            filing_hash: "0".repeat(64),
+            source_refs: Vec::new(),
+            owner_inputs: BTreeMap::new(),
+            scope_filters: vec![1],
+            sections: vec![section],
+            computed_facts: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            extraction_gaps: Vec::new(),
+            questions: Vec::new(),
+            hash: String::new(),
+        }
     }
 }
 
@@ -5384,7 +5496,7 @@ mod business_body_tests {
             "<table><tr><td><a href=\"#item1\">Item 1. Business</a></td></tr><tr><td><a href=\"#item1a\">Item 1A. Risk Factors</a></td></tr></table>\n<h2 id=\"item1\">Items 1 and 2. Business and Properties</h2>\n<p>{OPERATING_DESCRIPTION}</p>\n<h2 id=\"item1a\">Item 1A. Risk Factors</h2>\n<p>Excluded risk discussion follows.</p>"
         );
         let body = extract_business_body(&html, 4_000).unwrap();
-        assert!(body.title.to_ascii_lowercase().contains("item 1"));
+        assert!(body.title.to_ascii_lowercase().contains("business"));
         assert!(body.text.contains("manufacture products"));
         assert_eq!(body.start_line, 2);
         assert_eq!(body.end_line, 3);
@@ -5407,6 +5519,17 @@ mod business_body_tests {
         let html = "<h2>Item 1. Business</h2><p>We design products for customers and operate facilities across three regions.</p><h2>Item 1A. Risk Factors</h2>";
         let body = extract_business_body(html, 1_000);
         assert!(body.is_ok());
+    }
+
+    #[test]
+    fn truncation_keeps_physical_bounds_for_one_line_filings() {
+        let html = format!(
+            "<h2>Item 1. Business</h2><p>{OPERATING_DESCRIPTION}</p><p>{OPERATING_DESCRIPTION}</p><h2>Item 1A. Risk Factors</h2>"
+        );
+        let body = extract_business_body(&html, 180).unwrap();
+        assert!(body.text.len() <= 180);
+        assert_eq!(body.start_line, 1);
+        assert_eq!(body.end_line, 1);
     }
 
     #[test]
