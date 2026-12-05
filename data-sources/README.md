@@ -10,4 +10,4 @@ The Rust generator iterates dates with weekday logic, excludes the versioned clo
 cargo run --locked --offline --example regenerate_xnys_calendar
 ```
 
-The closure table reproduces this exact upstream schedule without Python or another runtime. It does not infer future holidays: any refreshed schedule needs authoritative XNYS calendar data, a reviewed closure-table update, and a new pinned hash. The checksum verifies byte identity; the closure table's provenance is the committed schedule from the named upstream release.
+The closure table reproduces this exact upstream schedule entirely in Rust. It does not infer future holidays: any refreshed schedule needs authoritative XNYS calendar data, a reviewed closure-table update, and a new pinned hash. The checksum verifies byte identity; the closure table's provenance is the committed schedule from the named upstream release.
