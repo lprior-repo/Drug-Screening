@@ -59,7 +59,7 @@ struct Ancestors {
 /// heading markers for visible, standalone SEC filing headings whose markup is
 /// known not to use an `h1`-`h4` element. Existing normal extraction remains
 /// byte-for-byte unchanged when it already supplies the relevant headings.
-pub fn extract_annual_source_sections(
+pub(crate) fn extract_annual_source_sections(
     stage: &str,
     filters: &BTreeSet<u8>,
     html: &str,

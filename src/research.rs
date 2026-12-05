@@ -1038,7 +1038,882 @@ fn div_style_is_hidden(tag: &str) -> bool {
 }
 
 fn filter6_structural_terms(terms: &[&str]) -> bool {
-    terms.contains(&"employee") && terms.contains(&"development")
+    (terms.contains(&"employee") && terms.contains(&"development"))
+        || terms.contains(&"__filter6_proxy_scope__")
+}
+
+const FILTER6_PROXY_STRUCTURAL_MARKER: &str = "__filter6_proxy_scope__";
+
+const FILTER6_PROXY_TERMS: &[&str] = &[
+    FILTER6_PROXY_STRUCTURAL_MARKER,
+    "human capital",
+    "human resources",
+    "people and culture",
+    "employee engagement",
+    "employee relations",
+    "labor relations",
+    "workforce",
+    "talent management",
+    "talent development",
+    "management succession",
+    "executive succession",
+    "leadership succession",
+    "succession planning",
+    "leadership development",
+    "management depth",
+    "executive compensation",
+    "compensation discussion and analysis",
+    "long-term incentives",
+    "performance goals",
+    "equity awards",
+    "research and development",
+    "r&d",
+    "product development",
+    "new products",
+    "innovation",
+    "internal control",
+    "internal audit",
+    "financial reporting",
+    "financial statements",
+    "accounting policies",
+    "accounting practices",
+    "audit committee",
+    "business conduct",
+    "code of ethics",
+    "restatement",
+    "risk management",
+    "risk oversight",
+];
+
+/// Proxy evidence for Filter 6 must answer one of the registered management,
+/// workforce, innovation, or financial-integrity questions. The ordinary
+/// deep filter term list includes generic words such as "management" that
+/// pull unrelated compensation, ownership, and proposal sections.
+fn extract_proxy_filter6_sections(html: &str, max_bytes: usize) -> Result<Vec<EvidenceSection>> {
+    if max_bytes == 0 || max_bytes > MAX_EXCERPT_BYTES {
+        return Err(Error::Limit("source or excerpt size outside bounds".into()));
+    }
+    let candidates = match extract_html_sections(html, FILTER6_PROXY_TERMS, MAX_EXCERPT_BYTES) {
+        Ok(sections) => sections,
+        Err(Error::NotFound(_)) => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let mut total_bytes = 0usize;
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (line, end_line, paragraph) in
+        proxy_filter6_join_continuations(proxy_filter6_paragraphs(html))
+    {
+        let relevant = proxy_filter6_relevant_sentences(&paragraph);
+        if relevant.is_empty() {
+            continue;
+        }
+        let canonical = relevant.join(" ").to_ascii_lowercase();
+        let text = format!("# Proxy statement paragraph\n{}\n", relevant.join(" "));
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if text.len() > remaining {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(text.len());
+        selected.push(EvidenceSection {
+            title: "Proxy statement paragraph".into(),
+            // These section bounds address the excerpt's own heading/body
+            // lines. Keep the evidence sentence on start_line + 1 so quote
+            // locations remain verifiable after inserting the neutral title.
+            start_line: line.saturating_sub(1).max(1),
+            end_line: end_line.max(line.saturating_sub(1).max(1) + 1),
+            source: "annual_report".into(),
+            source_reference: String::new(),
+            text,
+        });
+    }
+    for mut section in candidates {
+        let body = section.text.lines().skip(1).collect::<Vec<_>>().join(" ");
+        let relevant = proxy_filter6_relevant_sentences(&body);
+        if relevant.is_empty() {
+            continue;
+        }
+        let canonical = relevant.join(" ").to_ascii_lowercase();
+        section.text = format!("# {}\n{}\n", section.title, relevant.join(" "));
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        if remaining == 0 {
+            break;
+        }
+        if section.text.len() > remaining {
+            let mut end = remaining.min(section.text.len());
+            while end > 0 && !section.text.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            if let Some(line_end) = section.text.get(..end).and_then(|text| text.rfind('\n')) {
+                end = line_end;
+            }
+            section.text.truncate(end);
+            let line_count = section.text.lines().count();
+            section.end_line = section
+                .start_line
+                .saturating_add(line_count.saturating_sub(1));
+            let body = section.text.lines().skip(1).collect::<Vec<_>>().join(" ");
+            if proxy_filter6_relevant_sentences(&body).is_empty() {
+                break;
+            }
+        }
+        total_bytes = total_bytes.saturating_add(section.text.len());
+        selected.push(section);
+        if total_bytes == max_bytes {
+            break;
+        }
+    }
+    if selected.is_empty() {
+        return Err(Error::NotFound(
+            "no substantive registered Filter 6 proxy sections were extracted".into(),
+        ));
+    }
+    Ok(selected)
+}
+
+/// Select only the sentence that carries a registered Filter 6 fact. Paragraph
+/// extraction keeps the filing location; this gate rejects headings, pointers,
+/// generic aspirations, and boilerplate role descriptions.
+fn proxy_filter6_relevant_sentences(body: &str) -> Vec<String> {
+    proxy_filter6_sentence_spans(body)
+        .into_iter()
+        .map(str::trim)
+        .filter(|sentence| proxy_filter6_sentence_is_relevant(sentence))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn proxy_filter6_sentence_spans(body: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (index, ch) in body.char_indices() {
+        let next = index.saturating_add(ch.len_utf8());
+        let boundary = match ch {
+            '?' | '!' | ';' | '\n' => true,
+            '.' => {
+                let before = body
+                    .get(..index)
+                    .and_then(|prefix| prefix.chars().next_back());
+                let after = body.get(next..).and_then(|suffix| suffix.chars().next());
+                let decimal = before.is_some_and(|c| c.is_ascii_digit())
+                    && after.is_some_and(|c| c.is_ascii_digit());
+                let abbreviation = body.get(..index).is_some_and(|prefix| {
+                    let word = prefix
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    matches!(
+                        word.as_str(),
+                        "mr" | "mrs"
+                            | "ms"
+                            | "dr"
+                            | "prof"
+                            | "inc"
+                            | "co"
+                            | "corp"
+                            | "ltd"
+                            | "vs"
+                            | "etc"
+                    ) || word.len() == 1 && word.chars().all(|c| c.is_ascii_alphabetic())
+                });
+                !decimal && !abbreviation && after.is_none_or(char::is_whitespace)
+            }
+            _ => false,
+        };
+        if boundary {
+            if let Some(span) = body.get(start..next) {
+                if !span.trim().is_empty() {
+                    spans.push(span);
+                }
+            }
+            start = next;
+        }
+    }
+    if start < body.len() {
+        if let Some(span) = body.get(start..) {
+            if !span.trim().is_empty() {
+                spans.push(span);
+            }
+        }
+    }
+    spans
+}
+
+fn proxy_filter6_join_continuations(
+    blocks: Vec<(usize, usize, String)>,
+) -> Vec<(usize, usize, String)> {
+    let mut joined: Vec<(usize, usize, String)> = Vec::new();
+    for (start, end, text) in blocks {
+        let continuation = joined
+            .last()
+            .is_some_and(|(prev_start, prev_end, previous)| {
+                start <= prev_end.saturating_add(1)
+                    && (proxy_filter6_incomplete_tail(previous)
+                        || previous.trim_end().ends_with('.')
+                            && previous
+                                .trim_end()
+                                .chars()
+                                .rev()
+                                .nth(1)
+                                .is_some_and(|ch| ch.is_ascii_digit())
+                            && text
+                                .trim_start()
+                                .chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_ascii_digit()))
+                    && start >= *prev_start
+            });
+        if continuation {
+            if let Some((_, old_end, previous)) = joined.last_mut() {
+                previous.push(' ');
+                previous.push_str(&text);
+                *old_end = end;
+            }
+        } else {
+            joined.push((start, end, text));
+        }
+    }
+    joined
+}
+
+fn proxy_filter6_incomplete_tail(text: &str) -> bool {
+    let trimmed = text.trim_end().to_ascii_lowercase();
+    let token = trimmed
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    matches!(
+        token,
+        "a" | "an"
+            | "and"
+            | "as"
+            | "at"
+            | "by"
+            | "for"
+            | "from"
+            | "in"
+            | "into"
+            | "of"
+            | "on"
+            | "or"
+            | "the"
+            | "to"
+            | "with"
+    )
+}
+
+fn proxy_filter6_sentence_is_relevant(sentence: &str) -> bool {
+    let lower = sentence.to_ascii_lowercase();
+    let words = lower.split_whitespace().count();
+    if words < 9
+        || proxy_filter6_incomplete_tail(sentence)
+        || lower.contains("see our")
+        || lower.contains("refer to")
+        || lower.contains("sustainability report")
+        || lower.contains("website")
+        || lower.contains("tenant")
+        || lower.contains("shareholder proposal")
+        || lower.contains("ratification")
+        || lower.contains("say-on-pay")
+        || lower.contains("director nominee")
+        || lower.contains("nominee")
+        || lower.contains("director skills")
+        || (lower.contains("director") && lower.contains("expertise"))
+        || lower.contains("annual meeting agenda")
+        || lower.contains("pay ratio")
+        || lower.contains("median employee")
+    {
+        return false;
+    }
+    let action = contains_any(
+        &lower,
+        &[
+            "reviews",
+            "reviewed",
+            "discusses",
+            "discussed",
+            "assesses",
+            "assessed",
+            "evaluates",
+            "evaluated",
+            "tests",
+            "tested",
+            "monitors",
+            "monitored",
+            "plans",
+            "planned",
+            "conducts",
+            "conducted",
+            "develops",
+            "developed",
+            "identifies",
+            "identified",
+            "reports",
+            "reported",
+            "launched",
+            "launches",
+            "trains",
+            "trained",
+            "measures",
+            "measured",
+            "analyzes",
+            "analyzed",
+            "implements",
+            "implemented",
+            "annual",
+            "periodic",
+            "tied to",
+            "conditioned on",
+            "determined by",
+            "linked to",
+            "grants",
+            "granted",
+            "sets",
+            "set",
+            "establishes",
+            "established",
+            "reduced",
+            "reduction",
+            "increased",
+            "increase",
+        ],
+    );
+    let people = contains_any(
+        &lower,
+        &[
+            "employee",
+            "workforce",
+            "human capital",
+            "labor relations",
+            "collective bargaining",
+            "talent development",
+        ],
+    ) && contains_any(
+        &lower,
+        &[
+            "training",
+            "retention",
+            "turnover",
+            "hiring",
+            "recruit",
+            "safety",
+            "survey",
+            "bargaining",
+            "labor relations",
+            "development program",
+            "pay equity",
+            "metric",
+            "measure",
+            "succession",
+        ],
+    ) && action;
+    let executive_succession = contains_any(
+        &lower,
+        &[
+            "ceo",
+            "chief executive",
+            "executive",
+            "senior management",
+            "senior leadership",
+            "key management",
+        ],
+    ) && contains_any(
+        &lower,
+        &[
+            "succession",
+            "successor",
+            "leadership development",
+            "talent development",
+        ],
+    ) && (action
+        || contains_any(&lower, &["succession plan", "succession process"]));
+    let control_process = contains_any(
+        &lower,
+        &[
+            "internal control",
+            "internal audit",
+            "internal control report",
+            "financial reporting",
+            "non-gaap",
+        ],
+    ) && contains_any(
+        &lower,
+        &[
+            "assessment",
+            "testing",
+            "test",
+            "audit plan",
+            "audit reports",
+            "deficienc",
+            "weakness",
+            "remediation",
+            "integrity of",
+            "monitors",
+            "monitoring",
+            "resource allocation",
+            "control design",
+        ],
+    ) && (action || lower.contains("annual internal audit plan"));
+    let innovation = contains_any(
+        &lower,
+        &[
+            "research and development",
+            "r&d",
+            "new product",
+            "product development",
+            "innovation",
+        ],
+    ) && contains_any(
+        &lower,
+        &[
+            "launched",
+            "launches",
+            "developed",
+            "develops",
+            "commercialized",
+            "commercialize",
+            "pipeline",
+            "investment",
+        ],
+    ) && action;
+    let executive_incentives = lower.contains("executive")
+        && contains_any(
+            &lower,
+            &["performance", "incentive", "compensation", "award", "rsu"],
+        )
+        && contains_any(
+            &lower,
+            &[
+                "goal",
+                "metric",
+                "target",
+                "payout",
+                "vesting",
+                "earned",
+                "performance period",
+            ],
+        )
+        && action;
+    let cost_accounting = contains_any(
+        &lower,
+        &[
+            "cost analysis",
+            "cost accounting",
+            "cost allocation",
+            "cost structure",
+            "profitability analysis",
+        ],
+    ) && action;
+    let ethics_process = contains_any(
+        &lower,
+        &[
+            "code of ethics",
+            "code of conduct",
+            "ethics hotline",
+            "business conduct",
+        ],
+    ) && contains_any(
+        &lower,
+        &[
+            "reported",
+            "investigated",
+            "complaint",
+            "disciplinary",
+            "certification",
+            "training",
+            "violation",
+        ],
+    ) && action;
+    people
+        || executive_succession
+        || control_process
+        || innovation
+        || executive_incentives
+        || cost_accounting
+        || ethics_process
+}
+
+/// Extract visible paragraph-like blocks without treating navigation links,
+/// scripts, styles, or comments as prose. The source line is retained for audit.
+fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
+    if html.len() > 32 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let bytes = html.as_bytes();
+    let mut cursor = 0usize;
+    let mut active: Option<(String, usize, String)> = None;
+    let mut suppressed = 0usize;
+    let mut hidden_tags: Vec<String> = Vec::new();
+    let mut anchor_skip = 0usize;
+    let mut out = Vec::new();
+    let line_starts = std::iter::once(0usize)
+        .chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
+        )
+        .collect::<Vec<_>>();
+    while cursor < bytes.len() {
+        if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
+            let Some(end) = html_comment_end(bytes, cursor) else {
+                break;
+            };
+            cursor = end;
+            continue;
+        }
+        if bytes.get(cursor).copied() == Some(b'<') {
+            let Some(end) = find_html_tag_end(bytes, cursor, 16_384) else {
+                break;
+            };
+            let Some(tag) = html.get(cursor..=end) else {
+                break;
+            };
+            let lower = tag.to_ascii_lowercase();
+            let closing = lower.starts_with("</");
+            let is_hidden = !closing
+                && (html_tag_is(&lower, "script", false)
+                    || html_tag_is(&lower, "style", false)
+                    || html_tag_is(&lower, "ix:hidden", false)
+                    || div_style_is_hidden(&lower)
+                    || lower.contains(" hidden")
+                    || lower.contains("aria-hidden=\"true\""));
+            if is_hidden {
+                let name = lower
+                    .trim_start_matches('<')
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                hidden_tags.push(name);
+            }
+            if closing {
+                let name = lower
+                    .trim_start_matches("</")
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
+                    .next()
+                    .unwrap_or("");
+                if hidden_tags.last().is_some_and(|hidden| hidden == name) {
+                    hidden_tags.pop();
+                }
+            }
+            if html_tag_is(&lower, "a", false) && lower.contains("href") && lower.contains('#') {
+                suppressed += 1;
+                anchor_skip += 1;
+            }
+            if html_tag_is(&lower, "a", true) && anchor_skip > 0 {
+                anchor_skip -= 1;
+                suppressed = suppressed.saturating_sub(1);
+            }
+            let block_tag = if html_tag_is_self_closing(&lower) {
+                None
+            } else {
+                ["p", "li", "td", "div"]
+                    .iter()
+                    .find(|name| html_tag_is(&lower, name, closing))
+            };
+            if let Some(name) = block_tag {
+                let nested_div = !closing && *name == "div" && div_has_nested_block(html, end + 1);
+                if !closing
+                    && !nested_div
+                    && (active.is_none() || *name != "div")
+                    && hidden_tags.is_empty()
+                    && suppressed == 0
+                {
+                    active = Some(((*name).to_string(), cursor, String::new()));
+                } else if closing && active.as_ref().is_some_and(|(tag, _, _)| tag == *name) {
+                    if let Some((_, start, text)) = active.take() {
+                        let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !clean.is_empty() {
+                            let line_at = |offset: usize| {
+                                line_starts.partition_point(|line_start| *line_start <= offset)
+                            };
+                            out.push((line_at(start), line_at(cursor), clean));
+                        }
+                    }
+                }
+            }
+            cursor = end + 1;
+            continue;
+        }
+        let next = bytes[cursor..]
+            .iter()
+            .position(|byte| *byte == b'<')
+            .map(|n| cursor + n)
+            .unwrap_or(bytes.len());
+        if hidden_tags.is_empty()
+            && suppressed == 0
+            && let Some((_, _, text)) = active.as_mut()
+        {
+            let raw = html.get(cursor..next).unwrap_or("");
+            let mut index = 0usize;
+            while index < raw.len() {
+                if raw.as_bytes().get(index) == Some(&b'&')
+                    && let Some((ch, size)) = html_entity(&raw[index..])
+                {
+                    text.push(ch);
+                    index += size;
+                } else if let Some(ch) = raw[index..].chars().next() {
+                    text.push(ch);
+                    index += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        cursor = next;
+    }
+    out
+}
+
+fn div_has_nested_block(html: &str, mut cursor: usize) -> bool {
+    let bytes = html.as_bytes();
+    let mut depth = 1usize;
+    while cursor < bytes.len() {
+        let Some(relative) = bytes[cursor..].iter().position(|byte| *byte == b'<') else {
+            return false;
+        };
+        cursor += relative;
+        let Some(end) = find_html_tag_end(bytes, cursor, 16_384) else {
+            return false;
+        };
+        let tag = html.get(cursor..=end).unwrap_or("").to_ascii_lowercase();
+        if html_tag_is(&tag, "p", false)
+            || html_tag_is(&tag, "li", false)
+            || html_tag_is(&tag, "td", false)
+        {
+            return true;
+        }
+        if html_tag_is(&tag, "div", false) {
+            depth = depth.saturating_add(1);
+        }
+        if html_tag_is(&tag, "div", true) {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return false;
+            }
+        }
+        cursor = end + 1;
+    }
+    false
+}
+
+fn proxy_filter6_topic(title: &str) -> Option<&'static str> {
+    let lower = title.to_ascii_lowercase();
+    let excluded = [
+        "employee stock",
+        "director compensation",
+        "non-employee director",
+        "security ownership",
+        "ratification",
+        "independent registered public accounting firm",
+        "accounting firm fees",
+        "stock ownership",
+        "shareholder proposal",
+        "management proposal",
+    ];
+    if excluded.iter().any(|term| lower.contains(term)) {
+        return None;
+    }
+    if lower.contains("board refreshment")
+        && !contains_any(
+            &lower,
+            &[
+                "ceo succession",
+                "executive succession",
+                "management succession",
+            ],
+        )
+    {
+        return None;
+    }
+    if [
+        "research and development",
+        "r&d",
+        "product development",
+        "new products",
+        "innovation",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        return Some("innovation");
+    }
+    if [
+        "human capital",
+        "human resources",
+        "people and culture",
+        "employee engagement",
+        "employee relations",
+        "labor relations",
+        "workforce",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        return Some("people");
+    }
+    if lower.contains("succession")
+        && [
+            "ceo",
+            "executive",
+            "senior",
+            "leadership",
+            "management",
+            "talent",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+    {
+        return Some("leadership");
+    }
+    if [
+        "internal control",
+        "internal audit",
+        "financial reporting",
+        "financial statements",
+        "accounting policies",
+        "accounting practices",
+        "code of ethics",
+        "business conduct",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        return Some("controls");
+    }
+    // Audit or risk oversight sections are only candidates when their body
+    // supplies the concrete internal-control evidence below.
+    if lower.contains("audit committee")
+        || lower.contains("risk management")
+        || lower.contains("risk oversight")
+    {
+        return Some("controls");
+    }
+    // Unadorned succession headings are accepted only if their body identifies
+    // the senior or executive succession process, rather than board refreshment.
+    if lower.contains("succession planning") {
+        return Some("leadership");
+    }
+    None
+}
+
+fn proxy_filter6_section_is_relevant(title: &str, text: &str) -> bool {
+    let Some(topic) = proxy_filter6_topic(title) else {
+        return false;
+    };
+    let body = text.lines().skip(1).collect::<Vec<_>>().join(" ");
+    let words = body.split_whitespace().count();
+    let alphabetic = body.chars().filter(|ch| ch.is_alphabetic()).count();
+    if words < 30 || alphabetic < 120 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    match topic {
+        "innovation" => {
+            contains_any(&lower, &["product", "research", "innovation", "r&d"])
+                && contains_any(
+                    &lower,
+                    &[
+                        "develop",
+                        "commercial",
+                        "pipeline",
+                        "investment",
+                        "spending",
+                        "new product",
+                        "research",
+                    ],
+                )
+        }
+        "people" => sentence_contains_groups(
+            &lower,
+            &[
+                "employee",
+                "workforce",
+                "associate",
+                "labor",
+                "colleague",
+                "team member",
+            ],
+            &[
+                "retention",
+                "turnover",
+                "recruit",
+                "hiring",
+                "training",
+                "safety",
+                "labor relations",
+                "collective bargaining",
+                "union",
+                "engagement survey",
+                "engagement results",
+                "engagement score",
+                "engagement program",
+                "career development",
+                "pay equity",
+                "workforce metric",
+            ],
+        ),
+        "leadership" => sentence_contains_groups(
+            &lower,
+            &["ceo", "executive", "senior leadership", "senior management"],
+            &[
+                "succession",
+                "successor",
+                "candidate",
+                "transition",
+                "leadership development",
+            ],
+        ),
+        "controls" => {
+            let specific_control_process = [
+                "annual internal control assessment",
+                "periodic internal audit reports",
+                "annual internal audit plan",
+                "internal control deficiencies",
+                "material weaknesses",
+                "restatement of financial statements",
+                "corrective action for control",
+            ]
+            .iter()
+            .any(|term| lower.contains(term))
+                || (lower.contains("non-gaap")
+                    && lower.contains("integrity")
+                    && contains_any(&lower, &["internal control", "financial statements"]));
+            let code_enforcement = contains_any(&lower, &["code of ethics", "business conduct"])
+                && contains_any(
+                    &lower,
+                    &[
+                        "ethics hotline",
+                        "reporting violations",
+                        "investigations of alleged",
+                        "employee complaints",
+                    ],
+                );
+            specific_control_process || code_enforcement
+        }
+        _ => false,
+    }
+}
+
+fn contains_any(text: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| text.contains(term))
+}
+
+fn sentence_contains_groups(text: &str, first: &[&str], second: &[&str]) -> bool {
+    text.split(['.', ';', '\n'])
+        .any(|sentence| contains_any(sentence, first) && contains_any(sentence, second))
 }
 
 fn html_entity(entity: &str) -> Option<(char, usize)> {
@@ -1084,7 +1959,7 @@ fn html_entity(entity: &str) -> Option<(char, usize)> {
     Some((decoded, prefix_len.saturating_add(end).saturating_add(1)))
 }
 
-fn html_tag_is(tag: &str, name: &str, closing: bool) -> bool {
+pub(crate) fn html_tag_is(tag: &str, name: &str, closing: bool) -> bool {
     let prefix = if closing { "</" } else { "<" };
     let Some(rest) = tag.strip_prefix(prefix) else {
         return false;
@@ -1116,7 +1991,7 @@ fn html_tag_name_is_at(bytes: &[u8], start: usize, name: &[u8]) -> bool {
             .is_some_and(|next| next.is_ascii_whitespace() || matches!(*next, b'/' | b'>'))
 }
 
-fn find_html_tag_end(bytes: &[u8], start: usize, max_bytes: usize) -> Option<usize> {
+pub(crate) fn find_html_tag_end(bytes: &[u8], start: usize, max_bytes: usize) -> Option<usize> {
     let limit = start.checked_add(max_bytes)?.min(bytes.len());
     let mut quote = None;
     let mut cursor = start;
@@ -1171,7 +2046,7 @@ fn find_html_tag(html: &str, name: &str, closing: bool) -> Option<usize> {
     None
 }
 
-fn tag_has_bold_weight(tag: &str) -> bool {
+pub(crate) fn tag_has_bold_weight(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     let Some(weight) = lower.find("font-weight") else {
         return false;
@@ -1327,7 +2202,7 @@ fn nested_bold_inline_title(content: &str) -> Option<String> {
     (!title.trim().is_empty()).then_some(title)
 }
 
-fn matching_html_close(html: &str, name: &str) -> Option<usize> {
+pub(crate) fn matching_html_close(html: &str, name: &str) -> Option<usize> {
     let mut depth = 1usize;
     let mut offset = 0usize;
     while let Some(relative_start) = html.get(offset..)?.find('<') {
@@ -1354,6 +2229,9 @@ fn matching_html_close(html: &str, name: &str) -> Option<usize> {
 }
 
 fn structural_title_is_relevant(title: &str, terms: &[&str]) -> bool {
+    if terms.contains(&FILTER6_PROXY_STRUCTURAL_MARKER) {
+        return proxy_filter6_topic(title).is_some();
+    }
     let lower = title.to_ascii_lowercase();
     let proposal_or_compensation = [
         "benefit",
@@ -1414,7 +2292,11 @@ fn bold_block_candidate(html: &str, start: usize, end: usize, block: &str, terms
     ]
     .iter()
     .any(|topic| near_lower.contains(topic));
-    if !has_people_topic {
+    let has_requested_topic = terms
+        .iter()
+        .filter(|term| **term != FILTER6_PROXY_STRUCTURAL_MARKER)
+        .any(|term| near_lower.contains(&term.to_ascii_lowercase()));
+    if !has_people_topic && !has_requested_topic {
         return false;
     }
     structural_block_title(html, start, end, block)
@@ -1504,11 +2386,15 @@ fn structural_block_heading(
             });
         word_count >= 20 && alpha_count >= 80 && !dot_leader_page
     });
-    let alignment_terms = ["employee", "development", "succession"];
     let visible_body_lower = visible_body.to_ascii_lowercase();
-    let body_aligned = alignment_terms
-        .iter()
-        .any(|term| visible_body_lower.contains(term));
+    let body_aligned = if terms.contains(&FILTER6_PROXY_STRUCTURAL_MARKER) {
+        let excerpt = format!("# {title}\n{visible_body}");
+        proxy_filter6_section_is_relevant(&title, &excerpt)
+    } else {
+        ["employee", "development", "succession"]
+            .iter()
+            .any(|term| visible_body_lower.contains(term))
+    };
     if words < 40 || !has_prose_line || !body_aligned {
         return None;
     }
@@ -1518,7 +2404,7 @@ fn structural_block_heading(
     body_close_abs.checked_add(closing_end)?.checked_add(1)
 }
 
-fn contains_html_tag(html: &str, name: &str) -> bool {
+pub(crate) fn contains_html_tag(html: &str, name: &str) -> bool {
     let mut offset = 0usize;
     while let Some(relative_start) = html.get(offset..).and_then(|tail| tail.find('<')) {
         let start = offset.saturating_add(relative_start);
@@ -1543,7 +2429,7 @@ fn contains_html_tag(html: &str, name: &str) -> bool {
     false
 }
 
-fn plain_html_text(html: &str) -> String {
+pub(crate) fn plain_html_text(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len().min(MAX_STRUCTURAL_HEADING_LOOKAHEAD));
     let mut index = 0usize;
@@ -1634,6 +2520,269 @@ mod structural_heading_tests {
             &["employee"]
         ));
         assert!(structural_block_heading(&html, start, end, "div", &["employee"]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod filter6_proxy_extraction_tests {
+    use super::{
+        EvidencePack, MAX_EXCERPT_BYTES, extract_proxy_filter6_sections,
+        proxy_filter6_relevant_sentences, quote_location_valid, source_excerpt_budget,
+    };
+    use std::collections::BTreeMap;
+
+    fn body(words: &str) -> String {
+        let repeated = words.repeat(8);
+        repeated
+    }
+
+    #[test]
+    fn extracts_substantive_people_succession_and_control_sections() {
+        let html = format!(
+            "<h2>Human Capital Matters</h2><p>{}</p><h2>CEO and Senior Leadership Succession Planning</h2><p>{}</p><h2>Risk Management and Internal Controls</h2><p>{}</p>",
+            body(
+                "Our workforce engagement and retention strategy develops employees through training and opportunities. "
+            ),
+            body(
+                "The board reviews CEO and senior executive succession plans and develops internal candidates to support leadership transition. "
+            ),
+            body(
+                "The audit committee reviews the annual internal control assessment, periodic internal audit reports, and the annual internal audit plan for financial reporting. "
+            ),
+        );
+        let sections = extract_proxy_filter6_sections(&html, 8_192).unwrap_or_default();
+        assert_eq!(sections.len(), 3);
+        let text = sections
+            .iter()
+            .map(|section| section.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("workforce engagement and retention"));
+        assert!(text.contains("senior executive succession plans"));
+        assert!(text.contains("annual internal control assessment"));
+        assert!(
+            sections
+                .iter()
+                .all(|section| section.text.lines().count() > 1)
+        );
+    }
+
+    #[test]
+    fn rejects_compensation_ratification_sales_toc_and_heading_only() {
+        let html = format!(
+            "<h1>Table of Contents</h1><h2>Human Capital Management</h2>...... 40\n<h1>Part I</h1><h2>Human Capital Management and Compensation Committee</h2><p>{}</p><h2>Ratification of Independent Registered Public Accounting Firm</h2><p>{}</p><h2>Organic Sales Growth</h2><p>{}</p><h2>Leadership Succession Planning</h2>",
+            body(
+                "The committee reviews compensation arrangements for named executive officers and makes recommendations on incentive awards. "
+            ),
+            body(
+                "The board recommends ratification of the appointment of the independent registered public accounting firm for the coming year. "
+            ),
+            body(
+                "Organic sales grew in the current year as customers purchased more products across multiple markets and channels. "
+            ),
+        );
+        assert!(extract_proxy_filter6_sections(&html, 8_192).is_err());
+    }
+
+    #[test]
+    fn rejects_generic_risk_heading_without_internal_control_content() {
+        let html = format!(
+            "<h2>Risk Management</h2><p>{}</p>",
+            body(
+                "The board regularly reviews market conditions, business strategy and enterprise risks with senior management. "
+            ),
+        );
+        assert!(extract_proxy_filter6_sections(&html, 8_192).is_err());
+    }
+
+    #[test]
+    fn rejects_board_refreshment_and_aspirational_people_culture() {
+        let board_only = format!(
+            "<h2>Board Refreshment and Succession Planning</h2><p>{}</p>",
+            body(
+                "The committee evaluates current and future board needs, identifies director candidates, and recommends nominees to the board. Senior management may refer candidates for board service, but the section describes director succession rather than executive succession. "
+            ),
+        );
+        assert!(extract_proxy_filter6_sections(&board_only, 8_192).is_err());
+
+        let aspirational = "<h2>People and Culture</h2><p>As a global company, our success is rooted in a work culture that values broad perspectives, respect for others and strong engagement across the company. We are an equal opportunity employer and believe employees are encouraged to leverage their collective talents.</p>";
+        assert!(extract_proxy_filter6_sections(aspirational, 8_192).is_err());
+    }
+
+    #[test]
+    fn accepts_company_specific_non_gaap_control_monitoring() {
+        let html = "<h2>The Audit Committee is responsible for, among other things</h2><p>The committee monitors the integrity of Akamai’s consolidated financial statements, including use of non-GAAP measures and metrics. It oversees the company’s system of internal controls and internal audit function, which reports directly to the committee, and evaluates qualifications, independence and performance.</p>";
+        let sections = extract_proxy_filter6_sections(html, 8_192).unwrap_or_default();
+        assert_eq!(sections.len(), 1);
+    }
+
+    #[test]
+    fn retrieves_product_and_executive_incentive_practices_but_not_pay_boilerplate() {
+        let relevant = concat!(
+            "<p>The company launched a new financial product and invested in research and development to expand the commercial pipeline.</p>",
+            "<p>The committee granted named executives performance awards tied to annual revenue and cash-flow targets.</p>"
+        );
+        let sections = extract_proxy_filter6_sections(relevant, 4_096).unwrap_or_default();
+        assert_eq!(sections.len(), 2);
+        let generic = "<p>The committee reviews executive compensation and considers market data when setting salaries and benefits.</p>";
+        assert!(extract_proxy_filter6_sections(generic, 4_096).is_err());
+    }
+
+    #[test]
+    fn preserves_decimals_and_rejects_unfinished_sentence_fragments() {
+        let source = "The committee reduced the maximum performance award payout factor from 3.0x to 2.5x of target for named executive officers.";
+        let sections =
+            extract_proxy_filter6_sections(&format!("<p>{source}</p>"), 4_096).unwrap_or_default();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].text.contains("3.0x to 2.5x of target"));
+        assert!(
+            proxy_filter6_relevant_sentences(
+                "The committee chose these as measures for the 2023 PSUs in"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn retrieves_scoped_visible_paragraphs_without_a_topic_heading() {
+        let html = concat!(
+            "<html><body><a href='#succession'>CEO succession</a>",
+            "<p>The committee conducts an annual review of CEO and senior executive succession, identifies internal successors, and evaluates leadership development plans.</p>",
+            "<p>The report describes the annual internal audit plan, periodic audit reports, and the company's internal control assessment for financial reporting.</p>",
+            "<p>For more information, see our Sustainability Report for human capital details.</p>",
+            "</body></html>"
+        );
+        let sections = extract_proxy_filter6_sections(html, 4_096).unwrap_or_default();
+        assert_eq!(sections.len(), 2);
+        assert!(
+            sections
+                .iter()
+                .all(|section| section.start_line > 0 && section.end_line >= section.start_line)
+        );
+        assert!(
+            !sections
+                .iter()
+                .any(|section| section.text.contains("Sustainability Report"))
+        );
+        let paragraph = sections
+            .iter()
+            .find(|section| section.title == "Proxy statement paragraph")
+            .expect("substantive paragraph was recovered");
+        let quote = "The committee conducts an annual review of CEO and senior executive succession, identifies internal successors, and evaluates leadership development plans.";
+        assert!(paragraph.text.contains(quote));
+        assert_eq!(paragraph.end_line, paragraph.start_line + 1);
+        let pack = EvidencePack {
+            schema_version: 1,
+            registry_version: "r1".into(),
+            registry_hash: "0".repeat(64),
+            stage: "deep".into(),
+            subject_id: "issuer".into(),
+            filing_id: "accession".into(),
+            filing_hash: "0".repeat(64),
+            source_refs: Vec::new(),
+            owner_inputs: BTreeMap::new(),
+            scope_filters: vec![6],
+            sections: vec![paragraph.clone()],
+            computed_facts: BTreeMap::new(),
+            raised_flags: Vec::new(),
+            extraction_gaps: Vec::new(),
+            questions: Vec::new(),
+            hash: String::new(),
+        };
+        assert!(quote_location_valid(
+            &pack,
+            quote,
+            &format!("section:0:{}", paragraph.start_line + 1)
+        ));
+        assert!(!quote_location_valid(
+            &pack,
+            quote,
+            &format!("section:0:{}", paragraph.start_line)
+        ));
+    }
+
+    #[test]
+    fn retains_substantive_talent_development_heading_and_rejects_director_only() {
+        let valid = "<h2>Talent Development</h2><p>The committee reviews CEO succession and management development with the chief human resources officer at each meeting, and evaluates successor candidates for executive roles.</p>";
+        assert!(
+            !extract_proxy_filter6_sections(valid, 4_096)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        let director_only = "<h2>Board Refreshment and Succession Planning</h2><p>The committee reviews director succession, evaluates board candidates and recommends nominees to the board. Senior management may refer candidates for board service.</p>";
+        assert!(extract_proxy_filter6_sections(director_only, 4_096).is_err());
+    }
+
+    #[test]
+    fn ignores_hidden_content_and_pay_ratio_calculations() {
+        let html = concat!(
+            "<div style='display:none'><p>The audit committee conducts an annual internal control assessment and periodic internal audit testing.</p></div>",
+            "<ix:hidden><p>The board reviews CEO and senior executive succession planning each year.</p></ix:hidden>",
+            "<p>We calculate the median employee's annual compensation and compare it with the CEO pay ratio.</p>",
+            "<p>Nominees should have expertise in overseeing senior executive succession and research and development.</p>",
+            "<p>Our tenants developed innovative products and invested in research pipelines.</p>"
+        );
+        assert!(extract_proxy_filter6_sections(html, 4_096).is_err());
+    }
+
+    #[test]
+    fn self_closing_table_cells_do_not_swallow_later_evidence_blocks() {
+        let html = concat!(
+            "<table><tr><td>Page number</td><td colspan='3' style='padding:0 1pt'/></tr></table>",
+            "<div style='margin-bottom:2pt'><span>The Nominating and Governance Committee is responsible for succession planning for senior management, including the Chief Executive Officer;</span></div>"
+        );
+        let sections = extract_proxy_filter6_sections(html, 4_096).unwrap_or_default();
+        assert_eq!(sections.len(), 1);
+        assert!(
+            sections[0]
+                .text
+                .contains("succession planning for senior management")
+        );
+    }
+
+    #[test]
+    fn rejects_boilerplate_audit_committee_report_but_keeps_specific_control_program() {
+        let boilerplate = format!(
+            "<h2>Report of the Audit Committee</h2><p>{}</p>",
+            body(
+                "The audit committee reviewed the financial statements with management and the independent registered public accounting firm. The auditor reports on effectiveness of internal control over financial reporting. "
+            ),
+        );
+        assert!(extract_proxy_filter6_sections(&boilerplate, 8_192).is_err());
+
+        let specific = format!(
+            "<h2>Risk Oversight</h2><p>{}</p>",
+            body(
+                "The committee discusses risks to internal controls through its annual internal control assessment, periodic internal audit reports, and annual internal audit plan. "
+            ),
+        );
+        let sections = extract_proxy_filter6_sections(&specific, 8_192).unwrap_or_default();
+        assert_eq!(sections.len(), 1);
+    }
+
+    #[test]
+    fn excerpt_budget_is_enforced_and_oversized_budget_rejected() {
+        let html = format!(
+            "<h2>Human Capital Management</h2><p>{}</p>",
+            body(
+                "Employees receive training and the company regularly monitors engagement and retention. "
+            ),
+        );
+        assert!(extract_proxy_filter6_sections(&html, 64).is_err());
+        assert!(extract_proxy_filter6_sections(&html, MAX_EXCERPT_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn source_budgets_match_assembly_with_each_amendment_source() {
+        assert!(matches!(
+            source_excerpt_budget(12_000, true, true, false, 2),
+            Ok(3_000)
+        ));
+        assert!(matches!(
+            source_excerpt_budget(12_000, true, true, false, 0),
+            Ok(6_000)
+        ));
+        assert!(source_excerpt_budget(3, true, true, false, 2).is_err());
     }
 }
 
@@ -2173,24 +3322,13 @@ impl EvidencePack {
         let needs_annual = questions.iter().any(|q| q.source == "annual_report");
         let needs_proxy = questions.iter().any(|q| q.source == "proxy");
         let needs_web = questions.iter().any(|q| q.source == "web");
-        let amendment_source_count = if needs_annual { amendments.len() } else { 0 };
-        let required_source_count = [
+        let source_budget = source_excerpt_budget(
+            input.max_excerpt_bytes,
             needs_annual,
             needs_proxy,
             needs_web && !web_evidence.is_empty(),
-        ]
-        .iter()
-        .filter(|required| **required)
-        .count()
-        .saturating_add(amendment_source_count);
-        let source_budget = if required_source_count == 0 {
-            input.max_excerpt_bytes
-        } else {
-            input
-                .max_excerpt_bytes
-                .checked_div(required_source_count)
-                .ok_or_else(|| Error::Invalid("no source excerpt budget".into()))?
-        };
+            amendments.len(),
+        )?;
         if needs_annual {
             let bytes = input.annual_report_html.as_ref().ok_or_else(|| {
                 Error::NotFound("annual report text missing for pack scope".into())
@@ -2202,8 +3340,13 @@ impl EvidencePack {
                     "annual report hash does not match pack filing hash".into(),
                 ));
             }
-            let mut extracted =
-                extract_html_sections(html, &section_terms(&input.stage, &scope), source_budget)?;
+            let mut extracted = extract_source_sections(
+                &input.stage,
+                &scope,
+                "annual_report",
+                html,
+                source_budget,
+            )?;
             for section in &mut extracted {
                 section.source_reference = input.filing_id.clone();
             }
@@ -2231,9 +3374,11 @@ impl EvidencePack {
                     reference: amendment.reference.clone(),
                     hash: amendment.hash.clone(),
                 });
-                let mut extracted = match extract_html_sections(
+                let mut extracted = match extract_source_sections(
+                    &input.stage,
+                    &scope,
+                    "annual_report",
                     html,
-                    &section_terms(&input.stage, &scope),
                     source_budget,
                 ) {
                     Ok(sections) => sections,
@@ -2260,7 +3405,7 @@ impl EvidencePack {
             let html = std::str::from_utf8(bytes)
                 .map_err(|_| Error::Invalid("proxy statement text is not UTF-8".into()))?;
             let mut extracted =
-                extract_html_sections(html, &section_terms(&input.stage, &scope), source_budget)?;
+                extract_source_sections(&input.stage, &scope, "proxy", html, source_budget)?;
             let proxy_id = input
                 .proxy_id
                 .as_deref()
@@ -2505,6 +3650,50 @@ pub(crate) fn section_terms(stage: &str, filters: &BTreeSet<u8>) -> Vec<&'static
     terms.sort_unstable();
     terms.dedup();
     terms
+}
+
+pub(crate) fn extract_source_sections(
+    stage: &str,
+    filters: &BTreeSet<u8>,
+    source: &str,
+    html: &str,
+    max_bytes: usize,
+) -> Result<Vec<EvidenceSection>> {
+    if source == "proxy" && stage == "deep" && filters.len() == 1 && filters.contains(&6) {
+        extract_proxy_filter6_sections(html, max_bytes)
+    } else if source == "annual_report" {
+        crate::research_annual::extract_annual_source_sections(stage, filters, html, max_bytes)
+    } else {
+        extract_html_sections(html, &section_terms(stage, filters), max_bytes)
+    }
+}
+
+pub(crate) fn source_excerpt_budget(
+    max_bytes: usize,
+    needs_annual: bool,
+    needs_proxy: bool,
+    needs_web: bool,
+    amendment_sources: usize,
+) -> Result<usize> {
+    if max_bytes == 0 || max_bytes > MAX_EXCERPT_BYTES {
+        return Err(Error::Limit("excerpt cap outside configured bound".into()));
+    }
+    let count = usize::from(needs_annual)
+        .saturating_add(usize::from(needs_proxy))
+        .saturating_add(usize::from(needs_web))
+        .saturating_add(if needs_annual { amendment_sources } else { 0 });
+    if count == 0 {
+        return Ok(max_bytes);
+    }
+    let budget = max_bytes
+        .checked_div(count)
+        .ok_or_else(|| Error::Invalid("no source excerpt budget".into()))?;
+    if budget == 0 {
+        return Err(Error::Limit(
+            "source excerpt allocation below one byte".into(),
+        ));
+    }
+    Ok(budget)
 }
 
 fn rehash_pack(pack: &mut EvidencePack) -> Result<()> {

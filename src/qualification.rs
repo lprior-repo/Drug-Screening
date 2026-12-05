@@ -18,7 +18,7 @@ use crate::{
     policy::Policy,
     research::{
         AnnualReportAmendmentEvidence, EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES,
-        PackAssemblyInput, QuestionRegistry, extract_html_sections, section_terms,
+        PackAssemblyInput, QuestionRegistry, extract_source_sections, source_excerpt_budget,
     },
     sources::{
         ReconciliationStatus, proxy_filing_for_source, reconcile_companyfacts_for_accession_period,
@@ -322,6 +322,7 @@ pub fn qualify(
             } else {
                 Vec::new()
             };
+            let amendment_source_count = if requires_annual { amendments.len() } else { 0 };
             let result = if requires_annual && filing.is_none() {
                 Err(Error::NotFound(
                     "annual report payload has no indexed filing accession".into(),
@@ -351,11 +352,13 @@ pub fn qualify(
                 )
             };
             let (extracted_sources, source_failures, section_count) = if result.is_err() {
-                let source_count =
-                    usize::from(requires_annual).saturating_add(usize::from(needs_proxy));
-                let source_budget = excerpt_cap_bytes
-                    .checked_div(source_count.max(1))
-                    .unwrap_or(0);
+                let source_budget = source_excerpt_budget(
+                    excerpt_cap_bytes,
+                    requires_annual,
+                    needs_proxy,
+                    false,
+                    amendment_source_count,
+                )?;
                 let source_results = [
                     (
                         "annual_report",
@@ -372,8 +375,6 @@ pub fn qualify(
                 ];
                 let mut extracted_sources = Vec::new();
                 let mut source_failures: Vec<(String, Error)> = Vec::new();
-                let filters_set: BTreeSet<u8> = filters.iter().copied().collect();
-                let terms = section_terms(&stage, &filters_set);
                 let mut section_count = 0usize;
                 for (source, required_source, bytes, indexed) in source_results {
                     if !required_source {
@@ -384,7 +385,8 @@ pub fn qualify(
                         bytes,
                         indexed,
                         (source == "annual_report").then_some(annual_hash),
-                        &terms,
+                        &stage,
+                        &filters,
                         source_budget,
                     );
                     match extraction {
@@ -1082,7 +1084,8 @@ fn diagnose_source_extraction(
     bytes: Option<&[u8]>,
     indexed: bool,
     expected_hash: Option<&str>,
-    terms: &[&str],
+    stage: &str,
+    filters: &[u8],
     budget: usize,
 ) -> Result<Vec<EvidenceSection>> {
     if !indexed {
@@ -1099,7 +1102,8 @@ fn diagnose_source_extraction(
     }
     let html = std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid(format!("{source} text is not UTF-8")))?;
-    extract_html_sections(html, terms, budget)
+    let scope = filters.iter().copied().collect::<BTreeSet<_>>();
+    extract_source_sections(stage, &scope, source, html, budget)
 }
 
 fn check_references(
@@ -1476,21 +1480,33 @@ mod extraction_diagnostic_tests {
 
     #[test]
     fn annual_success_does_not_mask_headingless_proxy_failure() {
-        let terms = ["business"];
-        let annual = b"<html><h2>Business</h2><p>Annual body evidence.</p></html>";
+        let annual = b"<html><h2>Management</h2><p>Annual body evidence.</p></html>";
         let proxy = b"<html><p>Headingless proxy body.</p></html>";
         let annual_result = diagnose_source_extraction(
             "annual_report",
             Some(annual),
             true,
             Some(&crate::model::sha256(annual)),
-            &terms,
+            "deep",
+            &[3],
             4096,
         );
         let proxy_result =
-            diagnose_source_extraction("proxy", Some(proxy), true, None, &terms, 4096);
-        assert!(annual_result.is_ok());
+            diagnose_source_extraction("proxy", Some(proxy), true, None, "deep", &[3], 4096);
+        assert!(annual_result.is_ok(), "{annual_result:?}");
         assert!(matches!(proxy_result, Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn filter6_proxy_diagnostic_uses_the_same_substantive_gate_as_pack_assembly() {
+        let irrelevant = b"<html><h2>Human Capital Management and Compensation Committee</h2><p>The committee reviews named executive officer compensation arrangements and incentive awards.</p></html>";
+        let substantive = b"<html><h2>CEO and Senior Leadership Succession Planning</h2><p>The board reviews CEO and senior executive succession plans and develops internal candidates to support leadership transition. The process identifies potential successors and discusses development plans with management throughout the year.</p></html>";
+        let rejected =
+            diagnose_source_extraction("proxy", Some(irrelevant), true, None, "deep", &[6], 4096);
+        let accepted =
+            diagnose_source_extraction("proxy", Some(substantive), true, None, "deep", &[6], 4096);
+        assert!(matches!(rejected, Err(Error::NotFound(_))));
+        assert!(accepted.is_ok());
     }
 
     #[test]
