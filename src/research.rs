@@ -1629,15 +1629,16 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                     && suppressed == 0
                 {
                     active = Some(((*name).to_string(), cursor, String::new()));
-                } else if closing && active.as_ref().is_some_and(|(tag, _, _)| tag == *name) {
-                    if let Some((_, start, text)) = active.take() {
-                        let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                        if !clean.is_empty() {
-                            let line_at = |offset: usize| {
-                                line_starts.partition_point(|line_start| *line_start <= offset)
-                            };
-                            out.push((line_at(start), line_at(cursor), clean));
-                        }
+                } else if closing
+                    && active.as_ref().is_some_and(|(tag, _, _)| tag == *name)
+                    && let Some((_, start, text)) = active.take()
+                {
+                    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !clean.is_empty() {
+                        let line_at = |offset: usize| {
+                            line_starts.partition_point(|line_start| *line_start <= offset)
+                        };
+                        out.push((line_at(start), line_at(cursor), clean));
                     }
                 }
             }
@@ -1649,7 +1650,7 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
             .unwrap_or_default()
             .iter()
             .position(|byte| *byte == b'<')
-            .map(|n| cursor + n)
+            .map(|n| cursor.saturating_add(n))
             .unwrap_or(bytes.len());
         if hidden_tags.is_empty()
             && suppressed == 0
@@ -2865,6 +2866,15 @@ mod current_html_visibility_tests {
         let data_attribute = "<h2>CEO Succession Planning</h2><p data-hidden='true'>The committee reviews CEO and senior executive succession plans and discusses leadership transition.</p>";
         let visible = without_inert_html_regions(data_attribute).unwrap_or_default();
         assert!(visible.contains("The committee reviews"));
+
+        let relationship = format!(
+            "<div style='display:none'><ix:header><ix:resources><ix:relationship ref='{}'/></ix:resources></ix:header></div><h2>Business</h2><p>The company provides products and services to customers in its markets.</p>",
+            "x".repeat(22 * 1024)
+        );
+        let visible = without_inert_html_regions(&relationship)
+            .expect("bounded oversized tag inside hidden metadata is discarded");
+        assert!(visible.contains("The company provides products"));
+        assert!(!visible.contains("relationship"));
     }
 }
 
@@ -3868,7 +3878,9 @@ fn matching_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<u
             cursor = html_comment_end(bytes, cursor)?;
             continue;
         }
-        let end = find_html_tag_end(bytes, cursor, 16 * 1024)?;
+        // Oversized tags are tolerated only while locating the end of a region
+        // already classified as hidden; their attributes are never extracted.
+        let end = find_html_tag_end(bytes, cursor, 32 * 1024)?;
         let raw = std::str::from_utf8(bytes.get(cursor..=end)?).ok()?;
         if html_tag_is(raw, name, true) {
             depth = depth.checked_sub(1)?;
