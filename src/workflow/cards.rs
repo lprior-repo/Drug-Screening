@@ -242,13 +242,30 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
     };
     let owners = engine::owners(&a, &saved.inputs.owners)?;
     let mut facts = BTreeMap::new();
+    let current_answer_engine = is_current_answer_engine(&saved.inputs.engine);
     if let Some(version) = answer_context_marker(&saved.inputs.engine) {
         facts.insert("answer_context_version".into(), version.into());
     }
-    // Only Filter 4 asks for computed valuation answers. Keep these security-
-    // specific facts out of issuer-level filing research packs so those parts
-    // can be reused across share classes when their actual inputs still match.
-    if part == Part::Deep4 {
+    if !current_answer_engine {
+        // Preserve the pre-0.2.3 pack schema exactly. Archived runs include
+        // these issuer metrics in every research pack's hashed computed facts.
+        let metrics = serde_json::to_value(&company.metrics)?;
+        if let Some(object) = metrics.as_object() {
+            for (key, value) in object {
+                if key != "derivations" {
+                    facts.insert(key.clone(), serde_json::to_string(value)?);
+                }
+            }
+        }
+        facts.insert("price".into(), serde_json::to_string(&company.price)?);
+        facts.insert(
+            "valuation_lenses".into(),
+            serde_json::to_string(&company.choices)?,
+        );
+        facts.insert("ig_yield".into(), historical_ig_yield(&data)?);
+    } else if part == Part::Deep4 {
+        // Current Filter 4 packs are tied to this share class, price, policy,
+        // and light answer. Other current packs remain issuer-level.
         facts.insert("security_ticker".into(), ticker.to_owned());
         let m = serde_json::to_value(&company.metrics)?;
         if let Some(obj) = m.as_object() {
@@ -271,17 +288,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             "valuation_lenses".into(),
             serde_json::to_string(&company.choices)?,
         );
-        facts.insert(
-            "ig_yield".into(),
-            serde_json::to_string(
-                &data
-                    .macro_series
-                    .iter()
-                    .find(|x| x.series_id == "BAMLC0A0CMEY")
-                    .and_then(|x| x.observations.last())
-                    .and_then(|p| p.value.amount()),
-            )?,
-        );
+        facts.insert("ig_yield".into(), historical_ig_yield(&data)?);
         if let Some(answer_hash) = captured_light_answer_hash(
             &a,
             &saved,
@@ -365,10 +372,11 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             web_evidence,
             owner_inputs,
             computed_facts: facts,
-            raised_flags: if research::carries_flags(
-                if part == Part::Light { "light" } else { "deep" },
-                &scope_filters,
-            ) {
+            raised_flags: if !current_answer_engine
+                || research::carries_flags(
+                    if part == Part::Light { "light" } else { "deep" },
+                    &scope_filters,
+                ) {
                 company.metrics.flags.clone()
             } else {
                 Vec::new()
@@ -434,6 +442,18 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
         part.key(),
         file.len()
     ))
+}
+
+fn historical_ig_yield(data: &Snapshot) -> Result<String> {
+    serde_json::to_string(
+        &data
+            .macro_series
+            .iter()
+            .find(|series| series.series_id == "BAMLC0A0CMEY")
+            .and_then(|series| series.observations.last())
+            .and_then(|point| point.value.amount()),
+    )
+    .map_err(Into::into)
 }
 
 pub(super) fn captured_proxy<'a>(
