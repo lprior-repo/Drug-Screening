@@ -3,7 +3,10 @@ use std::path::Path;
 use rust_decimal::Decimal;
 use screener::{
     decision::{self, Status},
-    model::{Observation, ShareBasisMetadata, ShareCountBasis, Split, sha256},
+    model::{
+        AnnualRecord, FilingEvidence, FinancialBasis, Observation, SecAnnualRecord, SecFactState,
+        SecFactValue, ShareBasisMetadata, ShareCountBasis, Split, sha256,
+    },
     numeric::{NumericValue, screen},
     policy,
     sources::{RefreshOptions, SecTextMode, refresh},
@@ -21,6 +24,56 @@ fn close(actual: Decimal, expected: &str, tolerance: Decimal) -> TestResult {
             <= tolerance
     );
     Ok(())
+}
+
+fn sec_record_from_annual(annual: &AnnualRecord, currency: &str) -> SecAnnualRecord {
+    let fields = annual
+        .fields
+        .iter()
+        .map(|(name, observation)| {
+            let fact = match observation {
+                Observation::Value { amount, provenance } => SecFactValue {
+                    state: SecFactState::Value,
+                    amount: Some(*amount),
+                    unit: provenance.unit.clone(),
+                    concepts: vec![name.clone()],
+                    locations: vec![provenance.location.clone()],
+                    start_date: None,
+                    reason: None,
+                    transformations: provenance.transformations.clone(),
+                },
+                Observation::Missing { reason } | Observation::NotApplicable { reason } => {
+                    SecFactValue {
+                        state: SecFactState::Missing,
+                        amount: None,
+                        unit: currency.into(),
+                        concepts: vec![name.clone()],
+                        locations: Vec::new(),
+                        start_date: None,
+                        reason: Some(reason.clone()),
+                        transformations: Vec::new(),
+                    }
+                }
+            };
+            (name.clone(), fact)
+        })
+        .collect();
+    SecAnnualRecord {
+        fiscal_year: Some(annual.fiscal_year),
+        period_end: annual.period_end.clone(),
+        currency: currency.into(),
+        accession: format!(
+            "0000000001-{:02}-000001",
+            annual.fiscal_year.rem_euclid(100)
+        ),
+        form: "10-K".into(),
+        filing_date: format!("{}-12-01", annual.fiscal_year),
+        report_date: annual.period_end.clone(),
+        payload_hash: "a".repeat(64),
+        source: "sec/api/xbrl/companyfacts/CIK0000000001.json".into(),
+        retrieved_at: "2026-12-03T00:00:00Z".into(),
+        fields,
+    }
 }
 
 fn fixture() -> TestResult {
@@ -1303,5 +1356,163 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
             .iter()
             .any(|reason| reason.contains("quote currency"))
     );
+    Ok(())
+}
+
+#[test]
+fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_period() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut base = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    base.financial_basis = Some(FinancialBasis::SecCompanyFacts);
+    let issuer_id = base
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = base
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    issuer.filings.clear();
+    issuer.sec_annuals = issuer
+        .annuals
+        .iter()
+        .map(|annual| sec_record_from_annual(annual, "USD"))
+        .collect();
+    for annual in &mut issuer.annuals {
+        annual.currency = "CAD".into();
+    }
+
+    let usd_metrics = screen(&base, &policy)?;
+    let usd_full = usd_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL SEC metrics absent")?;
+    assert!(
+        !usd_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("reporting currency"))
+    );
+    assert!(matches!(
+        usd_full.no_growth.value_per_share,
+        NumericValue::Amount(_)
+    ));
+    assert!(
+        usd_full
+            .derivations
+            .iter()
+            .filter(|derivation| !derivation.annual_fields.is_empty())
+            .all(|derivation| derivation
+                .source_paths
+                .contains(&format!("/issuers/{issuer_id}/sec_annuals")))
+    );
+    assert!(usd_full.derivations.iter().any(|derivation| {
+        derivation
+            .source_paths
+            .contains(&format!("/securities/FULL/price"))
+    }));
+
+    let mut cad_basis = base.clone();
+    let issuer = cad_basis
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent in CAD case")?;
+    for annual in &mut issuer.sec_annuals {
+        annual.currency = "CAD".into();
+        for fact in annual.fields.values_mut() {
+            if fact.unit == "USD" {
+                fact.unit = "CAD".into();
+            }
+        }
+    }
+    let cad_metrics = screen(&cad_basis, &policy)?;
+    let cad_full = cad_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL CAD metrics absent")?;
+    assert!(
+        cad_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("reporting currency"))
+    );
+    assert!(matches!(
+        cad_full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+
+    let mut unknown_latest = base.clone();
+    let issuer = unknown_latest
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent in unmapped case")?;
+    let latest_index = issuer
+        .sec_annuals
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, annual)| annual.period_end.as_str())
+        .map(|(index, _)| index)
+        .ok_or("SEC annual rows absent")?;
+    issuer.sec_annuals[latest_index].fiscal_year = None;
+    let unknown_metrics = screen(&unknown_latest, &policy)?;
+    let unknown_full = unknown_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL unknown-latest metrics absent")?;
+    assert!(matches!(
+        &unknown_full.no_growth.value_per_share,
+        NumericValue::Missing(reason) if reason.contains("latest SEC annual period") && reason.contains("no earlier period is substituted")
+    ));
+    assert!(
+        unknown_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("latest SEC annual period")
+                && gap.contains("no earlier period is substituted"))
+    );
+
+    let mut absent_latest = base;
+    let issuer = absent_latest
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent in missing-period case")?;
+    issuer.filings.push(FilingEvidence {
+        form: "10-K".into(),
+        accession: "0000000001-26-000002".into(),
+        filing_date: "2026-11-01".into(),
+        report_date: Some("2026-09-26".into()),
+        primary_document: "annual.htm".into(),
+        items: None,
+        amended_annual: false,
+        non_reliance: false,
+    });
+    let absent_metrics = screen(&absent_latest, &policy)?;
+    let absent_full = absent_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL missing-period metrics absent")?;
+    assert!(matches!(
+        &absent_full.no_growth.value_per_share,
+        NumericValue::Missing(reason) if reason.contains("2026-09-26") && reason.contains("no unique mapped record")
+    ));
     Ok(())
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
-    model::{Issuer, Observation, Security, Snapshot},
+    model::{FilingEvidence, Issuer, Observation, Security, Snapshot},
     policy::Policy,
 };
 
@@ -241,14 +241,37 @@ fn screen_with_semantics(
                 security.ticker
             )));
         };
-        let row = match screen_one(
-            issuer,
-            security,
-            snapshot,
-            policy,
-            semantics,
-            effective_policy_hash,
-        ) {
+        let row = match if snapshot.financial_basis
+            == Some(crate::model::FinancialBasis::SecCompanyFacts)
+        {
+            if let Some(reason) = unmapped_latest_sec_period(issuer, &snapshot.as_of) {
+                Err(Error::Source(reason))
+            } else {
+                let mut basis_issuer = issuer.clone();
+                basis_issuer.annuals = issuer
+                    .sec_annuals
+                    .iter()
+                    .filter_map(crate::model::SecAnnualRecord::as_annual_record)
+                    .collect();
+                screen_one(
+                    &basis_issuer,
+                    security,
+                    snapshot,
+                    policy,
+                    semantics,
+                    effective_policy_hash,
+                )
+            }
+        } else {
+            screen_one(
+                issuer,
+                security,
+                snapshot,
+                policy,
+                semantics,
+                effective_policy_hash,
+            )
+        } {
             Ok(row) => row,
             Err(error) => failed_metrics(security, &error.to_string()),
         };
@@ -301,6 +324,96 @@ fn numeric_state(value: &NumericValue) -> &str {
         NumericValue::Amount(_) => "available",
         NumericValue::Missing(reason) | NumericValue::NotApplicable(reason) => reason,
     }
+}
+
+fn unmapped_latest_sec_period(issuer: &Issuer, as_of: &str) -> Option<String> {
+    let annual_filings: Vec<&FilingEvidence> = issuer
+        .filings
+        .iter()
+        .filter(|filing| {
+            matches!(
+                filing.form.as_str(),
+                "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+            ) && filing.filing_date.as_str() <= as_of
+                && filing
+                    .report_date
+                    .as_deref()
+                    .is_some_and(|period_end| period_end <= as_of)
+        })
+        .collect();
+    let latest_filing_period = annual_filings
+        .iter()
+        .filter_map(|filing| filing.report_date.as_deref())
+        .max();
+    let latest_record = issuer
+        .sec_annuals
+        .iter()
+        .filter(|record| record.period_end.as_str() <= as_of)
+        .max_by(|left, right| left.period_end.cmp(&right.period_end));
+    let Some(latest_period) = latest_filing_period
+        .into_iter()
+        .chain(latest_record.map(|record| record.period_end.as_str()))
+        .max()
+    else {
+        return None;
+    };
+    let matching_records: Vec<_> = issuer
+        .sec_annuals
+        .iter()
+        .filter(|record| record.period_end == latest_period)
+        .collect();
+    let Some(record) = (matching_records.len() == 1)
+        .then(|| matching_records.first().copied())
+        .flatten()
+    else {
+        return Some(format!(
+            "latest SEC annual period {latest_period} has no unique mapped record; no earlier period is substituted"
+        ));
+    };
+    if record.fiscal_year.is_none() {
+        return Some(format!(
+            "latest SEC annual period {latest_period} lacks a unique fiscal-year label; no earlier period is substituted"
+        ));
+    }
+    if !annual_filings.is_empty() && latest_filing_period != Some(latest_period) {
+        return Some(format!(
+            "latest SEC annual period {latest_period} lacks matching eligible filing evidence; no earlier period is substituted"
+        ));
+    }
+    if latest_filing_period == Some(latest_period) {
+        let latest_filing_date = annual_filings
+            .iter()
+            .filter(|filing| filing.report_date.as_deref() == Some(latest_period))
+            .map(|filing| filing.filing_date.as_str())
+            .max();
+        let Some(latest_filing_date) = latest_filing_date else {
+            return Some(format!(
+                "latest SEC annual period {latest_period} has no eligible annual filing evidence; no earlier period is substituted"
+            ));
+        };
+        let latest_filings: Vec<_> = annual_filings
+            .iter()
+            .filter(|filing| {
+                filing.report_date.as_deref() == Some(latest_period)
+                    && filing.filing_date == latest_filing_date
+            })
+            .collect();
+        if latest_filings.len() != 1 {
+            return Some(format!(
+                "latest SEC annual period {latest_period} has ambiguous filing accessions; no earlier period is substituted"
+            ));
+        }
+        let filing = latest_filings[0];
+        if record.accession != filing.accession
+            || record.form != filing.form
+            || record.filing_date != filing.filing_date
+        {
+            return Some(format!(
+                "latest SEC annual period {latest_period} is not mapped from its latest eligible filing; no earlier period is substituted"
+            ));
+        }
+    }
+    None
 }
 
 fn annual_window_comparable(issuer: &Issuer, window: usize) -> bool {
@@ -856,7 +969,14 @@ fn screen_one(
         real_growth_ten_year,
         credited_growth_rate,
         reinvestment_rate,
-        derivations: derivations(issuer, security, policy, effective_policy_hash, semantics),
+        derivations: derivations(
+            issuer,
+            security,
+            policy,
+            effective_policy_hash,
+            semantics,
+            snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
+        ),
     })
 }
 
@@ -876,6 +996,7 @@ fn derivations(
     policy: &Policy,
     effective_policy_hash: &str,
     semantics: NumericSemantics,
+    sec_basis: bool,
 ) -> Vec<MetricDerivation> {
     let sector_formula = if semantics.is_historic() {
         "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: reported FFO less maintenance allowance, divided by equity discount and diluted shares"
@@ -895,18 +1016,23 @@ fn derivations(
         DerivationSpec { output:"anchors", formula:"real cycle-average P/E; P/E times P/B; EPS yield minus latest IG yield; price/tangible book; NCAV per share; RoTE", annual_fields:&["netIncome","weightedAverageShsOutDil","totalStockholdersEquity","goodwill","intangibleAssets","totalCurrentAssets","totalLiabilities"], macro_series:&["CPIAUCSL","BAMLC0A0CMEY"], unit:"output-specific ratios or issuer currency per share", include_security:true, include_filings:false },
         DerivationSpec { output:"quality_flags_and_stress", formula:"policy thresholds over after-tax ROIC (reported cash and short-term investments treated as surplus cash), losses, real revenue changes, split-adjusted share CAGR, filing events, goodwill impairment/equity, capex/depreciation, interest coverage, net debt/EBITDA and worst years", annual_fields:&["revenue","operatingIncome","netIncome","weightedAverageShsOutDil","interestExpense","totalStockholdersEquity","totalDebt","cashAndCashEquivalents","shortTermInvestments","goodwillImpairment","capitalExpenditure","depreciationAndAmortization"], macro_series:&["CPIAUCSL"], unit:"output-specific ratios, counts and fiscal years", include_security:true, include_filings:true },
         DerivationSpec { output:"trigger_shock_and_research_band", formula:"value * certainty-tier or provisional cap; shocked value = value * (1 - shock); research price = trigger * research band; remaining cushion = (shocked value - current price) / shocked value", annual_fields:&[], macro_series:&[], unit:"issuer currency per share", include_security:true, include_filings:false },
-    ].into_iter().map(|spec|derive_one(issuer,security,effective_policy_hash,spec)).collect()
+    ]
+    .into_iter()
+    .map(|spec| derive_one(issuer, security, effective_policy_hash, sec_basis, spec))
+    .collect()
 }
 
 fn derive_one(
     issuer: &Issuer,
     security: &Security,
     effective_policy_hash: &str,
+    sec_basis: bool,
     spec: DerivationSpec<'_>,
 ) -> MetricDerivation {
     let mut paths = BTreeSet::new();
     if !spec.annual_fields.is_empty() {
-        paths.extend([format!("/issuers/{}/annuals", issuer.id)]);
+        let annual_source = if sec_basis { "sec_annuals" } else { "annuals" };
+        paths.extend([format!("/issuers/{}/{annual_source}", issuer.id)]);
     }
     if spec.include_security {
         paths.extend([
