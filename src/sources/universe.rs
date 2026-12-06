@@ -202,6 +202,18 @@ pub(super) fn collect_free(
             "sponsor holdings roster is not dated for the requested snapshot date".into(),
         ));
     }
+    if members.is_empty() {
+        add_gap(
+            &mut collector.gaps,
+            None,
+            Dataset::EtfHoldings,
+            "sponsor_roster_no_equity_positions",
+            "dated sponsor roster contains only cash/contra rows and cannot produce an equity universe",
+        )?;
+        return Err(Error::Source(
+            "dated sponsor roster has no eligible equity positions".into(),
+        ));
+    }
     add_gap(
         &mut collector.gaps,
         None,

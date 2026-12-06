@@ -458,4 +458,56 @@ mod tests {
         }));
         Ok(())
     }
+
+    #[test]
+    fn cash_and_contra_only_roster_is_blocked_with_retained_failure_evidence() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let fixture_root = temporary.path().join("fixture");
+        fs::create_dir_all(&fixture_root)?;
+        fs::write(
+            fixture_root.join("manifest.json"),
+            br#"{"synthetic":true,"description":"synthetic empty provider fixture","payloads":[]}"#,
+        )?;
+        let roster = temporary.path().join("non-equity-only.csv");
+        fs::write(
+            &roster,
+            b"ticker,name,as_of\n-,US DOLLAR,2026-12-02\n2602335D,HOLOGIC CONTRA,2026-12-02\n",
+        )?;
+        let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+        let (policy, policy_bytes) = policy::load(&policy_path)?;
+        let options = RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root.clone()),
+            etf_holdings: Some(roster),
+            sec_text: super::super::SecTextMode::IndexOnly,
+        };
+        let store = Store::open(&temporary.path().join("store"))?;
+        let mut stage = store.begin_stage()?;
+        let result = refresh_free_with_provider(
+            &options,
+            &policy,
+            &crate::model::sha256(&policy_bytes),
+            &mut stage,
+            Provider::fixture(&fixture_root)?,
+        );
+        let Error::RefreshBlocked { evidence, .. } =
+            result.expect_err("a non-equity-only roster cannot produce an empty snapshot")
+        else {
+            return Err(Error::Source(
+                "non-equity-only roster did not produce archived failure evidence".into(),
+            ));
+        };
+        assert!(evidence.gaps.iter().any(|gap| {
+            gap.code == "sponsor_roster_no_equity_positions" && gap.dataset == Dataset::EtfHoldings
+        }));
+        assert!(evidence.attempts.iter().any(|attempt| {
+            attempt.source == "synthetic:local:etf/holdings.csv" && attempt.payload_hash.is_some()
+        }));
+        assert!(stage.payload_refs()?.iter().any(|reference| {
+            reference.source == "synthetic:local:etf/holdings.csv"
+                && reference.dataset == Dataset::EtfHoldings
+        }));
+        Ok(())
+    }
 }
