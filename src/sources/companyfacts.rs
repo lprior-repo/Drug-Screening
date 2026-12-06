@@ -1056,7 +1056,7 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
                 .into(),
         );
     }
-    if concepts.len() > 1 {
+    if concepts.len() > 1 && spec.combine == Combine::AgreeingAliases {
         transformations.push(
             "equivalent concepts agreed exactly; retained all concept and row locations".into(),
         );
@@ -1317,6 +1317,18 @@ mod tests {
         assert_eq!(
             value(&mapped, PERIOD, "totalDebt").and_then(|v| v.amount),
             Some(Decimal::from(9))
+        );
+        let debt = value(&mapped, PERIOD, "totalDebt").unwrap();
+        assert!(
+            debt.transformations
+                .iter()
+                .any(|note| note.contains("sum listed concepts once each"))
+        );
+        assert!(
+            !debt
+                .transformations
+                .iter()
+                .any(|note| note.contains("equivalent concepts agreed"))
         );
         assert_eq!(
             value(&mapped, PERIOD, "capitalExpenditure").and_then(|v| v.amount),
