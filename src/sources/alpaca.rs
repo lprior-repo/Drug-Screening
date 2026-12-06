@@ -36,11 +36,12 @@ use super::{
     transport::{Provider, Request, Service},
 };
 
+#[cfg(test)]
 const MAX_PAGES: usize = 128;
 const MAX_BARS_PER_SYMBOL: usize = 5_000;
 const MAX_ACTIONS_PER_SYMBOL: usize = 5_000;
 const MAX_PAGE_TOKEN_BYTES: usize = 512;
-const MAX_FETCH_PAGES: usize = 32;
+const MAX_FETCH_PAGES: usize = 8;
 const MAX_REQUESTED_TICKERS: usize = 1_000;
 pub(super) const MAX_SYMBOLS_PER_BAR_QUERY: usize = 100;
 const DOCUMENTED_BAR_HISTORY_START: &str = "2016-01-01";
@@ -130,7 +131,8 @@ impl BarQuery {
     }
 }
 
-pub(super) fn split_params(
+#[cfg(test)]
+fn split_params(
     ticker: &str,
     start: &str,
     end: &str,
@@ -185,6 +187,7 @@ fn split_params_many(
 }
 
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(super) struct Page<'a> {
     /// Opaque `page_token` value sent for this request. The first page has no
     /// token. Tokens are held only in memory and are never written to evidence.
@@ -201,7 +204,7 @@ pub(super) struct ParsedMarketData {
 }
 
 /// Fetch current Alpaca observations for the supplied listed share classes.
-/// Requests are grouped by symbol, bounded to 32 linked pages per family and
+/// Requests are grouped by symbol, bounded to eight linked pages per family and
 /// stop on the shared transport cooldown after a 429. Every response is first
 /// recorded by Collector, so raw evidence and attempt/gap attributions survive
 /// even when a page cannot be parsed.
@@ -274,13 +277,16 @@ pub(super) fn acquire_free_market_data(
             .map(|ticker| (ticker.clone(), SplitCandidates::default()))
             .collect::<BTreeMap<_, _>>();
         let mut parse_failed = BTreeSet::new();
+        let split_batch = SplitBatch {
+            symbols,
+            allowed_symbols: &allowed_symbols,
+            start: split_start,
+            end: as_of,
+        };
         let (complete, received_pages) = fetch_split_pages(
             provider,
             collector,
-            symbols,
-            &allowed_symbols,
-            split_start,
-            as_of,
+            &split_batch,
             &mut candidates,
             &mut parse_failed,
         )?;
@@ -310,7 +316,11 @@ pub(super) fn acquire_free_market_data(
             from_date: Some(split_start.into()),
             through_date: as_of.into(),
             complete: false,
-            source: "alpaca:corporate_actions".into(),
+            source: if provider.synthetic() {
+                "synthetic:alpaca:corporate_actions".into()
+            } else {
+                "alpaca:corporate_actions".into()
+            },
             limitation: Some("Alpaca corporate actions have no documented complete-history guarantee; returned split events are known events only".into()),
         };
         add_gap(
@@ -393,13 +403,17 @@ fn fetch_bar_pages(
     Ok((false, received_pages))
 }
 
+struct SplitBatch<'a> {
+    symbols: &'a [String],
+    allowed_symbols: &'a BTreeSet<String>,
+    start: &'a str,
+    end: &'a str,
+}
+
 fn fetch_split_pages(
     provider: &mut Provider,
     collector: &mut Collector,
-    symbols: &[String],
-    allowed_symbols: &BTreeSet<String>,
-    split_start: &str,
-    as_of: &str,
+    batch: &SplitBatch<'_>,
     candidates: &mut BTreeMap<String, SplitCandidates>,
     parse_failed: &mut BTreeSet<String>,
 ) -> Result<(bool, usize)> {
@@ -417,7 +431,7 @@ fn fetch_split_pages(
             subject: None,
             service: Service::Alpaca,
             endpoint: "v1/corporate-actions".into(),
-            query: split_params_many(symbols, split_start, as_of, page_token.as_deref())?,
+            query: split_params_many(batch.symbols, batch.start, batch.end, page_token.as_deref())?,
         };
         let Some(index) = collector.fetch(provider, &request)? else {
             return Ok((false, received_pages));
@@ -429,10 +443,10 @@ fn fetch_split_pages(
         for (ticker, candidate) in candidates.iter_mut() {
             if let Err(error) = parse_split_page(
                 ticker,
-                allowed_symbols,
+                batch.allowed_symbols,
                 &payload,
-                split_start,
-                as_of,
+                batch.start,
+                batch.end,
                 candidate,
                 &mut collector.gaps,
             ) {
@@ -473,7 +487,8 @@ fn next_page_token(payload: &RawPayload) -> Result<Option<String>> {
     }
 }
 
-pub(super) fn parse_symbol_market_data(
+#[cfg(test)]
+fn parse_symbol_market_data(
     ticker: &str,
     bar_query: &BarQuery,
     bar_pages: &[Page<'_>],
@@ -520,6 +535,7 @@ pub(super) fn parse_symbol_market_data(
     })
 }
 
+#[cfg(test)]
 fn parse_close(
     ticker: &str,
     query: &BarQuery,
@@ -541,6 +557,7 @@ fn parse_close(
 #[derive(Default)]
 pub(super) struct CloseCandidates {
     closes: BTreeMap<String, (Decimal, String, String, String, String)>,
+    latest_invalid_close: Option<String>,
     counted_bars: usize,
 }
 
@@ -616,6 +633,13 @@ pub(super) fn parse_close_page(
                 "invalid_market_close",
                 format!("Alpaca daily close for {date} is not positive"),
             )?;
+            if candidates
+                .latest_invalid_close
+                .as_deref()
+                .is_none_or(|prior| prior < date)
+            {
+                candidates.latest_invalid_close = Some(date.into());
+            }
             continue;
         }
         let location = format!("/bars/{ticker}/{index}/c");
@@ -660,9 +684,20 @@ pub(super) fn finish_close(
             None,
         ));
     }
-    let Some((date, (amount, location, payload_hash, source, retrieved_at))) =
-        candidates.closes.iter().next_back()
-    else {
+    let latest_valid = candidates.closes.iter().next_back();
+    if candidates
+        .latest_invalid_close
+        .as_deref()
+        .is_some_and(|invalid| latest_valid.is_none_or(|(valid, _)| invalid >= valid.as_str()))
+    {
+        return Ok((
+            Observation::Missing {
+                reason: "latest Alpaca close was invalid".into(),
+            },
+            None,
+        ));
+    }
+    let Some((date, (amount, location, payload_hash, source, retrieved_at))) = latest_valid else {
         add_gap(
             gaps,
             Some(ticker),
@@ -701,6 +736,7 @@ pub(super) fn finish_close(
     ))
 }
 
+#[cfg(test)]
 fn parse_known_splits(
     ticker: &str,
     pages: &[Page<'_>],
@@ -927,6 +963,7 @@ fn decimal(value: Option<&Value>) -> Option<Decimal> {
     Decimal::from_str(&number.to_string()).ok()
 }
 
+#[cfg(test)]
 fn pagination_complete(pages: &[Page<'_>]) -> Result<bool> {
     if pages.is_empty()
         || pages.len() > MAX_PAGES
@@ -1040,17 +1077,37 @@ mod tests {
     fn fixture_acquisition_retains_batched_raw_payloads_and_named_split_gap() -> Result<()> {
         let temp = tempdir()?;
         let bars_first = json!({
-            "bars": {"ABC": [{"t":"2026-12-03T05:00:00Z","c":13.25}]},
+            "bars": {
+                "ABC": [{"t":"2026-12-03T05:00:00Z","c":13.25}],
+                "XYZ": [{"t":"2026-12-03T05:00:00Z","c":21.0}]
+            },
             "next_page_token": "bars-next"
         });
         let bars_second = json!({
-            "bars": {"ABC": [{"t":"2026-12-04T05:00:00Z","c":13.5}]},
+            "bars": {
+                "ABC": [{"t":"2026-12-04T05:00:00Z","c":13.5}],
+                "XYZ": [{"t":"2026-12-04T05:00:00Z","c":22.0}]
+            },
             "next_page_token": null
         });
-        let splits = json!({
+        let splits_first = json!({
             "corporate_actions": {
-                "forward_splits": [{"symbol":"ABC","ex_date":"2025-06-10","new_rate":4,"old_rate":1}],
+                "forward_splits": [
+                    {"symbol":"ABC","ex_date":"2024-06-10","new_rate":2,"old_rate":1},
+                    {"symbol":"XYZ","ex_date":"2024-07-10","new_rate":3,"old_rate":1}
+                ],
                 "reverse_splits": [], "unit_splits": [], "stock_dividends": []
+            },
+            "next_page_token": "splits-next"
+        });
+        let splits_second = json!({
+            "corporate_actions": {
+                "forward_splits": [],
+                "reverse_splits": [
+                    {"symbol":"ABC","ex_date":"2025-06-10","new_rate":1,"old_rate":4},
+                    {"symbol":"XYZ","ex_date":"2025-07-10","new_rate":1,"old_rate":2}
+                ],
+                "unit_splits": [], "stock_dividends": []
             },
             "next_page_token": null
         });
@@ -1063,8 +1120,12 @@ mod tests {
             serde_json::to_vec(&bars_second)?,
         )?;
         std::fs::write(
-            temp.path().join("splits.json"),
-            serde_json::to_vec(&splits)?,
+            temp.path().join("splits-first.json"),
+            serde_json::to_vec(&splits_first)?,
+        )?;
+        std::fs::write(
+            temp.path().join("splits-second.json"),
+            serde_json::to_vec(&splits_second)?,
         )?;
         let manifest = json!({
             "synthetic": true,
@@ -1072,7 +1133,8 @@ mod tests {
             "payloads": [
                 {"source":"alpaca","dataset":"prices","subject":null,"path":"bars-first.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v2/stocks/bars"},
                 {"source":"alpaca","dataset":"prices","subject":null,"path":"bars-second.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v2/stocks/bars","page_token":"bars-next"},
-                {"source":"alpaca","dataset":"splits","subject":null,"path":"splits.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v1/corporate-actions"}
+                {"source":"alpaca","dataset":"splits","subject":null,"path":"splits-first.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v1/corporate-actions"},
+                {"source":"alpaca","dataset":"splits","subject":null,"path":"splits-second.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v1/corporate-actions","page_token":"splits-next"}
             ]
         });
         std::fs::write(
@@ -1084,7 +1146,7 @@ mod tests {
         let parsed = acquire_free_market_data(
             &mut provider,
             &mut collector,
-            &["ABC".into()],
+            &["ABC".into(), "XYZ".into()],
             "2026-11-01",
             "2014-01-01",
             "2026-12-04",
@@ -1100,15 +1162,24 @@ mod tests {
             collector.attempts
         );
         assert_eq!(result.price_date.as_deref(), Some("2026-12-04"));
-        assert_eq!(result.splits.len(), 1);
+        assert_eq!(result.splits.len(), 2);
+        let xyz = parsed
+            .get("XYZ")
+            .ok_or_else(|| Error::Integrity("fixture class result missing".into()))?;
+        assert_eq!(xyz.price.amount(), Some(Decimal::from(22)));
+        assert_eq!(xyz.price_date.as_deref(), Some("2026-12-04"));
+        assert_eq!(xyz.splits.len(), 2);
         assert!(!result.split_coverage.complete);
-        assert_eq!(collector.references.len(), 3);
+        assert_eq!(collector.references.len(), 4);
         assert!(collector.attempts.iter().all(|attempt| {
             attempt.source.starts_with("synthetic:alpaca:")
                 && attempt.state == crate::model::AttemptState::Success
         }));
         assert!(collector.gaps.iter().any(|gap| {
             gap.subject.as_deref() == Some("ABC") && gap.code == "split_history_coverage_unverified"
+        }));
+        assert!(collector.gaps.iter().any(|gap| {
+            gap.subject.as_deref() == Some("XYZ") && gap.code == "split_history_coverage_unverified"
         }));
         Ok(())
     }
@@ -1228,7 +1299,7 @@ mod tests {
         let bars = payload(
             "alpaca:historical_sip",
             Dataset::Prices,
-            json!({"bars":{"OTHER":[{"t":"2026-12-04T05:00:00Z","c":5.0}],"ABC":[{"t":"2026-12-04T05:00:00Z","c":0.0}]},"next_page_token":null}),
+            json!({"bars":{"OTHER":[{"t":"2026-12-04T05:00:00Z","c":5.0}],"ABC":[{"t":"2026-12-03T05:00:00Z","c":12.0},{"t":"2026-12-04T05:00:00Z","c":0.0}]},"next_page_token":null}),
         )?;
         let split = payload(
             "alpaca:corporate_actions",

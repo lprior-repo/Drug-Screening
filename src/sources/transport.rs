@@ -510,10 +510,7 @@ impl LiveProvider {
                         .headers()
                         .get("retry-after")
                         .and_then(|value| value.to_str().ok());
-                    let cooldown =
-                        cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
-                    let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
-                    self.cooldowns.insert(request.service, until);
+                    let cooldown = self.register_cooldown(request.service, retry_after);
                     Some(cooldown)
                 } else {
                     None
@@ -548,6 +545,17 @@ impl LiveProvider {
                 retry: Retry::Allowed,
             }),
         }
+    }
+
+    fn register_cooldown(
+        &mut self,
+        service: Service,
+        retry_after: Option<&str>,
+    ) -> Option<Duration> {
+        let cooldown = cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
+        let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
+        self.cooldowns.insert(service, until);
+        cooldown
     }
 
     fn call(
@@ -973,7 +981,10 @@ mod tests {
     fn alpaca_cooldown_blocks_bars_and_actions_through_one_service()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut provider = offline_live_provider();
-        provider.cooldowns.insert(Service::Alpaca, None);
+        assert_eq!(
+            provider.register_cooldown(Service::Alpaca, Some("90")),
+            Some(Duration::from_secs(90))
+        );
         for (dataset, endpoint) in [
             (Dataset::Prices, "v2/stocks/bars"),
             (Dataset::Splits, "v1/corporate-actions"),
