@@ -758,7 +758,7 @@ mod staged_sec_tests {
         )?;
         let manifest = json!({
             "synthetic": true,
-            "description": "staged SEC Company Facts payload lifetime regression",
+            "description": "synthetic staged SEC Company Facts payload lifetime regression",
             "payloads": [
                 {
                     "source": "sec",
