@@ -473,12 +473,12 @@ fn sec_sources(
     };
     let facts_index = collector.fetch(provider, &facts_request)?;
     let facts_payload = if let Some(index) = facts_index {
-        let payload = collector.payload(index)?;
-        let parsed = sec::validate_companyfacts(payload, cik);
+        let payload = collector.payload(index)?.clone();
+        let parsed = sec::validate_companyfacts(&payload, cik);
         if let Err(error) = parsed {
             collector.parse_gap(&facts_request, &error)?;
         }
-        Some(payload.clone())
+        Some(payload)
     } else {
         None
     };
