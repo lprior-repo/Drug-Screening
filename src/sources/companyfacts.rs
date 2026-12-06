@@ -696,14 +696,14 @@ fn map_field(
         UnitKind::Shares => "shares",
     };
     let mut fact_values = Vec::new();
-    let mut absent_tags = 0usize;
+    let mut has_absent_tag = false;
     for concept in spec.concepts {
         match concept_value(gaap, concept, unit, spec.period, filing, period_end, as_of)? {
             Some(mut values) => fact_values.append(&mut values),
-            None => absent_tags += 1,
+            None => has_absent_tag = true,
         }
     }
-    if spec.combine == Combine::SumComponents && absent_tags > 0 {
+    if spec.combine == Combine::SumComponents && has_absent_tag {
         return Err(FieldFailure::Missing);
     }
     if fact_values.is_empty() {
@@ -917,7 +917,13 @@ fn valid_duration(start: &str, end: &str) -> bool {
     let Ok(end_date) = parse_date(end) else {
         return false;
     };
-    (350..=380).contains(&(end_date - start_date).whole_days())
+    let Some(days) = end_date
+        .to_julian_day()
+        .checked_sub(start_date.to_julian_day())
+    else {
+        return false;
+    };
+    (350..=380).contains(&days)
 }
 
 fn parse_date(value: &str) -> Result<time::Date> {
