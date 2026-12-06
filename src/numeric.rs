@@ -664,7 +664,6 @@ fn screen_one(
         valuation_price,
         &snapshot.as_of,
         policy,
-        false,
         require_complete_split_history,
     )?;
     let growth = growth_lens(
@@ -1950,7 +1949,6 @@ fn value_lens(
     valuation_price: Option<Decimal>,
     as_of: &str,
     policy: &Policy,
-    _growth: bool,
     require_complete_split_history: bool,
 ) -> Result<ValueLens> {
     let Some(operating) = amount(normalized) else {
