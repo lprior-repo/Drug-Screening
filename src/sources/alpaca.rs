@@ -13,7 +13,10 @@
 //! [corporate actions](https://docs.alpaca.markets/us/reference/corporateactions-1).
 //! The Basic tier documents 200 calls per minute for historical requests.
 
-use std::{collections::BTreeMap, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+};
 
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -28,13 +31,18 @@ use crate::{
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::parse::add_gap;
+use super::{
+    collect::Collector,
+    transport::{Provider, Request, Service},
+};
 
 const MAX_PAGES: usize = 128;
 const MAX_BARS_PER_SYMBOL: usize = 5_000;
 const MAX_ACTIONS_PER_SYMBOL: usize = 5_000;
 const MAX_PAGE_TOKEN_BYTES: usize = 512;
+const MAX_FETCH_PAGES: usize = 32;
+const MAX_REQUESTED_TICKERS: usize = 1_000;
 pub(super) const MAX_SYMBOLS_PER_BAR_QUERY: usize = 100;
-pub(super) const BASIC_CALLS_PER_MINUTE: u32 = 200;
 const DOCUMENTED_BAR_HISTORY_START: &str = "2016-01-01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +122,6 @@ impl BarQuery {
             ("feed", "sip".into()),
             ("currency", "USD".into()),
             ("limit", self.limit.to_string()),
-            ("sort", "asc".into()),
         ];
         if let Some(page_token) = page_token.filter(|token| !token.is_empty()) {
             params.push(("page_token", page_token.into()));
@@ -129,19 +136,37 @@ pub(super) fn split_params(
     end: &str,
     page_token: Option<&str>,
 ) -> Result<Vec<(&'static str, String)>> {
+    split_params_many(&[ticker.to_owned()], start, end, page_token)
+}
+
+fn split_params_many(
+    symbols: &[String],
+    start: &str,
+    end: &str,
+    page_token: Option<&str>,
+) -> Result<Vec<(&'static str, String)>> {
     validate_date(start)?;
     validate_date(end)?;
-    if start > end
-        || ticker.is_empty()
-        || ticker.len() > 20
-        || !ticker.bytes().all(|byte| {
-            byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
-        })
-    {
+    if start > end || symbols.is_empty() || symbols.len() > MAX_SYMBOLS_PER_BAR_QUERY {
         return Err(Error::Invalid("invalid Alpaca split query scope".into()));
     }
+    let mut unique = BTreeSet::new();
+    for symbol in symbols {
+        if symbol.is_empty()
+            || symbol.len() > 20
+            || !symbol.bytes().all(|byte| {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+            })
+            || !unique.insert(symbol)
+        {
+            return Err(Error::Invalid("invalid Alpaca split query ticker".into()));
+        }
+    }
     let mut params = vec![
-        ("symbols", ticker.into()),
+        (
+            "symbols",
+            unique.into_iter().cloned().collect::<Vec<_>>().join(","),
+        ),
         (
             "types",
             "forward_split,reverse_split,unit_split,stock_dividend".into(),
@@ -175,6 +200,279 @@ pub(super) struct ParsedMarketData {
     pub split_coverage: SplitHistoryCoverage,
 }
 
+/// Fetch current Alpaca observations for the supplied listed share classes.
+/// Requests are grouped by symbol, bounded to 32 linked pages per family and
+/// stop on the shared transport cooldown after a 429. Every response is first
+/// recorded by Collector, so raw evidence and attempt/gap attributions survive
+/// even when a page cannot be parsed.
+pub(super) fn acquire_free_market_data(
+    provider: &mut Provider,
+    collector: &mut Collector,
+    tickers: &[String],
+    price_start: &str,
+    split_start: &str,
+    as_of: &str,
+) -> Result<BTreeMap<String, ParsedMarketData>> {
+    validate_date(price_start)?;
+    validate_date(split_start)?;
+    validate_date(as_of)?;
+    if price_start > as_of || split_start > as_of || tickers.len() > MAX_REQUESTED_TICKERS {
+        return Err(Error::Invalid("invalid Alpaca acquisition bounds".into()));
+    }
+    let mut unique = BTreeSet::new();
+    for ticker in tickers {
+        if ticker.is_empty()
+            || ticker.len() > 20
+            || !ticker.bytes().all(|byte| {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+            })
+            || !unique.insert(ticker.clone())
+        {
+            return Err(Error::Invalid(
+                "Alpaca acquisition requires unique uppercase US tickers".into(),
+            ));
+        }
+    }
+    let tickers = unique.into_iter().collect::<Vec<_>>();
+    let mut prices = BTreeMap::<String, (Observation, Option<String>)>::new();
+    let mut split_results = BTreeMap::<String, Vec<Split>>::new();
+
+    for symbols in tickers.chunks(MAX_SYMBOLS_PER_BAR_QUERY) {
+        let query = BarQuery::new(symbols.to_vec(), price_start, as_of, 10_000)?;
+        let mut candidates = symbols
+            .iter()
+            .map(|ticker| (ticker.clone(), CloseCandidates::default()))
+            .collect::<BTreeMap<_, _>>();
+        let mut parse_failed = BTreeSet::new();
+        let (complete, received_pages) = fetch_bar_pages(
+            provider,
+            collector,
+            &query,
+            as_of,
+            &mut candidates,
+            &mut parse_failed,
+        )?;
+        for ticker in symbols {
+            let candidate = candidates
+                .get(ticker)
+                .ok_or_else(|| Error::Integrity("Alpaca close candidate missing".into()))?;
+            let (price, date) = finish_close(
+                ticker,
+                &query,
+                candidate,
+                (complete || received_pages == 0) && !parse_failed.contains(ticker),
+                &mut collector.gaps,
+            )?;
+            prices.insert(ticker.clone(), (price, date));
+        }
+    }
+
+    for symbols in tickers.chunks(MAX_SYMBOLS_PER_BAR_QUERY) {
+        let allowed_symbols = symbols.iter().cloned().collect::<BTreeSet<_>>();
+        let mut candidates = symbols
+            .iter()
+            .map(|ticker| (ticker.clone(), SplitCandidates::default()))
+            .collect::<BTreeMap<_, _>>();
+        let mut parse_failed = BTreeSet::new();
+        let (complete, received_pages) = fetch_split_pages(
+            provider,
+            collector,
+            symbols,
+            &allowed_symbols,
+            split_start,
+            as_of,
+            &mut candidates,
+            &mut parse_failed,
+        )?;
+        for ticker in symbols {
+            let candidate = candidates
+                .get(ticker)
+                .ok_or_else(|| Error::Integrity("Alpaca split candidate missing".into()))?;
+            let splits = finish_splits(
+                ticker,
+                candidate,
+                (complete || received_pages == 0) && !parse_failed.contains(ticker),
+                &mut collector.gaps,
+            )?;
+            split_results.insert(ticker.clone(), splits);
+        }
+    }
+
+    let mut parsed = BTreeMap::new();
+    for ticker in tickers {
+        let (price, price_date) = prices
+            .remove(&ticker)
+            .ok_or_else(|| Error::Integrity("Alpaca price result missing".into()))?;
+        let splits = split_results
+            .remove(&ticker)
+            .ok_or_else(|| Error::Integrity("Alpaca split result missing".into()))?;
+        let split_coverage = SplitHistoryCoverage {
+            from_date: Some(split_start.into()),
+            through_date: as_of.into(),
+            complete: false,
+            source: "alpaca:corporate_actions".into(),
+            limitation: Some("Alpaca corporate actions have no documented complete-history guarantee; returned split events are known events only".into()),
+        };
+        add_gap(
+            &mut collector.gaps,
+            Some(&ticker),
+            Dataset::Splits,
+            "split_history_coverage_unverified",
+            format!(
+                "Alpaca split events queried from {split_start} through {as_of}; complete history is unverified, so split-dependent value comparison is withheld"
+            ),
+        )?;
+        parsed.insert(
+            ticker,
+            ParsedMarketData {
+                price,
+                price_date,
+                splits,
+                split_coverage,
+            },
+        );
+    }
+    Ok(parsed)
+}
+
+fn fetch_bar_pages(
+    provider: &mut Provider,
+    collector: &mut Collector,
+    query: &BarQuery,
+    as_of: &str,
+    candidates: &mut BTreeMap<String, CloseCandidates>,
+    parse_failed: &mut BTreeSet<String>,
+) -> Result<(bool, usize)> {
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens = BTreeSet::new();
+    let mut received_pages: usize = 0;
+    for _ in 0..MAX_FETCH_PAGES {
+        if let Some(token) = &page_token
+            && (token.len() > MAX_PAGE_TOKEN_BYTES || !seen_tokens.insert(token.clone()))
+        {
+            return Ok((false, received_pages));
+        }
+        let request = Request {
+            dataset: Dataset::Prices,
+            subject: None,
+            service: Service::Alpaca,
+            endpoint: "v2/stocks/bars".into(),
+            query: query.params(page_token.as_deref()),
+        };
+        let Some(index) = collector.fetch(provider, &request)? else {
+            return Ok((false, received_pages));
+        };
+        received_pages = received_pages
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("Alpaca bar page count overflow".into()))?;
+        let payload = collector.payload(index)?.clone();
+        for (ticker, candidate) in candidates.iter_mut() {
+            if let Err(error) = parse_close_page(
+                ticker,
+                query,
+                &payload,
+                as_of,
+                candidate,
+                &mut collector.gaps,
+            ) {
+                collector.parse_gap(&request, &error)?;
+                parse_failed.insert(ticker.clone());
+            }
+        }
+        match next_page_token(&payload) {
+            Ok(None) => return Ok((true, received_pages)),
+            Ok(Some(next)) if next.len() <= MAX_PAGE_TOKEN_BYTES => page_token = Some(next),
+            Ok(Some(_)) | Err(_) => {
+                let error =
+                    Error::Source("Alpaca bar page token is invalid or exceeds its bound".into());
+                collector.parse_gap(&request, &error)?;
+                return Ok((false, received_pages));
+            }
+        }
+    }
+    Ok((false, received_pages))
+}
+
+fn fetch_split_pages(
+    provider: &mut Provider,
+    collector: &mut Collector,
+    symbols: &[String],
+    allowed_symbols: &BTreeSet<String>,
+    split_start: &str,
+    as_of: &str,
+    candidates: &mut BTreeMap<String, SplitCandidates>,
+    parse_failed: &mut BTreeSet<String>,
+) -> Result<(bool, usize)> {
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens = BTreeSet::new();
+    let mut received_pages: usize = 0;
+    for _ in 0..MAX_FETCH_PAGES {
+        if let Some(token) = &page_token
+            && (token.len() > MAX_PAGE_TOKEN_BYTES || !seen_tokens.insert(token.clone()))
+        {
+            return Ok((false, received_pages));
+        }
+        let request = Request {
+            dataset: Dataset::Splits,
+            subject: None,
+            service: Service::Alpaca,
+            endpoint: "v1/corporate-actions".into(),
+            query: split_params_many(symbols, split_start, as_of, page_token.as_deref())?,
+        };
+        let Some(index) = collector.fetch(provider, &request)? else {
+            return Ok((false, received_pages));
+        };
+        received_pages = received_pages
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("Alpaca corporate-action page count overflow".into()))?;
+        let payload = collector.payload(index)?.clone();
+        for (ticker, candidate) in candidates.iter_mut() {
+            if let Err(error) = parse_split_page(
+                ticker,
+                allowed_symbols,
+                &payload,
+                split_start,
+                as_of,
+                candidate,
+                &mut collector.gaps,
+            ) {
+                collector.parse_gap(&request, &error)?;
+                parse_failed.insert(ticker.clone());
+            }
+        }
+        match next_page_token(&payload) {
+            Ok(None) => return Ok((true, received_pages)),
+            Ok(Some(next)) if next.len() <= MAX_PAGE_TOKEN_BYTES => page_token = Some(next),
+            Ok(Some(_)) | Err(_) => {
+                let error = Error::Source(
+                    "Alpaca corporate-action page token is invalid or exceeds its bound".into(),
+                );
+                collector.parse_gap(&request, &error)?;
+                return Ok((false, received_pages));
+            }
+        }
+    }
+    Ok((false, received_pages))
+}
+
+fn next_page_token(payload: &RawPayload) -> Result<Option<String>> {
+    let body = response_json(payload)?;
+    match body.get("next_page_token") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(token))
+            if !token.is_empty()
+                && token.len() <= MAX_PAGE_TOKEN_BYTES
+                && !token.chars().any(char::is_control) =>
+        {
+            Ok(Some(token.clone()))
+        }
+        Some(Value::String(token)) if token.is_empty() => Ok(None),
+        Some(_) => Err(Error::Source(
+            "Alpaca page token has an invalid shape".into(),
+        )),
+    }
+}
+
 pub(super) fn parse_symbol_market_data(
     ticker: &str,
     bar_query: &BarQuery,
@@ -199,7 +497,10 @@ pub(super) fn parse_symbol_market_data(
         from_date: Some(split_start.into()),
         through_date: as_of.into(),
         complete: false,
-        source: "alpaca:corporate_actions".into(),
+        source: split_pages
+            .first()
+            .map(|page| page.payload.reference.source.clone())
+            .unwrap_or_else(|| "alpaca:corporate_actions".into()),
         limitation: Some("Alpaca exposes split events and pagination but does not document a complete historical-coverage guarantee; no event absence is inferred".into()),
     };
     add_gap(
@@ -226,6 +527,24 @@ fn parse_close(
     as_of: &str,
     gaps: &mut Vec<Gap>,
 ) -> Result<(Observation, Option<String>)> {
+    validate_bar_query(query, as_of)?;
+    let complete = pagination_complete(pages)?;
+    let mut candidates = CloseCandidates::default();
+    if complete {
+        for page in pages {
+            parse_close_page(ticker, query, page.payload, as_of, &mut candidates, gaps)?;
+        }
+    }
+    finish_close(ticker, query, &candidates, complete, gaps)
+}
+
+#[derive(Default)]
+pub(super) struct CloseCandidates {
+    closes: BTreeMap<String, (Decimal, String, String, String, String)>,
+    counted_bars: usize,
+}
+
+fn validate_bar_query(query: &BarQuery, as_of: &str) -> Result<()> {
     if query.feed != Feed::Sip
         || query.adjustment != Adjustment::Raw
         || query.currency != "USD"
@@ -235,7 +554,98 @@ fn parse_close(
             "Alpaca close must use SIP, raw adjustment, USD and a nonfuture end date".into(),
         ));
     }
-    if !pagination_complete(pages)? {
+    Ok(())
+}
+
+pub(super) fn parse_close_page(
+    ticker: &str,
+    query: &BarQuery,
+    payload: &RawPayload,
+    as_of: &str,
+    candidates: &mut CloseCandidates,
+    gaps: &mut Vec<Gap>,
+) -> Result<()> {
+    validate_bar_query(query, as_of)?;
+    if payload.reference.dataset != Dataset::Prices
+        || !source_matches(&payload.reference.source, "alpaca:historical_sip")
+    {
+        return Err(Error::Source(
+            "Alpaca bar page has a non-price dataset".into(),
+        ));
+    }
+    let body = response_json(payload)?;
+    let bars = body
+        .get("bars")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Source("Alpaca bars response lacks bars object".into()))?;
+    let Some(rows) = bars.get(ticker) else {
+        return Ok(());
+    };
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| Error::Source("Alpaca bars for symbol are not an array".into()))?;
+    candidates.counted_bars = candidates
+        .counted_bars
+        .checked_add(rows.len())
+        .ok_or_else(|| Error::Limit("Alpaca bar count overflow".into()))?;
+    if candidates.counted_bars > MAX_BARS_PER_SYMBOL {
+        return Err(Error::Limit("Alpaca bars per symbol".into()));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        let timestamp = row
+            .get("t")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
+        OffsetDateTime::parse(timestamp, &Rfc3339)
+            .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+        let date = timestamp
+            .split_once('T')
+            .map(|(date, _)| date)
+            .ok_or_else(|| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+        validate_date(date)?;
+        if date < query.start.as_str() || date > query.end.as_str() || date > as_of {
+            continue;
+        }
+        let close = decimal(row.get("c"))
+            .ok_or_else(|| Error::Source("Alpaca close is absent or not decimal".into()))?;
+        if close <= Decimal::ZERO {
+            add_gap(
+                gaps,
+                Some(ticker),
+                Dataset::Prices,
+                "invalid_market_close",
+                format!("Alpaca daily close for {date} is not positive"),
+            )?;
+            continue;
+        }
+        let location = format!("/bars/{ticker}/{index}/c");
+        if let Some((prior, _, _, _, _)) = candidates.closes.insert(
+            date.into(),
+            (
+                close,
+                location,
+                payload.reference.hash.clone(),
+                payload.reference.source.clone(),
+                payload.reference.retrieved_at.clone(),
+            ),
+        ) && prior != close
+        {
+            return Err(Error::Source(
+                "conflicting Alpaca closes for duplicate symbol/date".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finish_close(
+    ticker: &str,
+    query: &BarQuery,
+    candidates: &CloseCandidates,
+    complete: bool,
+    gaps: &mut Vec<Gap>,
+) -> Result<(Observation, Option<String>)> {
+    if !complete {
         add_gap(
             gaps,
             Some(ticker),
@@ -250,79 +660,8 @@ fn parse_close(
             None,
         ));
     }
-    let mut closes = BTreeMap::<String, (Decimal, String, String, String)>::new();
-    let mut counted_bars: usize = 0;
-    for page in pages {
-        if page.payload.reference.dataset != Dataset::Prices
-            || page.payload.reference.source != "alpaca:historical_sip"
-        {
-            return Err(Error::Source(
-                "Alpaca bar page has a non-price dataset".into(),
-            ));
-        }
-        let body = response_json(page.payload)?;
-        let bars = body
-            .get("bars")
-            .and_then(Value::as_object)
-            .ok_or_else(|| Error::Source("Alpaca bars response lacks bars object".into()))?;
-        let Some(rows) = bars.get(ticker) else {
-            continue;
-        };
-        let rows = rows
-            .as_array()
-            .ok_or_else(|| Error::Source("Alpaca bars for symbol are not an array".into()))?;
-        counted_bars = counted_bars
-            .checked_add(rows.len())
-            .ok_or_else(|| Error::Limit("Alpaca bar count overflow".into()))?;
-        if counted_bars > MAX_BARS_PER_SYMBOL {
-            return Err(Error::Limit("Alpaca bars per symbol".into()));
-        }
-        for (index, row) in rows.iter().enumerate() {
-            let timestamp = row
-                .get("t")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
-            OffsetDateTime::parse(timestamp, &Rfc3339)
-                .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
-            let date = timestamp
-                .split_once('T')
-                .map(|(date, _)| date)
-                .ok_or_else(|| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
-            validate_date(date)?;
-            if date < query.start.as_str() || date > query.end.as_str() || date > as_of {
-                continue;
-            }
-            let close = decimal(row.get("c"))
-                .ok_or_else(|| Error::Source("Alpaca close is absent or not decimal".into()))?;
-            if close <= Decimal::ZERO {
-                add_gap(
-                    gaps,
-                    Some(ticker),
-                    Dataset::Prices,
-                    "invalid_market_close",
-                    format!("Alpaca daily close for {date} is not positive"),
-                )?;
-                continue;
-            }
-            let location = format!("/bars/{ticker}/{index}/c");
-            if let Some((prior, _, _, _)) = closes.insert(
-                date.into(),
-                (
-                    close,
-                    location,
-                    page.payload.reference.hash.clone(),
-                    page.payload.reference.retrieved_at.clone(),
-                ),
-            ) && prior != close
-            {
-                return Err(Error::Source(
-                    "conflicting Alpaca closes for duplicate symbol/date".into(),
-                ));
-            }
-        }
-    }
-    let Some((date, (amount, location, payload_hash, retrieved_at))) =
-        closes.into_iter().next_back()
+    let Some((date, (amount, location, payload_hash, source, retrieved_at))) =
+        candidates.closes.iter().next_back()
     else {
         add_gap(
             gaps,
@@ -343,14 +682,14 @@ fn parse_close(
     };
     Ok((
         Observation::Value {
-            amount,
+            amount: *amount,
             provenance: Provenance {
-                payload_hash,
-                source: "alpaca:historical_sip".into(),
-                location,
+                payload_hash: payload_hash.clone(),
+                source: source.clone(),
+                location: location.clone(),
                 fiscal_period: Some(date.clone()),
                 unit: "USD_per_share".into(),
-                retrieved_at,
+                retrieved_at: retrieved_at.clone(),
                 transformations: vec![
                     "Alpaca historical 1Day SIP bar".into(),
                     "adjustment=raw; no split or dividend adjustment".into(),
@@ -358,7 +697,7 @@ fn parse_close(
                 ],
             },
         },
-        Some(date),
+        Some(date.clone()),
     ))
 }
 
@@ -369,7 +708,8 @@ fn parse_known_splits(
     as_of: &str,
     gaps: &mut Vec<Gap>,
 ) -> Result<Vec<Split>> {
-    if !pagination_complete(pages)? {
+    let complete = pagination_complete(pages)?;
+    if !complete {
         add_gap(
             gaps,
             Some(ticker),
@@ -378,102 +718,162 @@ fn parse_known_splits(
             "Alpaca corporate-action pagination is incomplete; returned split events are a partial known-event list",
         )?;
     }
-    let mut events = BTreeMap::<String, Split>::new();
-    let mut counted: usize = 0;
+    let allowed_symbols = [ticker.to_owned()].into_iter().collect();
+    let mut candidates = SplitCandidates::default();
     for page in pages {
-        if page.payload.reference.dataset != Dataset::Splits
-            || page.payload.reference.source != "alpaca:corporate_actions"
-        {
-            return Err(Error::Source(
-                "Alpaca split page has a non-split dataset".into(),
-            ));
-        }
-        let body = response_json(page.payload)?;
-        let action_root = body
-            .get("corporate_actions")
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::Source("Alpaca response lacks corporate_actions object".into())
-            })?;
-        for kind in ["forward_splits", "reverse_splits"] {
-            let Some(rows) = action_root.get(kind).and_then(Value::as_array) else {
-                continue;
-            };
-            counted = counted
-                .checked_add(rows.len())
-                .ok_or_else(|| Error::Limit("Alpaca split count overflow".into()))?;
-            if counted > MAX_ACTIONS_PER_SYMBOL {
-                return Err(Error::Limit("Alpaca split action count".into()));
-            }
-            for (index, row) in rows.iter().enumerate() {
-                if row.get("symbol").and_then(Value::as_str) != Some(ticker) {
-                    add_gap(
-                        gaps,
-                        Some(ticker),
-                        Dataset::Splits,
-                        "market_action_identity_mismatch",
-                        "Alpaca split event symbol does not match the requested security",
-                    )?;
-                    continue;
-                }
-                let date = row
-                    .get("ex_date")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Error::Source("Alpaca split ex_date missing".into()))?;
-                validate_date(date)?;
-                if date < split_start || date > as_of {
-                    continue;
-                }
-                let numerator = ratio_observation(
-                    row.get("new_rate"),
-                    page.payload,
-                    ticker,
-                    date,
-                    &format!("/corporate_actions/{kind}/{index}/new_rate"),
-                    gaps,
-                )?;
-                let denominator = ratio_observation(
-                    row.get("old_rate"),
-                    page.payload,
-                    ticker,
-                    date,
-                    &format!("/corporate_actions/{kind}/{index}/old_rate"),
-                    gaps,
-                )?;
-                let split = Split {
-                    date: date.into(),
-                    numerator,
-                    denominator,
-                };
-                if events.insert(date.into(), split).is_some() {
-                    return Err(Error::Source(
-                        "duplicate Alpaca split event ex-date for symbol".into(),
-                    ));
-                }
-            }
-        }
-        for unsupported in ["unit_splits", "stock_dividends"] {
-            if action_root
-                .get(unsupported)
-                .and_then(Value::as_array)
-                .is_some_and(|rows| {
-                    rows.iter()
-                        .any(|row| row.get("symbol").and_then(Value::as_str) == Some(ticker))
-                })
-            {
+        parse_split_page(
+            ticker,
+            &allowed_symbols,
+            page.payload,
+            split_start,
+            as_of,
+            &mut candidates,
+            gaps,
+        )?;
+    }
+    finish_splits(ticker, &candidates, complete, gaps)
+}
+
+#[derive(Default)]
+pub(super) struct SplitCandidates {
+    events: BTreeMap<String, Split>,
+    counted: usize,
+}
+
+pub(super) fn parse_split_page(
+    ticker: &str,
+    allowed_symbols: &std::collections::BTreeSet<String>,
+    payload: &RawPayload,
+    split_start: &str,
+    as_of: &str,
+    candidates: &mut SplitCandidates,
+    gaps: &mut Vec<Gap>,
+) -> Result<()> {
+    if payload.reference.dataset != Dataset::Splits
+        || !source_matches(&payload.reference.source, "alpaca:corporate_actions")
+    {
+        return Err(Error::Source(
+            "Alpaca split page has a non-split dataset".into(),
+        ));
+    }
+    let body = response_json(payload)?;
+    let action_root = body
+        .get("corporate_actions")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Source("Alpaca response lacks corporate_actions object".into()))?;
+    for kind in ["forward_splits", "reverse_splits"] {
+        let Some(rows) = action_root.get(kind).and_then(Value::as_array) else {
+            continue;
+        };
+        for (index, row) in rows.iter().enumerate() {
+            let Some(symbol) = row.get("symbol").and_then(Value::as_str) else {
                 add_gap(
                     gaps,
                     Some(ticker),
                     Dataset::Splits,
-                    "unsupported_share_change_action",
-                    format!(
-                        "Alpaca returned {unsupported}; this event is not converted to a stock split ratio"
-                    ),
+                    "market_action_identity_mismatch",
+                    "Alpaca split event is missing its requested security identity",
                 )?;
+                continue;
+            };
+            if !allowed_symbols.contains(symbol) {
+                add_gap(
+                    gaps,
+                    Some(ticker),
+                    Dataset::Splits,
+                    "market_action_identity_mismatch",
+                    "Alpaca split event symbol is outside the requested security batch",
+                )?;
+                continue;
+            }
+            if symbol != ticker {
+                continue;
+            }
+            candidates.counted = candidates
+                .counted
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("Alpaca split count overflow".into()))?;
+            if candidates.counted > MAX_ACTIONS_PER_SYMBOL {
+                return Err(Error::Limit("Alpaca split action count".into()));
+            }
+            let date = row
+                .get("ex_date")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Source("Alpaca split ex_date missing".into()))?;
+            validate_date(date)?;
+            if date < split_start || date > as_of {
+                continue;
+            }
+            let numerator = ratio_observation(
+                row.get("new_rate"),
+                payload,
+                ticker,
+                date,
+                &format!("/corporate_actions/{kind}/{index}/new_rate"),
+                gaps,
+            )?;
+            let denominator = ratio_observation(
+                row.get("old_rate"),
+                payload,
+                ticker,
+                date,
+                &format!("/corporate_actions/{kind}/{index}/old_rate"),
+                gaps,
+            )?;
+            let split = Split {
+                date: date.into(),
+                numerator,
+                denominator,
+            };
+            if candidates.events.insert(date.into(), split).is_some() {
+                return Err(Error::Source(
+                    "duplicate Alpaca split event ex-date for symbol".into(),
+                ));
             }
         }
     }
-    Ok(events.into_values().collect())
+    for unsupported in ["unit_splits", "stock_dividends"] {
+        if action_root
+            .get(unsupported)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.get("symbol")
+                        .and_then(Value::as_str)
+                        .is_some_and(|symbol| allowed_symbols.contains(symbol) && symbol == ticker)
+                })
+            })
+        {
+            add_gap(
+                gaps,
+                Some(ticker),
+                Dataset::Splits,
+                "unsupported_share_change_action",
+                format!(
+                    "Alpaca returned {unsupported}; this event is not converted to a stock split ratio"
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finish_splits(
+    ticker: &str,
+    candidates: &SplitCandidates,
+    complete: bool,
+    gaps: &mut Vec<Gap>,
+) -> Result<Vec<Split>> {
+    if !complete {
+        add_gap(
+            gaps,
+            Some(ticker),
+            Dataset::Splits,
+            "market_data_pages_incomplete",
+            "Alpaca corporate-action pagination is incomplete; returned split events are a partial known-event list",
+        )?;
+    }
+    Ok(candidates.events.values().cloned().collect())
 }
 
 fn ratio_observation(
@@ -512,7 +912,7 @@ fn ratio_observation(
         amount,
         provenance: Provenance {
             payload_hash: payload.reference.hash.clone(),
-            source: "alpaca:corporate_actions".into(),
+            source: payload.reference.source.clone(),
             location: location.into(),
             fiscal_period: Some(date.into()),
             unit: "ratio".into(),
@@ -570,8 +970,8 @@ fn pagination_complete(pages: &[Page<'_>]) -> Result<bool> {
 }
 
 fn response_json(payload: &RawPayload) -> Result<Value> {
-    if payload.reference.source != "alpaca:historical_sip"
-        && payload.reference.source != "alpaca:corporate_actions"
+    if !source_matches(&payload.reference.source, "alpaca:historical_sip")
+        && !source_matches(&payload.reference.source, "alpaca:corporate_actions")
     {
         return Err(Error::Source(
             "payload is not an Alpaca market-data response".into(),
@@ -587,10 +987,18 @@ fn response_json(payload: &RawPayload) -> Result<Value> {
     Ok(body)
 }
 
+fn source_matches(actual: &str, expected: &str) -> bool {
+    actual == expected
+        || actual
+            .strip_prefix("synthetic:")
+            .is_some_and(|source| source == expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use tempfile::tempdir;
 
     fn payload(source: &str, dataset: Dataset, body: Value) -> Result<RawPayload> {
         RawPayload::new(
@@ -626,6 +1034,83 @@ mod tests {
                 "reverse_splits":[],"unit_splits":[],"stock_dividends":[]
             },"next_page_token":null}),
         )
+    }
+
+    #[test]
+    fn fixture_acquisition_retains_batched_raw_payloads_and_named_split_gap() -> Result<()> {
+        let temp = tempdir()?;
+        let bars_first = json!({
+            "bars": {"ABC": [{"t":"2026-12-03T05:00:00Z","c":13.25}]},
+            "next_page_token": "bars-next"
+        });
+        let bars_second = json!({
+            "bars": {"ABC": [{"t":"2026-12-04T05:00:00Z","c":13.5}]},
+            "next_page_token": null
+        });
+        let splits = json!({
+            "corporate_actions": {
+                "forward_splits": [{"symbol":"ABC","ex_date":"2025-06-10","new_rate":4,"old_rate":1}],
+                "reverse_splits": [], "unit_splits": [], "stock_dividends": []
+            },
+            "next_page_token": null
+        });
+        std::fs::write(
+            temp.path().join("bars-first.json"),
+            serde_json::to_vec(&bars_first)?,
+        )?;
+        std::fs::write(
+            temp.path().join("bars-second.json"),
+            serde_json::to_vec(&bars_second)?,
+        )?;
+        std::fs::write(
+            temp.path().join("splits.json"),
+            serde_json::to_vec(&splits)?,
+        )?;
+        let manifest = json!({
+            "synthetic": true,
+            "description": "Synthetic Alpaca transport fixture",
+            "payloads": [
+                {"source":"alpaca","dataset":"prices","subject":null,"path":"bars-first.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v2/stocks/bars"},
+                {"source":"alpaca","dataset":"prices","subject":null,"path":"bars-second.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v2/stocks/bars","page_token":"bars-next"},
+                {"source":"alpaca","dataset":"splits","subject":null,"path":"splits.json","retrieved_at":"2026-12-05T00:00:00Z","status":200,"endpoint":"v1/corporate-actions"}
+            ]
+        });
+        std::fs::write(
+            temp.path().join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        let mut provider = Provider::fixture(temp.path())?;
+        let mut collector = Collector::new(3, None);
+        let parsed = acquire_free_market_data(
+            &mut provider,
+            &mut collector,
+            &["ABC".into()],
+            "2026-11-01",
+            "2014-01-01",
+            "2026-12-04",
+        )?;
+        let result = parsed
+            .get("ABC")
+            .ok_or_else(|| Error::Integrity("fixture ticker result missing".into()))?;
+        assert_eq!(
+            result.price.amount(),
+            Some(Decimal::new(135, 1)),
+            "gaps: {:?}; attempts: {:?}",
+            collector.gaps,
+            collector.attempts
+        );
+        assert_eq!(result.price_date.as_deref(), Some("2026-12-04"));
+        assert_eq!(result.splits.len(), 1);
+        assert!(!result.split_coverage.complete);
+        assert_eq!(collector.references.len(), 3);
+        assert!(collector.attempts.iter().all(|attempt| {
+            attempt.source.starts_with("synthetic:alpaca:")
+                && attempt.state == crate::model::AttemptState::Success
+        }));
+        assert!(collector.gaps.iter().any(|gap| {
+            gap.subject.as_deref() == Some("ABC") && gap.code == "split_history_coverage_unverified"
+        }));
+        Ok(())
     }
 
     #[test]
