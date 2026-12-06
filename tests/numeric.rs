@@ -5,7 +5,7 @@ use screener::{
     decision::{self, Status},
     model::{
         AnnualRecord, FilingEvidence, FinancialBasis, Observation, SecAnnualRecord, SecFactState,
-        SecFactValue, ShareBasisMetadata, ShareCountBasis, Split, sha256,
+        SecFactValue, ShareBasisMetadata, ShareCountBasis, Split, SplitHistoryCoverage, sha256,
     },
     numeric::{NumericValue, screen},
     policy,
@@ -1376,6 +1376,15 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
     )?
     .snapshot;
     base.financial_basis = Some(FinancialBasis::SecCompanyFacts);
+    for security in &mut base.securities {
+        security.split_history_coverage = Some(SplitHistoryCoverage {
+            from_date: Some("2014-12-02".into()),
+            through_date: "2026-12-02".into(),
+            complete: true,
+            source: "synthetic:verified-splits".into(),
+            limitation: None,
+        });
+    }
     let issuer_id = base
         .securities
         .iter()
@@ -1397,6 +1406,32 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
     for annual in &mut issuer.annuals {
         annual.currency = "CAD".into();
     }
+    let full_security = base
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent when installing split control")?;
+    let price_provenance = match &full_security.price {
+        Observation::Value { provenance, .. } => provenance.clone(),
+        _ => return Err("FULL price unavailable for split control".into()),
+    };
+    let mut numerator_provenance = price_provenance.clone();
+    numerator_provenance.unit = "ratio".into();
+    numerator_provenance.fiscal_period = Some("2026-01-01".into());
+    numerator_provenance.location = "/synthetic/splits/0/numerator".into();
+    let mut denominator_provenance = numerator_provenance.clone();
+    denominator_provenance.location = "/synthetic/splits/0/denominator".into();
+    full_security.splits = vec![Split {
+        date: "2026-01-01".into(),
+        numerator: Observation::Value {
+            amount: Decimal::TWO,
+            provenance: numerator_provenance,
+        },
+        denominator: Observation::Value {
+            amount: Decimal::ONE,
+            provenance: denominator_provenance,
+        },
+    }];
 
     let usd_metrics = screen(&base, &policy)?;
     let usd_full = usd_metrics
@@ -1427,6 +1462,52 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
             .source_paths
             .contains(&format!("/securities/FULL/price"))
     }));
+
+    let mut unknown_split_basis = base.clone();
+    let full_security = unknown_split_basis
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent in unknown split case")?;
+    full_security.split_history_coverage = None;
+    let unknown_split_metrics = screen(&unknown_split_basis, &policy)?;
+    let unknown_split_full = unknown_split_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL unknown split metrics absent")?;
+    assert!(matches!(
+        unknown_split_full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    assert!(
+        unknown_split_full
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("split-history coverage is unknown"))
+    );
+
+    let mut incomplete_split_basis = base.clone();
+    let full_security = incomplete_split_basis
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent in incomplete split case")?;
+    full_security.split_history_coverage = Some(SplitHistoryCoverage {
+        from_date: Some("2014-12-02".into()),
+        through_date: "2026-12-02".into(),
+        complete: false,
+        source: "synthetic:partial-splits".into(),
+        limitation: Some("coverage gap in split history".into()),
+    });
+    let incomplete_split_metrics = screen(&incomplete_split_basis, &policy)?;
+    let incomplete_split_full = incomplete_split_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL incomplete split metrics absent")?;
+    assert!(matches!(
+        incomplete_split_full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
 
     let mut cad_basis = base.clone();
     let issuer = cad_basis

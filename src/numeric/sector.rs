@@ -188,7 +188,13 @@ fn sector_value(
             true,
         ));
     }
-    let Some(shares) = super::adjusted_shares(latest, security, &snapshot.as_of)? else {
+    let Some(shares) = super::adjusted_shares(
+        latest,
+        security,
+        &snapshot.as_of,
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
+    )?
+    else {
         return Ok((
             NumericValue::Missing("positive diluted shares unavailable".into()),
             true,
@@ -235,7 +241,13 @@ fn reit_value(
             true,
         ));
     }
-    let Some(shares) = super::adjusted_shares(latest, security, &snapshot.as_of)? else {
+    let Some(shares) = super::adjusted_shares(
+        latest,
+        security,
+        &snapshot.as_of,
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
+    )?
+    else {
         return Ok((
             NumericValue::Missing("positive diluted shares unavailable".into()),
             true,

@@ -478,6 +478,14 @@ fn annual_window_usd(issuer: &Issuer, window: usize) -> bool {
             .all(|annual| annual.currency == "USD")
 }
 
+fn split_history_usable(snapshot: &Snapshot, security: &Security) -> bool {
+    snapshot.financial_basis != Some(crate::model::FinancialBasis::SecCompanyFacts)
+        || security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.complete)
+}
+
 fn screen_one(
     issuer: &Issuer,
     security: &Security,
@@ -487,6 +495,8 @@ fn screen_one(
     effective_policy_hash: &str,
 ) -> Result<Metrics> {
     let legacy = semantics == NumericSemantics::Legacy;
+    let require_complete_split_history =
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
     let years = issuer.annuals.len();
     let normalization_years = policy.data.target_annual_years.min(years);
     let mut gaps = Vec::new();
@@ -509,7 +519,7 @@ fn screen_one(
     let unsupported_currency = !valuation_currency_supported;
     let valuation_price = if legacy {
         security.price.amount()
-    } else if valuation_currency_supported {
+    } else if valuation_currency_supported && split_history_usable(snapshot, security) {
         security.usd_price_per_share()
     } else {
         None
@@ -655,6 +665,7 @@ fn screen_one(
         &snapshot.as_of,
         policy,
         false,
+        require_complete_split_history,
     )?;
     let growth = growth_lens(
         issuer,
@@ -824,6 +835,7 @@ fn screen_one(
         &snapshot.as_of,
         dilution_years,
         semantics.is_historic(),
+        require_complete_split_history,
     )? {
         Some(rate) if rate > policy.quality.dilution_rate => {
             flags.push(if semantics.is_historic() {
@@ -880,6 +892,14 @@ fn screen_one(
         {
             gaps.push("positive current price unavailable".into());
         }
+    } else if snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts)
+        && security.price.amount().is_some()
+        && !split_history_usable(snapshot, security)
+    {
+        gaps.push(
+            "share basis unavailable because split-history coverage is unknown or incomplete"
+                .into(),
+        );
     } else if let Some(reason) = issuer.price_comparison_gap(security) {
         gaps.push(reason.into());
     } else if security.usd_price_per_share().is_none() {
@@ -1342,6 +1362,7 @@ fn split_adjusted_dilution(
     as_of: &str,
     years: u32,
     legacy: bool,
+    require_complete_split_history: bool,
 ) -> Result<Option<Decimal>> {
     let Some(end_offset) = usize::try_from(years).ok() else {
         return Ok(None);
@@ -1383,10 +1404,13 @@ fn split_adjusted_dilution(
     {
         return Ok(None);
     }
-    let Some(start_shares) = adjusted_shares(start, security, as_of)? else {
+    let Some(start_shares) =
+        adjusted_shares(start, security, as_of, require_complete_split_history)?
+    else {
         return Ok(None);
     };
-    let Some(end_shares) = adjusted_shares(end, security, as_of)? else {
+    let Some(end_shares) = adjusted_shares(end, security, as_of, require_complete_split_history)?
+    else {
         return Ok(None);
     };
     cagr(start_shares, end_shares, years, Decimal::ONE).map(Some)
@@ -1580,13 +1604,16 @@ fn growth_lens(
 ) -> Result<ValueLens> {
     let legacy = semantics.is_legacy();
     let historic = semantics.is_historic();
-    let valuation_price = if legacy {
-        security.price.amount()
-    } else if if semantics.is_current() {
+    let require_complete_split_history =
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
+    let currency_supported = if semantics.is_current() {
         annual_window_usd(issuer, 11)
     } else {
         issuer.has_supported_usd_annual_currency()
-    } {
+    };
+    let valuation_price = if legacy {
+        security.price.amount()
+    } else if currency_supported && split_history_usable(snapshot, security) {
         security.usd_price_per_share()
     } else {
         None
@@ -1803,6 +1830,7 @@ fn growth_lens(
         valuation_price,
         &snapshot.as_of,
         policy,
+        require_complete_split_history,
     )
 }
 
@@ -1810,7 +1838,16 @@ fn adjusted_shares(
     record: &crate::model::AnnualRecord,
     security: &Security,
     as_of: &str,
+    require_complete_split_history: bool,
 ) -> Result<Option<Decimal>> {
+    if require_complete_split_history
+        && !security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.complete)
+    {
+        return Ok(None);
+    }
     let Some(mut shares) =
         field(record, "weightedAverageShsOutDil").filter(|value| *value > Decimal::ZERO)
     else {
@@ -1914,6 +1951,7 @@ fn value_lens(
     as_of: &str,
     policy: &Policy,
     _growth: bool,
+    require_complete_split_history: bool,
 ) -> Result<ValueLens> {
     let Some(operating) = amount(normalized) else {
         return Ok(missing_lens("normalized operating income unavailable"));
@@ -1937,6 +1975,7 @@ fn value_lens(
         valuation_price,
         as_of,
         policy,
+        require_complete_split_history,
     )
 }
 
@@ -1947,8 +1986,10 @@ fn equity_lens_from_enterprise(
     valuation_price: Option<Decimal>,
     as_of: &str,
     policy: &Policy,
+    require_complete_split_history: bool,
 ) -> Result<ValueLens> {
-    let Some(shares) = adjusted_shares(year, security, as_of)? else {
+    let Some(shares) = adjusted_shares(year, security, as_of, require_complete_split_history)?
+    else {
         return Ok(missing_lens("positive diluted shares unavailable"));
     };
     let bridge_keys = [
@@ -2056,14 +2097,21 @@ fn anchors(
     policy: &Policy,
     semantics: NumericSemantics,
 ) -> Result<Anchors> {
+    let require_complete_split_history =
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
     let no = || {
         NumericValue::NotApplicable("anchor requires positive inputs or is sector specific".into())
     };
     let price = valuation_price;
     let shares = latest.and_then(|year| {
-        adjusted_shares(year, security, &snapshot.as_of)
-            .ok()
-            .flatten()
+        adjusted_shares(
+            year,
+            security,
+            &snapshot.as_of,
+            require_complete_split_history,
+        )
+        .ok()
+        .flatten()
     });
     let avg_income = average_real_net_income(issuer, snapshot, policy, semantics.is_historic())?;
     let cycle_average_pe = match (price, shares, avg_income) {
