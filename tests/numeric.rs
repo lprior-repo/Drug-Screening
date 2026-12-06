@@ -1463,6 +1463,40 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
             .contains(&format!("/securities/FULL/price"))
     }));
 
+    let mut positive_finance_lease = base.clone();
+    let issuer = positive_finance_lease
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent in positive lease case")?;
+    let latest = issuer
+        .sec_annuals
+        .last_mut()
+        .ok_or("FULL SEC annuals absent in positive lease case")?;
+    latest.fields.insert(
+        "capitalLeaseObligations".into(),
+        SecFactValue {
+            state: SecFactState::Value,
+            amount: Some(Decimal::from(1_000_000)),
+            unit: "USD".into(),
+            concepts: vec!["FinanceLeaseLiability".into()],
+            locations: vec!["/facts/us-gaap/FinanceLeaseLiability/units/USD/0".into()],
+            start_date: None,
+            reason: None,
+            transformations: vec!["reported total finance lease liability".into()],
+        },
+    );
+    let lease_metrics = screen(&positive_finance_lease, &policy)?;
+    let lease_full = lease_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent in positive lease case")?;
+    assert!(matches!(
+        lease_full.no_growth.value_per_share,
+        NumericValue::Missing(ref reason)
+            if reason.contains("financeLeasesOutsideDebt unavailable")
+    ));
+
     let mut unknown_split_basis = base.clone();
     let full_security = unknown_split_basis
         .securities

@@ -9,8 +9,9 @@
 //! expense uses the standalone `InterestExpense` concept (SEC definition:
 //! “Amount of the cost of borrowed funds accounted for as interest expense”);
 //! operating-only, non-operating-only, debt-only and combined interest/debt
-//! tags are not treated as aliases. Preferred stock and capital leases remain
-//! explicit unsupported mappings.
+//! tags are not treated as aliases. Preferred stock remains an explicit
+//! unsupported mapping. Capital lease obligations use only agreeing direct
+//! total concepts, never maturity buckets or component sums.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
@@ -179,13 +180,11 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "capitalLeaseObligations",
-        concepts: &[],
+        concepts: &["FinanceLeaseLiability", "CapitalLeaseObligations"],
         unit: UnitKind::Currency,
         period: PeriodKind::Instant,
         combine: Combine::AgreeingAliases,
-        unsupported: Some(
-            "unsupported: Company Facts lease tags do not safely distinguish the feed's capital-lease balance without risking overlap with debt",
-        ),
+        unsupported: None,
     },
     FieldSpec {
         name: "preferredStock",
@@ -440,6 +439,19 @@ pub fn map_companyfacts_annual(
                     sec_missing_value(spec, failure, reason)
                 }
             };
+            if spec.name == "capitalLeaseObligations"
+                && observation.state == SecFactState::Value
+                && observation
+                    .amount
+                    .is_some_and(|amount| amount > Decimal::ZERO)
+            {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: period_end.clone(),
+                    field: spec.name.into(),
+                    code: "sec_companyfacts_lease_bridge_scope_unverified".into(),
+                    reason: "positive finance lease liability is reported, but its overlap with total debt is not established; no financeLeasesOutsideDebt amount is inferred".into(),
+                });
+            }
             fields.insert(spec.name.to_owned(), observation);
         }
         result.sec_annuals.push(SecAnnualRecord {
@@ -1004,6 +1016,11 @@ fn unsupported_alternative_present(
         "totalStockholdersEquity" => {
             &["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
         }
+        "capitalLeaseObligations" => &[
+            "FinanceLeaseLiabilityCurrent",
+            "FinanceLeaseLiabilityNoncurrent",
+            "FinanceLeaseLiabilityPaymentsDue",
+        ],
         "intangibleAssets" => &["IntangibleAssetsNetIncludingGoodwill"],
         _ => &[],
     };
@@ -1035,6 +1052,9 @@ fn unsupported_alternative_reason(field: &str) -> &'static str {
         }
         "totalStockholdersEquity" => {
             "unsupported: equity including noncontrolling interests is not a substitute for StockholdersEquity"
+        }
+        "capitalLeaseObligations" => {
+            "unsupported: current/noncurrent lease components or undiscounted payments due do not substitute for the reported total FinanceLeaseLiability"
         }
         "intangibleAssets" => {
             "unsupported: intangible assets including goodwill cannot substitute for intangibleAssets excluding goodwill"
@@ -1263,6 +1283,148 @@ mod tests {
                 .iter()
                 .all(|spec| { !spec.concepts.is_empty() || spec.unsupported.is_some() })
         );
+    }
+
+    #[test]
+    fn finance_lease_liability_maps_only_the_direct_total_balance() {
+        // Archived original-report controls: WMT FY2026-01-31 (accession
+        // 0000104169-26-000055, payload 05aff527f9a1343daa31292b3747885b9dc4dade59223c65e2e142698f9fe93b),
+        // AAPL FY2026-09-26 (0000320193-26-000026), and O FY2025-12-31
+        // (0000726728-26-000011). FinanceLeaseLiability is defined as the
+        // present value of the lessee's discounted obligation. The deprecated
+        // CapitalLeaseObligations is the lease principal outstanding net of
+        // payments. Both are instant balances, unlike undiscounted payments
+        // due. Three FY2019 original filings have unequal native/legacy totals;
+        // those must remain conflicts, not be resolved by precedence.
+        let instant = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, None);
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let native = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12.50))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&native, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::new(125, 1)));
+        assert_eq!(lease.unit, "USD");
+        assert_eq!(lease.concepts, vec!["FinanceLeaseLiability"]);
+        assert_eq!(lease.locations.len(), 1);
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.period_end == PERIOD
+                && gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_lease_bridge_scope_unverified"
+        }));
+
+        // Real explicit-zero control: Ameriprise Financial FY2025 filing
+        // accession 0000820027-26-000016 (Company Facts SHA
+        // 7729bfe55baf46db0c1b48a4420ad29527210441ba214b99ee45d7dd9bb74060)
+        // reports an unsegmented USD FinanceLeaseLiability fixed zero at the
+        // balance-sheet date. This assertion exercises a present zero fact;
+        // an absent tag must remain Missing.
+        let observed_zero = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(0))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&observed_zero, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::ZERO));
+        assert!(!mapped.gaps.iter().any(|gap| {
+            gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_lease_bridge_scope_unverified"
+        }));
+
+        let legacy_total = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(9))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&legacy_total, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::from(9)));
+        assert_eq!(lease.concepts, vec!["CapitalLeaseObligations"]);
+
+        let agreeing_aliases = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(12))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&agreeing_aliases, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::from(12)));
+        assert_eq!(lease.concepts.len(), 2);
+        assert_eq!(lease.locations.len(), 2);
+
+        let conflicting_total = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(13))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&conflicting_total, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Conflict);
+        assert_eq!(lease.amount, None);
+        assert_eq!(lease.locations.len(), 2);
+
+        let components_only = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "FinanceLeaseLiabilityCurrent",
+                    "USD",
+                    vec![instant(json!(4))],
+                ),
+                (
+                    "FinanceLeaseLiabilityNoncurrent",
+                    "USD",
+                    vec![instant(json!(8))],
+                ),
+                (
+                    "FinanceLeaseLiabilityPaymentsDue",
+                    "USD",
+                    vec![instant(json!(16))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&components_only, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Missing);
+        assert_eq!(lease.amount, None);
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_mapping_unsupported"
+                && gap.reason.contains("undiscounted payments due")
+        }));
     }
 
     #[test]
