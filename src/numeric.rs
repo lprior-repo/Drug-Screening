@@ -350,21 +350,19 @@ fn unmapped_latest_sec_period(issuer: &Issuer, as_of: &str) -> Option<String> {
         .iter()
         .filter(|record| record.period_end.as_str() <= as_of)
         .max_by(|left, right| left.period_end.cmp(&right.period_end));
-    let Some(latest_period) = latest_filing_period
+    let latest_period = latest_filing_period
         .into_iter()
         .chain(latest_record.map(|record| record.period_end.as_str()))
-        .max()
-    else {
-        return None;
-    };
+        .max()?;
     let matching_records: Vec<_> = issuer
         .sec_annuals
         .iter()
         .filter(|record| record.period_end == latest_period)
         .collect();
-    let Some(record) = (matching_records.len() == 1)
-        .then(|| matching_records.first().copied())
-        .flatten()
+    let Some(record) = matching_records
+        .first()
+        .copied()
+        .filter(|_| matching_records.len() == 1)
     else {
         return Some(format!(
             "latest SEC annual period {latest_period} has no unique mapped record; no earlier period is substituted"
@@ -403,7 +401,11 @@ fn unmapped_latest_sec_period(issuer: &Issuer, as_of: &str) -> Option<String> {
                 "latest SEC annual period {latest_period} has ambiguous filing accessions; no earlier period is substituted"
             ));
         }
-        let filing = latest_filings[0];
+        let Some(filing) = latest_filings.first() else {
+            return Some(format!(
+                "latest SEC annual period {latest_period} has no eligible annual filing evidence; no earlier period is substituted"
+            ));
+        };
         if record.accession != filing.accession
             || record.form != filing.form
             || record.filing_date != filing.filing_date
