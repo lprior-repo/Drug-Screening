@@ -75,6 +75,8 @@ pub struct SecFactValue {
     pub locations: Vec<String>,
     pub start_date: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transformations: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -111,10 +113,14 @@ impl SecAnnualRecord {
                             fiscal_period: Some(self.period_end.clone()),
                             unit: fact.unit.clone(),
                             retrieved_at: self.retrieved_at.clone(),
-                            transformations: vec![format!(
-                                "SEC Company Facts accession {} ({})",
-                                self.accession, self.form
-                            )],
+                            transformations: {
+                                let mut transformations = fact.transformations.clone();
+                                transformations.push(format!(
+                                    "SEC Company Facts accession {} ({})",
+                                    self.accession, self.form
+                                ));
+                                transformations
+                            },
                         },
                     },
                     (_, _) => Observation::Missing {

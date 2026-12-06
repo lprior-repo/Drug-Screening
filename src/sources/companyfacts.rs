@@ -1,0 +1,1688 @@
+//! Deterministic, source-separated SEC Company Facts annual statement mapping.
+//!
+//! This mapper only accepts facts filed in an indexed annual filing for the
+//! exact fiscal period. It does not use comparative facts from later filings,
+//! infer zero, convert currency, or reconcile the result against feed data.
+//! Revenue is limited to `Revenues`; contract revenue and net sales are not
+//! interchangeable with total revenue. Net income is limited to
+//! `NetIncomeLoss`; `ProfitLoss` includes noncontrolling interests. Preferred
+//! stock and capital leases remain explicit unsupported mappings.
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Result};
+use crate::model::{
+    Dataset, FilingEvidence, RawPayload, SecAnnualRecord, SecFactState, SecFactValue, sha256,
+    validate_date,
+};
+
+use super::parse;
+
+const MAX_ANNUAL_FILINGS: usize = 2_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompanyFactsAnnualMappings {
+    pub sec_annuals: Vec<SecAnnualRecord>,
+    pub gaps: Vec<CompanyFactsMappingGap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CompanyFactsMappingGap {
+    pub period_end: String,
+    pub field: String,
+    pub code: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeriodKind {
+    Duration,
+    Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitKind {
+    Currency,
+    Shares,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Combine {
+    AgreeingAliases,
+    SumComponents,
+}
+
+#[derive(Clone, Copy)]
+struct FieldSpec {
+    name: &'static str,
+    concepts: &'static [&'static str],
+    unit: UnitKind,
+    period: PeriodKind,
+    combine: Combine,
+    unsupported: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilingChoice {
+    filing_date: String,
+    form: String,
+    accession: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FactValue {
+    amount: Decimal,
+    tag: String,
+    unit: String,
+    pointer: String,
+    accession: String,
+    filed: String,
+    start: Option<String>,
+    end: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FieldValue {
+    amount: Decimal,
+    unit: String,
+    values: Vec<FactValue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FiscalYear {
+    value: Option<i32>,
+    ambiguous: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldFailure {
+    Missing,
+    Unsupported(&'static str),
+    Ambiguous(&'static str),
+    Invalid(&'static str),
+}
+
+const FIELD_SPECS: &[FieldSpec] = &[
+    FieldSpec {
+        name: "revenue",
+        concepts: &["Revenues"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "operatingIncome",
+        concepts: &["OperatingIncomeLoss"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "netIncome",
+        concepts: &["NetIncomeLoss"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "weightedAverageShsOutDil",
+        concepts: &["WeightedAverageNumberOfDilutedSharesOutstanding"],
+        unit: UnitKind::Shares,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "interestExpense",
+        concepts: &["InterestExpenseNonOperating"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "cashAndCashEquivalents",
+        concepts: &["CashAndCashEquivalentsAtCarryingValue"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "shortTermInvestments",
+        concepts: &["ShortTermInvestments"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalDebt",
+        concepts: &[
+            "LongTermDebtCurrent",
+            "LongTermDebtNoncurrent",
+            "ShortTermBorrowings",
+        ],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::SumComponents,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "capitalLeaseObligations",
+        concepts: &[],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: Some(
+            "unsupported: Company Facts lease tags do not safely distinguish the feed's capital-lease balance without risking overlap with debt",
+        ),
+    },
+    FieldSpec {
+        name: "preferredStock",
+        concepts: &[],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: Some(
+            "unsupported: PreferredStockValue is par or stated value, not the outstanding preferred equity claim",
+        ),
+    },
+    FieldSpec {
+        name: "minorityInterest",
+        concepts: &["MinorityInterest"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalStockholdersEquity",
+        concepts: &["StockholdersEquity"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "goodwill",
+        concepts: &["Goodwill"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "intangibleAssets",
+        concepts: &["IntangibleAssetsNetExcludingGoodwill"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalCurrentAssets",
+        concepts: &["AssetsCurrent"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalLiabilities",
+        concepts: &["Liabilities"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "depreciationAndAmortization",
+        concepts: &["DepreciationDepletionAndAmortization"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "capitalExpenditure",
+        concepts: &["PaymentsToAcquirePropertyPlantAndEquipment"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "acquisitionsNet",
+        concepts: &["PaymentsToAcquireBusinessesNetOfCashAcquired"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "stockBasedCompensation",
+        concepts: &["ShareBasedCompensation"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+];
+
+pub fn map_companyfacts_annual(
+    payload: &RawPayload,
+    expected_cik: &str,
+    filings: &[FilingEvidence],
+    as_of: &str,
+) -> Result<CompanyFactsAnnualMappings> {
+    validate_date(as_of)?;
+    if payload.reference.dataset != Dataset::SecCompanyFacts {
+        return Err(Error::Invalid(
+            "annual Company Facts mapper requires a sec_company_facts payload".into(),
+        ));
+    }
+    if sha256(&payload.bytes) != payload.reference.hash {
+        return Err(Error::Integrity(
+            "Company Facts payload hash does not match its reference".into(),
+        ));
+    }
+    let expected_cik = parse::cik(Some(&Value::String(expected_cik.to_owned())))
+        .ok_or_else(|| Error::Invalid("expected SEC CIK is invalid".into()))?;
+    let expected_subject = format!("cik:{expected_cik}");
+    if payload.reference.subject.as_deref() != Some(expected_subject.as_str()) {
+        return Err(Error::Source(
+            "SEC Company Facts payload subject does not match issuer identity".into(),
+        ));
+    }
+    let facts: Value = serde_json::from_slice(&payload.bytes)
+        .map_err(|_| Error::Source("invalid SEC Company Facts JSON".into()))?;
+    let actual_cik = parse::cik(facts.get("cik"));
+    if actual_cik.as_deref() != Some(expected_cik.as_str()) {
+        return Err(Error::Source(
+            "SEC Company Facts CIK does not match issuer identity".into(),
+        ));
+    }
+    let fact_root = facts
+        .get("facts")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::Source("SEC Company Facts facts object absent".into()))?;
+    let gaap = fact_root.get("us-gaap").and_then(Value::as_object);
+    let filings_by_period = eligible_annual_filings(filings, as_of)?;
+    let mut result = CompanyFactsAnnualMappings {
+        sec_annuals: Vec::new(),
+        gaps: Vec::new(),
+    };
+    if filings_by_period.len() > crate::model::MAX_YEARS {
+        return Err(Error::Limit("SEC annual period count".into()));
+    }
+    for (period_end, candidates) in filings_by_period {
+        let chosen = choose_annual_filing(&candidates);
+        if chosen.len() != 1 {
+            let accessions = candidates
+                .iter()
+                .map(|candidate| candidate.accession.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            for spec in FIELD_SPECS {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: period_end.clone(),
+                    field: spec.name.into(),
+                    code: "sec_companyfacts_annual_filing_ambiguous".into(),
+                    reason: format!(
+                        "multiple annual accessions share the latest filing date; no source selected ({accessions})"
+                    ),
+                });
+            }
+            continue;
+        }
+        let filing = chosen
+            .first()
+            .ok_or_else(|| Error::Integrity("selected annual filing disappeared".into()))?;
+        let fiscal_year = gaap.map_or(
+            FiscalYear {
+                value: None,
+                ambiguous: false,
+            },
+            |taxonomy| infer_fiscal_year(taxonomy, filing, &period_end, as_of),
+        );
+        if fiscal_year.value.is_none() {
+            result.gaps.push(CompanyFactsMappingGap {
+                period_end: period_end.clone(),
+                field: "__period__".into(),
+                code: if fiscal_year.ambiguous {
+                    "sec_companyfacts_fiscal_year_ambiguous".into()
+                } else {
+                    "sec_companyfacts_fiscal_year_missing".into()
+                },
+                reason: if fiscal_year.ambiguous {
+                    "the selected accession reports conflicting fiscal-year labels for this exact annual period".into()
+                } else {
+                    "the selected accession has no supported fiscal-year label for this exact annual period".into()
+                },
+            });
+        }
+        let mut fields = BTreeMap::new();
+        let currency =
+            gaap.and_then(|taxonomy| infer_currency(taxonomy, filing, &period_end, as_of));
+        let duration_starts = gaap.map_or_else(BTreeSet::new, |taxonomy| {
+            period_duration_starts(taxonomy, filing, &period_end, currency.as_deref(), as_of)
+        });
+        for spec in FIELD_SPECS {
+            let failure = if fiscal_year.ambiguous {
+                Some(FieldFailure::Ambiguous(
+                    "selected annual accession has conflicting fiscal-year labels",
+                ))
+            } else if spec.unsupported.is_some() {
+                Some(FieldFailure::Unsupported(
+                    spec.unsupported.unwrap_or("unsupported taxonomy mapping"),
+                ))
+            } else if spec.unit == UnitKind::Currency && currency.is_none() {
+                Some(FieldFailure::Invalid(
+                    "reporting currency is absent or ambiguous for this exact filing and period",
+                ))
+            } else if spec.period == PeriodKind::Duration && duration_starts.len() > 1 {
+                Some(FieldFailure::Ambiguous(
+                    "annual duration tags do not share one economic period start",
+                ))
+            } else {
+                None
+            };
+            let mapped = if let Some(failure) = failure {
+                Err(failure)
+            } else if let Some(taxonomy) = gaap {
+                map_field(
+                    taxonomy,
+                    spec,
+                    filing,
+                    &period_end,
+                    currency.as_deref(),
+                    as_of,
+                )
+            } else {
+                Err(FieldFailure::Missing)
+            };
+            let observation = match mapped {
+                Ok(value) => sec_value(spec, value),
+                Err(failure) => {
+                    let (code, reason) = if filing.form.ends_with("/A")
+                        && failure == FieldFailure::Missing
+                    {
+                        (
+                            "sec_companyfacts_amendment_scope_unavailable".into(),
+                            "latest same-period annual amendment has no matching fact for this field; original filing values are not substituted".into(),
+                        )
+                    } else {
+                        failure_description(spec, failure.clone())
+                    };
+                    result.gaps.push(CompanyFactsMappingGap {
+                        period_end: period_end.clone(),
+                        field: spec.name.into(),
+                        code,
+                        reason: reason.clone(),
+                    });
+                    sec_missing_value(spec, failure, reason)
+                }
+            };
+            fields.insert(spec.name.to_owned(), observation);
+        }
+        result.sec_annuals.push(SecAnnualRecord {
+            fiscal_year: fiscal_year.value,
+            period_end: period_end.clone(),
+            currency: currency.unwrap_or_else(|| "UNK".into()),
+            accession: filing.accession.clone(),
+            form: filing.form.clone(),
+            filing_date: filing.filing_date.clone(),
+            report_date: period_end,
+            payload_hash: payload.reference.hash.clone(),
+            source: payload.reference.source.clone(),
+            retrieved_at: payload.reference.retrieved_at.clone(),
+            fields,
+        });
+    }
+    result
+        .sec_annuals
+        .sort_by(|left, right| left.period_end.cmp(&right.period_end));
+    result.gaps.sort();
+    Ok(result)
+}
+
+fn eligible_annual_filings(
+    filings: &[FilingEvidence],
+    as_of: &str,
+) -> Result<BTreeMap<String, Vec<FilingChoice>>> {
+    if filings.len() > MAX_ANNUAL_FILINGS {
+        return Err(Error::Limit("SEC filing history count".into()));
+    }
+    let mut by_period = BTreeMap::<String, BTreeSet<(String, String, String)>>::new();
+    for filing in filings {
+        if !is_annual_form(&filing.form) {
+            continue;
+        }
+        validate_date(&filing.filing_date)?;
+        if filing.filing_date.as_str() > as_of {
+            continue;
+        }
+        let Some(period_end) = &filing.report_date else {
+            continue;
+        };
+        validate_date(period_end)?;
+        if filing.filing_date.as_str() < period_end.as_str() {
+            return Err(Error::Source(
+                "annual SEC filing date precedes its report date".into(),
+            ));
+        }
+        if period_end.as_str() > as_of {
+            continue;
+        }
+        let _ = canonical_accession(&filing.accession)?;
+        by_period.entry(period_end.clone()).or_default().insert((
+            filing.filing_date.clone(),
+            filing.form.clone(),
+            filing.accession.clone(),
+        ));
+    }
+    Ok(by_period
+        .into_iter()
+        .map(|(period_end, rows)| {
+            let mut candidates: Vec<FilingChoice> = rows
+                .into_iter()
+                .map(|(filing_date, form, accession)| FilingChoice {
+                    filing_date,
+                    form,
+                    accession,
+                })
+                .collect();
+            candidates.sort_by(|left, right| {
+                right
+                    .filing_date
+                    .cmp(&left.filing_date)
+                    .then_with(|| left.accession.cmp(&right.accession))
+                    .then_with(|| left.form.cmp(&right.form))
+            });
+            (period_end, candidates)
+        })
+        .collect())
+}
+
+fn infer_fiscal_year(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> FiscalYear {
+    let mut years = BTreeSet::new();
+    for spec in FIELD_SPECS {
+        let units: &[&str] = match spec.unit {
+            UnitKind::Currency => &[],
+            UnitKind::Shares => &["shares"],
+        };
+        for concept in spec.concepts {
+            let Some(unit_map) = gaap
+                .get(*concept)
+                .and_then(|value| value.get("units"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (unit, rows) in unit_map {
+                if match spec.unit {
+                    UnitKind::Currency => !valid_currency(unit),
+                    UnitKind::Shares => !units.contains(&unit.as_str()),
+                } {
+                    continue;
+                }
+                let Some(rows) = rows.as_array() else {
+                    continue;
+                };
+                for row in rows {
+                    if !row_matches_filing(row, filing, period_end, as_of) {
+                        continue;
+                    }
+                    let period_valid = match spec.period {
+                        PeriodKind::Duration => row
+                            .get("start")
+                            .and_then(Value::as_str)
+                            .is_some_and(|start| valid_duration(start, period_end)),
+                        PeriodKind::Instant => row.get("start").is_none_or(Value::is_null),
+                    };
+                    if period_valid
+                        && let Some(year) = row.get("fy").and_then(Value::as_i64)
+                        && let Ok(year) = i32::try_from(year)
+                    {
+                        years.insert(year);
+                    }
+                }
+            }
+        }
+    }
+    match years.len() {
+        0 => FiscalYear {
+            value: None,
+            ambiguous: false,
+        },
+        1 => FiscalYear {
+            value: years.first().copied(),
+            ambiguous: false,
+        },
+        _ => FiscalYear {
+            value: None,
+            ambiguous: true,
+        },
+    }
+}
+
+fn choose_annual_filing(candidates: &[FilingChoice]) -> Vec<FilingChoice> {
+    let Some(latest_date) = candidates
+        .first()
+        .map(|candidate| candidate.filing_date.as_str())
+    else {
+        return Vec::new();
+    };
+    candidates
+        .iter()
+        .filter(|candidate| candidate.filing_date == latest_date)
+        .cloned()
+        .collect()
+}
+
+fn infer_currency(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> Option<String> {
+    let mut units = BTreeSet::new();
+    for concept in gaap.values() {
+        let Some(unit_map) = concept.get("units").and_then(Value::as_object) else {
+            continue;
+        };
+        for (unit, rows) in unit_map {
+            if !valid_currency(unit) {
+                continue;
+            }
+            let Some(rows) = rows.as_array() else {
+                continue;
+            };
+            if rows.iter().any(|row| {
+                row_matches_filing(row, filing, period_end, as_of)
+                    && row.get("fp").and_then(Value::as_str) == Some("FY")
+            }) {
+                units.insert(unit.clone());
+            }
+        }
+    }
+    if units.len() == 1 {
+        units.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn period_duration_starts(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    currency: Option<&str>,
+    as_of: &str,
+) -> BTreeSet<String> {
+    let mut starts = BTreeSet::new();
+    let Some(currency) = currency else {
+        return starts;
+    };
+    for spec in FIELD_SPECS
+        .iter()
+        .filter(|spec| spec.period == PeriodKind::Duration)
+    {
+        let units: &[&str] = if spec.unit == UnitKind::Shares {
+            &["shares"]
+        } else {
+            &[currency]
+        };
+        for concept in spec.concepts {
+            let Some(unit_map) = gaap
+                .get(*concept)
+                .and_then(|value| value.get("units"))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for unit in units {
+                let Some(rows) = unit_map.get(*unit).and_then(Value::as_array) else {
+                    continue;
+                };
+                for row in rows {
+                    if !row_matches_filing(row, filing, period_end, as_of)
+                        || row.get("fp").and_then(Value::as_str) != Some("FY")
+                    {
+                        continue;
+                    }
+                    if let Some(start) = row.get("start").and_then(Value::as_str)
+                        && valid_duration(start, period_end)
+                    {
+                        starts.insert(start.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    starts
+}
+
+fn map_field(
+    gaap: &Map<String, Value>,
+    spec: &FieldSpec,
+    filing: &FilingChoice,
+    period_end: &str,
+    currency: Option<&str>,
+    as_of: &str,
+) -> std::result::Result<FieldValue, FieldFailure> {
+    let unit = match spec.unit {
+        UnitKind::Currency => currency.ok_or(FieldFailure::Invalid(
+            "reporting currency is absent or ambiguous",
+        ))?,
+        UnitKind::Shares => "shares",
+    };
+    let mut fact_values = Vec::new();
+    let mut absent_tags = 0usize;
+    for concept in spec.concepts {
+        match concept_value(gaap, concept, unit, spec.period, filing, period_end, as_of)? {
+            Some(mut values) => fact_values.append(&mut values),
+            None => absent_tags += 1,
+        }
+    }
+    if spec.combine == Combine::SumComponents && absent_tags > 0 {
+        return Err(FieldFailure::Missing);
+    }
+    if fact_values.is_empty() {
+        if unsupported_alternative_present(gaap, spec.name, filing, period_end, as_of) {
+            return Err(FieldFailure::Unsupported(unsupported_alternative_reason(
+                spec.name,
+            )));
+        }
+        return Err(FieldFailure::Missing);
+    }
+    if spec.combine == Combine::AgreeingAliases {
+        let first = fact_values.first().ok_or(FieldFailure::Missing)?.amount;
+        if fact_values.iter().any(|fact| fact.amount != first) {
+            return Err(FieldFailure::Ambiguous(
+                "standardized concepts disagree for this accession and period",
+            ));
+        }
+        let starts: BTreeSet<&str> = fact_values
+            .iter()
+            .filter_map(|fact| fact.start.as_deref())
+            .collect();
+        if starts.len() > 1 {
+            return Err(FieldFailure::Ambiguous(
+                "standardized concepts use different annual period starts",
+            ));
+        }
+        let amount = if matches!(spec.name, "capitalExpenditure" | "acquisitionsNet") {
+            first
+                .checked_mul(Decimal::NEGATIVE_ONE)
+                .ok_or(FieldFailure::Invalid(
+                    "cash outflow sign conversion exceeds exact decimal range",
+                ))?
+        } else {
+            first
+        };
+        return Ok(FieldValue {
+            amount,
+            unit: unit.into(),
+            values: fact_values,
+        });
+    }
+    let starts: BTreeSet<&str> = fact_values
+        .iter()
+        .filter_map(|fact| fact.start.as_deref())
+        .collect();
+    if starts.len() > 1 {
+        return Err(FieldFailure::Ambiguous(
+            "components do not share one annual period start",
+        ));
+    }
+    let mut sum = Decimal::ZERO;
+    let mut summed_tags = BTreeSet::new();
+    for fact in &fact_values {
+        if !summed_tags.insert(fact.tag.as_str()) {
+            continue;
+        }
+        sum = sum.checked_add(fact.amount).ok_or(FieldFailure::Invalid(
+            "component sum exceeds exact decimal range",
+        ))?;
+    }
+    Ok(FieldValue {
+        amount: sum,
+        unit: unit.into(),
+        values: fact_values,
+    })
+}
+
+fn concept_value(
+    gaap: &Map<String, Value>,
+    concept: &str,
+    unit: &str,
+    period_kind: PeriodKind,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> std::result::Result<Option<Vec<FactValue>>, FieldFailure> {
+    let Some(unit_map) = gaap
+        .get(concept)
+        .and_then(|value| value.get("units"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    let Some(rows) = unit_map.get(unit).and_then(Value::as_array) else {
+        if unit_map.values().any(|rows| {
+            rows.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row_matches_filing(row, filing, period_end, as_of))
+            })
+        }) {
+            return Err(FieldFailure::Invalid(
+                "fact is present in a unit that does not match the period currency or shares",
+            ));
+        }
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    let mut invalid_value = false;
+    let mut invalid_period = false;
+    for (index, row) in rows.iter().enumerate() {
+        if !row_matches_filing(row, filing, period_end, as_of)
+            || row.get("fp").and_then(Value::as_str) != Some("FY")
+        {
+            continue;
+        }
+        let start = match period_kind {
+            PeriodKind::Duration => match row.get("start").and_then(Value::as_str) {
+                Some(start) if valid_duration(start, period_end) => Some(start.to_owned()),
+                _ => {
+                    invalid_period = true;
+                    continue;
+                }
+            },
+            PeriodKind::Instant => {
+                if row.get("start").is_some_and(|start| !start.is_null()) {
+                    invalid_period = true;
+                    continue;
+                }
+                None
+            }
+        };
+        let Some(raw_value) = row.get("val") else {
+            invalid_value = true;
+            continue;
+        };
+        let Some(amount) = decimal_value(raw_value) else {
+            invalid_value = true;
+            continue;
+        };
+        let accession = row
+            .get("accn")
+            .and_then(Value::as_str)
+            .ok_or(FieldFailure::Invalid("matching fact has no accession"))?;
+        let pointer = format!(
+            "/facts/us-gaap/{}/units/{}/{}",
+            escape_json_pointer(concept),
+            escape_json_pointer(unit),
+            index
+        );
+        candidates.push(FactValue {
+            amount,
+            tag: concept.into(),
+            unit: unit.into(),
+            pointer,
+            accession: accession.into(),
+            filed: filing.filing_date.clone(),
+            start,
+            end: period_end.into(),
+        });
+    }
+    if candidates.is_empty() {
+        if invalid_value {
+            return Err(FieldFailure::Invalid(
+                "matching fact value cannot be represented exactly as Decimal",
+            ));
+        }
+        if invalid_period {
+            return Err(FieldFailure::Invalid(
+                "matching fact does not contain the required annual period type",
+            ));
+        }
+        return Ok(None);
+    }
+    let first = candidates.first().ok_or(FieldFailure::Missing)?.amount;
+    if candidates.iter().any(|candidate| candidate.amount != first) {
+        return Err(FieldFailure::Ambiguous(
+            "same accession has conflicting values for this concept and period",
+        ));
+    }
+    candidates.sort_by(|left, right| left.pointer.cmp(&right.pointer));
+    candidates.dedup_by(|left, right| left.pointer == right.pointer);
+    Ok(Some(candidates))
+}
+
+fn row_matches_filing(row: &Value, filing: &FilingChoice, period_end: &str, as_of: &str) -> bool {
+    let Some(accession) = row.get("accn").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(filed) = row.get("filed").and_then(Value::as_str) else {
+        return false;
+    };
+    row.get("end").and_then(Value::as_str) == Some(period_end)
+        && row.get("form").and_then(Value::as_str) == Some(filing.form.as_str())
+        && row.get("fp").and_then(Value::as_str) == Some("FY")
+        && filed == filing.filing_date
+        && filed <= as_of
+        && canonical_accession(accession).ok().as_deref()
+            == canonical_accession(&filing.accession).ok().as_deref()
+}
+
+fn valid_duration(start: &str, end: &str) -> bool {
+    let Ok(start_date) = parse_date(start) else {
+        return false;
+    };
+    let Ok(end_date) = parse_date(end) else {
+        return false;
+    };
+    (350..=380).contains(&(end_date - start_date).whole_days())
+}
+
+fn parse_date(value: &str) -> Result<time::Date> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    time::Date::parse(value, &format)
+        .map_err(|_| Error::Invalid(format!("invalid SEC fact date: {value}")))
+}
+
+fn canonical_accession(value: &str) -> Result<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 18 && bytes.iter().all(u8::is_ascii_digit) {
+        return Ok(value.to_owned());
+    }
+    if bytes.len() == 20
+        && bytes.get(10) == Some(&b'-')
+        && bytes.get(13) == Some(&b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 10 || index == 13 || byte.is_ascii_digit())
+    {
+        return Ok(value
+            .chars()
+            .filter(|character| *character != '-')
+            .collect());
+    }
+    Err(Error::Invalid("invalid SEC accession number".into()))
+}
+
+fn is_annual_form(form: &str) -> bool {
+    matches!(
+        form,
+        "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+    )
+}
+
+fn valid_currency(unit: &str) -> bool {
+    unit.len() == 3 && unit.bytes().all(|byte| byte.is_ascii_uppercase())
+}
+
+fn decimal_value(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::Number(number) => Decimal::from_str_exact(&number.to_string()).ok(),
+        Value::String(text) if text.len() <= 128 => Decimal::from_str_exact(text).ok(),
+        _ => None,
+    }
+}
+
+fn escape_json_pointer(value: &str) -> String {
+    value.replace('~', "~0").replace('/', "~1")
+}
+
+fn unsupported_alternative_present(
+    gaap: &Map<String, Value>,
+    field: &str,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> bool {
+    let alternatives: &[&str] = match field {
+        "revenue" => &[
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "SalesRevenueNet",
+        ],
+        "netIncome" => &["ProfitLoss"],
+        "interestExpense" => &["InterestAndDebtExpense"],
+        "totalStockholdersEquity" => {
+            &["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
+        }
+        "intangibleAssets" => &["IntangibleAssetsNetIncludingGoodwill"],
+        _ => &[],
+    };
+    alternatives.iter().any(|concept| {
+        gaap.get(*concept)
+            .and_then(|value| value.get("units"))
+            .and_then(Value::as_object)
+            .is_some_and(|units| {
+                units.values().any(|rows| {
+                    rows.as_array().is_some_and(|rows| {
+                        rows.iter()
+                            .any(|row| row_matches_filing(row, filing, period_end, as_of))
+                    })
+                })
+            })
+    })
+}
+
+fn unsupported_alternative_reason(field: &str) -> &'static str {
+    match field {
+        "revenue" => {
+            "unsupported: contract revenue and net sales are not equivalent to total Revenues"
+        }
+        "netIncome" => {
+            "unsupported: ProfitLoss includes noncontrolling interests and is not a substitute for NetIncomeLoss"
+        }
+        "interestExpense" => {
+            "unsupported: InterestAndDebtExpense has broader semantics than InterestExpenseNonOperating"
+        }
+        "totalStockholdersEquity" => {
+            "unsupported: equity including noncontrolling interests is not a substitute for StockholdersEquity"
+        }
+        "intangibleAssets" => {
+            "unsupported: intangible assets including goodwill cannot substitute for intangibleAssets excluding goodwill"
+        }
+        _ => "unsupported taxonomy concept",
+    }
+}
+
+fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
+    let mut concepts: Vec<String> = value.values.iter().map(|fact| fact.tag.clone()).collect();
+    concepts.sort();
+    concepts.dedup();
+    let mut locations: Vec<String> = value
+        .values
+        .iter()
+        .map(|fact| fact.pointer.clone())
+        .collect();
+    locations.sort();
+    locations.dedup();
+    let start_date = value.values.first().and_then(|fact| fact.start.clone());
+    let mut transformations: Vec<String> = value
+        .values
+        .iter()
+        .map(|fact| {
+            format!(
+                "source row accession={} filed={} form-specific end={} tag={} unit={} location={}",
+                fact.accession, fact.filed, fact.end, fact.tag, fact.unit, fact.pointer
+            )
+        })
+        .collect();
+    if spec.combine == Combine::SumComponents {
+        transformations.push(
+            "sum listed concepts once each; same accession, currency, report date, and period"
+                .into(),
+        );
+    }
+    if concepts.len() > 1 {
+        transformations.push(
+            "equivalent concepts agreed exactly; retained all concept and row locations".into(),
+        );
+    }
+    match spec.name {
+        "capitalExpenditure" => transformations.push(
+            "negated positive PP&E payment to store cash outflow as a negative amount".into(),
+        ),
+        "acquisitionsNet" => transformations
+            .push("negated acquisition payment to store cash outflow as a negative amount".into()),
+        _ => {}
+    }
+    SecFactValue {
+        state: SecFactState::Value,
+        amount: Some(value.amount),
+        unit: value.unit,
+        concepts,
+        locations,
+        start_date,
+        reason: None,
+        transformations,
+    }
+}
+
+fn sec_missing_value(spec: &FieldSpec, failure: FieldFailure, reason: String) -> SecFactValue {
+    let state = if matches!(failure, FieldFailure::Ambiguous(_)) {
+        SecFactState::Conflict
+    } else {
+        SecFactState::Missing
+    };
+    SecFactValue {
+        state,
+        amount: None,
+        unit: match spec.unit {
+            UnitKind::Currency => "UNKNOWN".into(),
+            UnitKind::Shares => "shares".into(),
+        },
+        concepts: spec
+            .concepts
+            .iter()
+            .map(|concept| (*concept).into())
+            .collect(),
+        locations: Vec::new(),
+        start_date: None,
+        reason: Some(reason.clone()),
+        transformations: vec![format!("mapping withheld: {reason}")],
+    }
+}
+
+fn failure_description(_spec: &FieldSpec, failure: FieldFailure) -> (String, String) {
+    match failure {
+        FieldFailure::Missing => (
+            "sec_companyfacts_fact_absent".into(),
+            "no matching fact in the selected annual accession with the required period and unit"
+                .into(),
+        ),
+        FieldFailure::Unsupported(reason) => {
+            ("sec_companyfacts_mapping_unsupported".into(), reason.into())
+        }
+        FieldFailure::Ambiguous(reason) => {
+            ("sec_companyfacts_fact_ambiguous".into(), reason.into())
+        }
+        FieldFailure::Invalid(reason) => ("sec_companyfacts_fact_invalid".into(), reason.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use rust_decimal::Decimal;
+    use serde_json::{Map, Value, json};
+
+    use crate::model::{Dataset, FilingEvidence, PayloadRef, RawPayload, SecFactState, sha256};
+
+    use super::{
+        CompanyFactsAnnualMappings, FIELD_SPECS, canonical_accession, map_companyfacts_annual,
+    };
+
+    const CIK: &str = "0000000001";
+    const PERIOD: &str = "2025-01-31";
+    const START: &str = "2024-02-02";
+    const FILED: &str = "2025-03-01";
+    const ACCESSION: &str = "0000000001-25-000001";
+
+    fn filing(form: &str, accession: &str, filed: &str, end: &str) -> FilingEvidence {
+        FilingEvidence {
+            form: form.into(),
+            accession: accession.into(),
+            filing_date: filed.into(),
+            report_date: Some(end.into()),
+            primary_document: "annual.htm".into(),
+            items: None,
+            amended_annual: form.ends_with("/A"),
+            non_reliance: false,
+        }
+    }
+
+    fn fact(
+        value: Value,
+        accession: &str,
+        form: &str,
+        filed: &str,
+        end: &str,
+        fy: i64,
+        start: Option<&str>,
+    ) -> Value {
+        let mut row = Map::from_iter([
+            ("accn".into(), Value::String(accession.into())),
+            ("end".into(), Value::String(end.into())),
+            ("filed".into(), Value::String(filed.into())),
+            ("form".into(), Value::String(form.into())),
+            ("fp".into(), Value::String("FY".into())),
+            ("fy".into(), Value::Number(fy.into())),
+            ("val".into(), value),
+        ]);
+        if let Some(start) = start {
+            row.insert("start".into(), Value::String(start.into()));
+        }
+        Value::Object(row)
+    }
+
+    fn payload(rows: Vec<(&str, &str, Vec<Value>)>, raw_cik: Value) -> RawPayload {
+        let mut concepts = Map::new();
+        for (tag, unit, values) in rows {
+            let mut units = Map::new();
+            units.insert(unit.into(), Value::Array(values));
+            let mut concept = Map::new();
+            concept.insert("units".into(), Value::Object(units));
+            concepts.insert(tag.into(), Value::Object(concept));
+        }
+        let bytes = serde_json::to_vec(&json!({
+            "cik": raw_cik,
+            "facts": {"us-gaap": Value::Object(concepts)}
+        }))
+        .unwrap_or_default();
+        let length = u64::try_from(bytes.len()).unwrap_or_default();
+        RawPayload {
+            reference: PayloadRef {
+                hash: sha256(&bytes),
+                source: "sec".into(),
+                dataset: Dataset::SecCompanyFacts,
+                subject: Some(format!("cik:{CIK}")),
+                retrieved_at: "2025-03-02T00:00:00Z".into(),
+                bytes: length,
+            },
+            bytes,
+        }
+    }
+
+    fn map(
+        payload: &RawPayload,
+        filings: &[FilingEvidence],
+        as_of: &str,
+    ) -> Option<CompanyFactsAnnualMappings> {
+        match map_companyfacts_annual(payload, CIK, filings, as_of) {
+            Ok(mapping) => Some(mapping),
+            Err(error) => {
+                assert!(false, "mapper error: {error}");
+                None
+            }
+        }
+    }
+
+    fn value<'a>(
+        mappings: &'a CompanyFactsAnnualMappings,
+        period_end: &str,
+        field: &str,
+    ) -> Option<&'a crate::model::SecFactValue> {
+        mappings
+            .sec_annuals
+            .iter()
+            .find(|record| record.period_end == period_end)?
+            .fields
+            .get(field)
+    }
+
+    #[test]
+    fn matrix_covers_all_twenty_statement_fields_with_explicit_unsupported_rows() {
+        let names: BTreeSet<&str> = FIELD_SPECS.iter().map(|spec| spec.name).collect();
+        assert_eq!(FIELD_SPECS.len(), 20);
+        assert_eq!(names.len(), 20);
+        assert!(
+            FIELD_SPECS
+                .iter()
+                .all(|spec| { !spec.concepts.is_empty() || spec.unsupported.is_some() })
+        );
+    }
+
+    #[test]
+    fn own_accession_anchors_period_and_fiscal_year_for_noncalendar_year_end() {
+        let duration = |amount| {
+            fact(
+                json!(amount),
+                ACCESSION,
+                "10-K",
+                FILED,
+                PERIOD,
+                2024,
+                Some(START),
+            )
+        };
+        let instant = |amount| fact(json!(amount), ACCESSION, "10-K", FILED, PERIOD, 2024, None);
+        let payload_data = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(100)]),
+                ("OperatingIncomeLoss", "USD", vec![duration(20)]),
+                ("NetIncomeLoss", "USD", vec![duration(-4)]),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "shares",
+                    vec![duration(10_000_000_000i64)],
+                ),
+                ("InterestExpenseNonOperating", "USD", vec![duration(3)]),
+                (
+                    "CashAndCashEquivalentsAtCarryingValue",
+                    "USD",
+                    vec![instant(100)],
+                ),
+                ("ShortTermInvestments", "USD", vec![instant(12)]),
+                ("LongTermDebtCurrent", "USD", vec![instant(2)]),
+                ("LongTermDebtNoncurrent", "USD", vec![instant(3)]),
+                ("ShortTermBorrowings", "USD", vec![instant(4)]),
+                ("AssetsCurrent", "USD", vec![instant(100)]),
+                ("Liabilities", "USD", vec![instant(30)]),
+                ("StockholdersEquity", "USD", vec![instant(10)]),
+                (
+                    "PaymentsToAcquirePropertyPlantAndEquipment",
+                    "USD",
+                    vec![duration(7)],
+                ),
+                (
+                    "PaymentsToAcquireBusinessesNetOfCashAcquired",
+                    "USD",
+                    vec![duration(2)],
+                ),
+            ],
+            json!(CIK),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let Some(mapped) = map(&payload_data, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(mapped.sec_annuals.len(), 1);
+        let annual = &mapped.sec_annuals[0];
+        assert_eq!(annual.fiscal_year, Some(2024));
+        assert_eq!(annual.period_end, PERIOD);
+        assert_eq!(annual.accession, ACCESSION);
+        assert_eq!(annual.currency, "USD");
+        assert_eq!(
+            value(&mapped, PERIOD, "netIncome").and_then(|v| v.amount),
+            Some(Decimal::from(-4))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalDebt").and_then(|v| v.amount),
+            Some(Decimal::from(9))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "capitalExpenditure").and_then(|v| v.amount),
+            Some(Decimal::from(-7))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "acquisitionsNet").and_then(|v| v.amount),
+            Some(Decimal::from(-2))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalCurrentAssets").and_then(|v| v.amount),
+            Some(Decimal::from(100))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalLiabilities").and_then(|v| v.amount),
+            Some(Decimal::from(30))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalStockholdersEquity").and_then(|v| v.amount),
+            Some(Decimal::from(10))
+        );
+        let debt = value(&mapped, PERIOD, "totalDebt");
+        assert!(debt.is_some_and(|fact| fact.locations.len() == 3));
+        let capex = value(&mapped, PERIOD, "capitalExpenditure");
+        assert!(capex.is_some_and(|fact| {
+            fact.transformations
+                .iter()
+                .any(|text| text.contains("negated positive PP&E payment"))
+        }));
+    }
+
+    #[test]
+    fn duplicate_component_rows_sum_once_and_conflicting_rows_are_withheld() {
+        let instant = |amount| fact(json!(amount), ACCESSION, "10-K", FILED, PERIOD, 2024, None);
+        let payload_data = payload(
+            vec![
+                ("LongTermDebtCurrent", "USD", vec![instant(2), instant(2)]),
+                ("LongTermDebtNoncurrent", "USD", vec![instant(3)]),
+                ("ShortTermBorrowings", "USD", vec![instant(4)]),
+            ],
+            json!(1),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let Some(mapped) = map(&payload_data, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&mapped, PERIOD, "totalDebt").and_then(|v| v.amount),
+            Some(Decimal::from(9))
+        );
+
+        let conflict_payload = payload(
+            vec![
+                ("LongTermDebtCurrent", "USD", vec![instant(2), instant(7)]),
+                ("LongTermDebtNoncurrent", "USD", vec![instant(3)]),
+                ("ShortTermBorrowings", "USD", vec![instant(4)]),
+            ],
+            json!(1),
+        );
+        let Some(conflicted) = map(&conflict_payload, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&conflicted, PERIOD, "totalDebt").map(|v| &v.state),
+            Some(&SecFactState::Conflict)
+        );
+        assert!(value(&conflicted, PERIOD, "totalDebt").is_some_and(|v| v.amount.is_none()));
+    }
+
+    #[test]
+    fn comparative_share_restatement_is_not_joined_to_original_period() {
+        let old_end = "2019-09-28";
+        let old_accession = "0000000001-19-000119";
+        let new_end = "2020-09-26";
+        let new_accession = "0000000001-20-000096";
+        let rows = vec![
+            fact(
+                json!(4_648_913_000i64),
+                old_accession,
+                "10-K",
+                "2019-10-31",
+                old_end,
+                2019,
+                Some("2018-09-30"),
+            ),
+            fact(
+                json!(18_595_651_000i64),
+                new_accession,
+                "10-K",
+                "2020-10-30",
+                old_end,
+                2019,
+                Some("2018-09-30"),
+            ),
+            fact(
+                json!(18_595_651_000i64),
+                new_accession,
+                "10-K",
+                "2020-10-30",
+                new_end,
+                2020,
+                Some("2019-09-29"),
+            ),
+        ];
+        let payload = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                rows,
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", old_accession, "2019-10-31", old_end),
+            filing("10-K", new_accession, "2020-10-30", new_end),
+        ];
+        let Some(mapped) = map(&payload, &filings, "2020-11-01") else {
+            return;
+        };
+        assert_eq!(
+            value(&mapped, old_end, "weightedAverageShsOutDil").and_then(|v| v.amount),
+            Some(Decimal::from(4_648_913_000i64))
+        );
+        assert_eq!(
+            value(&mapped, new_end, "weightedAverageShsOutDil").and_then(|v| v.amount),
+            Some(Decimal::from(18_595_651_000i64))
+        );
+        assert_eq!(
+            mapped
+                .sec_annuals
+                .iter()
+                .find(|record| record.period_end == old_end)
+                .map(|record| record.accession.as_str()),
+            Some(old_accession)
+        );
+    }
+
+    #[test]
+    fn revenue_and_earnings_non_equivalent_tags_are_not_aliases() {
+        let duration = |amount| {
+            fact(
+                json!(amount),
+                ACCESSION,
+                "10-K",
+                FILED,
+                PERIOD,
+                2024,
+                Some(START),
+            )
+        };
+        let payload = payload(
+            vec![
+                (
+                    "RevenueFromContractWithCustomerExcludingAssessedTax",
+                    "USD",
+                    vec![duration(10)],
+                ),
+                ("SalesRevenueNet", "USD", vec![duration(10)]),
+                ("ProfitLoss", "USD", vec![duration(4)]),
+            ],
+            json!(1),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let Some(mapped) = map(&payload, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&mapped, PERIOD, "revenue").map(|v| &v.state),
+            Some(&SecFactState::Missing)
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "netIncome").map(|v| &v.state),
+            Some(&SecFactState::Missing)
+        );
+        assert!(mapped.gaps.iter().any(
+            |gap| gap.field == "revenue" && gap.code == "sec_companyfacts_mapping_unsupported"
+        ));
+        assert!(
+            mapped.gaps.iter().any(|gap| gap.field == "netIncome"
+                && gap.code == "sec_companyfacts_mapping_unsupported")
+        );
+    }
+
+    #[test]
+    fn latest_amendment_without_a_field_fact_does_not_fall_back_to_original() {
+        let original = "0000000001-25-000001";
+        let amendment = "0000000001-25-000002";
+        let revenue = fact(
+            json!(100),
+            original,
+            "10-K",
+            FILED,
+            PERIOD,
+            2024,
+            Some(START),
+        );
+        let operating = fact(
+            json!(20),
+            amendment,
+            "10-K/A",
+            "2025-03-15",
+            PERIOD,
+            2024,
+            Some(START),
+        );
+        let payload = payload(
+            vec![
+                ("Revenues", "USD", vec![revenue]),
+                ("OperatingIncomeLoss", "USD", vec![operating]),
+            ],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", original, FILED, PERIOD),
+            filing("10-K/A", amendment, "2025-03-15", PERIOD),
+        ];
+        let Some(mapped) = map(&payload, &filings, "2025-03-20") else {
+            return;
+        };
+        assert_eq!(mapped.sec_annuals[0].accession, amendment);
+        assert_eq!(
+            value(&mapped, PERIOD, "revenue").map(|v| &v.state),
+            Some(&SecFactState::Missing)
+        );
+        assert!(mapped.gaps.iter().any(|gap| gap.field == "revenue"
+            && gap.code == "sec_companyfacts_amendment_scope_unavailable"));
+        assert_eq!(
+            value(&mapped, PERIOD, "operatingIncome").and_then(|v| v.amount),
+            Some(Decimal::from(20))
+        );
+    }
+
+    #[test]
+    fn latest_same_day_accession_conflict_is_not_arbitrarily_selected() {
+        let second = "0000000001-25-000002";
+        let payload = payload(Vec::new(), json!(1));
+        let filings = [
+            filing("10-K", ACCESSION, FILED, PERIOD),
+            filing("10-K", second, FILED, PERIOD),
+        ];
+        let Some(mapped) = map(&payload, &filings, "2025-03-02") else {
+            return;
+        };
+        assert!(mapped.sec_annuals.is_empty());
+        assert_eq!(mapped.gaps.len(), FIELD_SPECS.len());
+        assert!(
+            mapped
+                .gaps
+                .iter()
+                .all(|gap| gap.code == "sec_companyfacts_annual_filing_ambiguous")
+        );
+    }
+
+    #[test]
+    fn identity_and_accession_shapes_are_strict() {
+        let payload = payload(Vec::new(), json!(1));
+        let wrong_cik = map_companyfacts_annual(&payload, "0000000002", &[], "2025-03-02");
+        assert!(wrong_cik.is_err());
+        assert!(canonical_accession(ACCESSION).is_ok());
+        assert!(canonical_accession("000000000125000001").is_ok());
+        assert!(canonical_accession("0000000001--25-000001").is_err());
+        assert!(canonical_accession("0000000001-25-00001x").is_err());
+    }
+
+    #[test]
+    fn duplicate_row_order_does_not_change_value_or_conflict_state() {
+        let mut first = fact(
+            json!(10),
+            ACCESSION,
+            "10-K",
+            FILED,
+            PERIOD,
+            2024,
+            Some(START),
+        );
+        let mut duplicate = fact(
+            json!(10),
+            ACCESSION,
+            "10-K",
+            FILED,
+            PERIOD,
+            2024,
+            Some(START),
+        );
+        if let (Some(a), Some(b)) = (first.as_object_mut(), duplicate.as_object_mut()) {
+            a.insert("extra".into(), json!("first"));
+            b.insert("extra".into(), json!("second"));
+        }
+        let payload_a = payload(
+            vec![("Revenues", "USD", vec![first.clone(), duplicate.clone()])],
+            json!(1),
+        );
+        let payload_b = payload(vec![("Revenues", "USD", vec![duplicate, first])], json!(1));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let Some(a) = map(&payload_a, &filings, "2025-03-02") else {
+            return;
+        };
+        let Some(b) = map(&payload_b, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&a, PERIOD, "revenue").and_then(|v| v.amount),
+            Some(Decimal::from(10))
+        );
+        assert_eq!(
+            value(&b, PERIOD, "revenue").and_then(|v| v.amount),
+            Some(Decimal::from(10))
+        );
+
+        let conflict = payload(
+            vec![(
+                "Revenues",
+                "USD",
+                vec![
+                    fact(
+                        json!(10),
+                        ACCESSION,
+                        "10-K",
+                        FILED,
+                        PERIOD,
+                        2024,
+                        Some(START),
+                    ),
+                    fact(
+                        json!(11),
+                        ACCESSION,
+                        "10-K",
+                        FILED,
+                        PERIOD,
+                        2024,
+                        Some(START),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let Some(conflicted) = map(&conflict, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&conflicted, PERIOD, "revenue").map(|v| &v.state),
+            Some(&SecFactState::Conflict)
+        );
+    }
+
+    #[test]
+    fn all_source_rows_keep_period_and_exact_decimal_without_accounting_bridges() {
+        let duration = |amount: serde_json::Value| {
+            fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START))
+        };
+        let instant = |amount| fact(json!(amount), ACCESSION, "10-K", FILED, PERIOD, 2024, None);
+        let payload = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!("123.4500"))]),
+                ("OperatingIncomeLoss", "USD", vec![duration(json!(-2))]),
+                (
+                    "NetIncomeLoss",
+                    "USD",
+                    vec![duration(json!("999999999999999999999999999999999999"))],
+                ),
+                ("AssetsCurrent", "USD", vec![instant(100)]),
+                ("Liabilities", "USD", vec![instant(20)]),
+                ("StockholdersEquity", "USD", vec![instant(30)]),
+            ],
+            json!("0000000001"),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let Some(mapped) = map(&payload, &filings, "2025-03-02") else {
+            return;
+        };
+        assert_eq!(
+            value(&mapped, PERIOD, "revenue").and_then(|v| v.amount),
+            Some(Decimal::new(1234500, 4))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "operatingIncome").and_then(|v| v.amount),
+            Some(Decimal::from(-2))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "netIncome").map(|v| &v.state),
+            Some(&SecFactState::Missing)
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalCurrentAssets").and_then(|v| v.amount),
+            Some(Decimal::from(100))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalLiabilities").and_then(|v| v.amount),
+            Some(Decimal::from(20))
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "totalStockholdersEquity").and_then(|v| v.amount),
+            Some(Decimal::from(30))
+        );
+    }
+}
