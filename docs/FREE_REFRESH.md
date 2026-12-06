@@ -79,6 +79,13 @@ FROM security_observations
 WHERE snapshot_id = :snapshot_id
 ORDER BY ticker;
 
+SELECT ticker, split_date, numerator_amount, numerator_state,
+       numerator_observation_json, denominator_amount, denominator_state,
+       denominator_observation_json, split_json
+FROM security_splits
+WHERE snapshot_id = :snapshot_id
+ORDER BY ticker, split_date;
+
 SELECT subject, dataset, code, detail
 FROM snapshot_gaps
 WHERE snapshot_id = :snapshot_id
