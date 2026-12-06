@@ -277,6 +277,15 @@ fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() ->
         .find(|payload| payload.reference.dataset == Dataset::Splits)
         .map(|payload| payload.reference.hash.clone())
         .ok_or_else(|| Error::Invalid("split payload missing".into()))?;
+    let price_hash = parent
+        .payloads
+        .iter()
+        .find(|payload| {
+            payload.reference.dataset == Dataset::Prices
+                && payload.reference.subject.as_deref() == Some("AAA")
+        })
+        .map(|payload| payload.reference.hash.clone())
+        .ok_or_else(|| Error::Invalid("price payload missing".into()))?;
     let companyfacts = raw(
         Dataset::SecCompanyFacts,
         Some(ISSUER),
@@ -293,6 +302,15 @@ fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() ->
     let mut derived = store.verify(&parent_id)?;
     derived.financial_basis = Some(screener::model::FinancialBasis::SecCompanyFacts);
     derived.captured_at = "2026-12-03T12:00:00Z".into();
+    if let Some(security) = derived
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "AAA")
+    {
+        if let Observation::Value { provenance, .. } = &mut security.price {
+            provenance.unit = "USD_per_share".into();
+        }
+    }
     let issuer = derived
         .issuers
         .iter_mut()
@@ -417,6 +435,25 @@ fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() ->
     assert_eq!(security_row.3, 1);
     assert_eq!(security_row.4, "partial");
     assert!(security_row.5.contains("mapped"));
+    let price_row: (Option<String>, Option<String>, Option<String>) = database.query_row(
+        "SELECT price_amount,price_unit,price_provenance_json FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    assert_eq!(price_row.0.as_deref(), Some("50"));
+    assert_eq!(price_row.1.as_deref(), Some("USD_per_share"));
+    assert!(
+        price_row
+            .2
+            .as_deref()
+            .is_some_and(|json| json.contains(&price_hash))
+    );
+    let split_reason: String = database.query_row(
+        "SELECT split_coverage_limitation FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+        |row| row.get(0),
+    )?;
+    assert!(split_reason.contains("does not establish complete history"));
     let price_gap: i64 = database.query_row(
         "SELECT count(*) FROM snapshot_gaps WHERE snapshot_id=?1 AND subject='cik:0000000001' AND dataset='prices'",
         [&derived_id],

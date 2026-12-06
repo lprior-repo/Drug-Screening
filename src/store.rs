@@ -39,7 +39,11 @@ const MAX_TEMP_ATTEMPTS: usize = 16;
 const MAX_STAGED_PAYLOADS: usize = MAX_PAYLOADS;
 const MAX_STAGED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 128;
-const MAX_INDEXED_SEC_FACT_ROWS: usize = 100_000;
+// 2,000 share classes × 40 periods × 20 mapped/source-status fields.
+// This allows a full 12-year 504-holding capture without a lower
+// database-only ceiling than the mapper and snapshot bounds.
+const MAX_INDEXED_SEC_FACT_ROWS: usize = MAX_SECURITIES * MAX_YEARS * 20;
+const MAX_INDEXED_SPLIT_ROWS: usize = 100_000;
 const DATABASE_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -2395,7 +2399,7 @@ fn issuer_sec_status(
         "conflicts_only"
     } else if values == 0 {
         "no_mapped_values"
-    } else if missing + conflicts > 0 {
+    } else if missing > 0 || conflicts > 0 {
         "partial"
     } else {
         "mapped"
@@ -2414,7 +2418,7 @@ fn issuer_sec_status(
             .unwrap_or_else(|| "no SEC annual records were mapped for this issuer".to_owned())
     } else if values == 0 {
         "SEC annual periods exist, but no usable mapped field values are available".to_owned()
-    } else if missing + conflicts > 0 {
+    } else if missing > 0 || conflicts > 0 {
         format!("mapped {values} values; {missing} missing and {conflicts} conflicting fields")
     } else {
         format!("mapped {values} SEC field values")
@@ -2455,7 +2459,13 @@ fn security_observation_rows(
             split_coverage_source,
             split_coverage_limitation,
         ) = match &security.split_history_coverage {
-            None => ("unknown", None, None, None, None),
+            None => (
+                "unknown",
+                None,
+                None,
+                None,
+                Some("coverage metadata is absent; event-list presence or absence does not establish complete history".to_owned()),
+            ),
             Some(coverage) => (
                 if coverage.complete {
                     "complete"
@@ -2528,7 +2538,7 @@ fn split_observation_rows(
                 .checked_add(security.splits.len())
                 .ok_or_else(|| Error::Limit("split observation count".into()))
         })?;
-    bounded(count, MAX_INDEXED_SEC_FACT_ROWS, "indexed split events")?;
+    bounded(count, MAX_INDEXED_SPLIT_ROWS, "indexed split events")?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(count)
         .map_err(|_| Error::Limit("split observation index allocation failed".into()))?;

@@ -3,14 +3,17 @@
 
 mod alpaca;
 mod collect;
+mod companyfacts;
 mod enrich;
 mod entities;
 mod fmp;
 mod fred;
+pub mod free;
 mod parse;
 mod reconcile;
 mod sec;
 mod share_basis;
+mod sponsor;
 mod transport;
 mod universe;
 
@@ -30,6 +33,9 @@ use collect::Collector;
 use parse::add_gap;
 use transport::{Provider, ReadState, Request, Service, read_bounded};
 
+pub use companyfacts::{
+    CompanyFactsAnnualMappings, CompanyFactsMappingGap, map_companyfacts_annual,
+};
 pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,

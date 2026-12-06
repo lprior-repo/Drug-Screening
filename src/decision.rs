@@ -282,15 +282,34 @@ fn build_run_with_semantics(
             .iter()
             .find(|issuer| issuer.id == security.issuer_id)
             .ok_or_else(|| Error::Integrity(format!("issuer absent for {}", security.ticker)))?;
+        let sec_basis =
+            snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
+        let supported_currency = if sec_basis {
+            issuer
+                .sec_annuals
+                .iter()
+                .max_by(|left, right| left.period_end.cmp(&right.period_end))
+                .is_some_and(|annual| annual.fiscal_year.is_some() && annual.currency == "USD")
+        } else {
+            issuer.has_supported_usd_annual_currency()
+        };
         let price = if !price_currency_guard {
             security.price.amount()
-        } else if issuer.has_supported_usd_annual_currency() {
+        } else if supported_currency
+            && (!sec_basis
+                || security
+                    .split_history_coverage
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.complete))
+        {
             security.usd_price_per_share()
         } else {
             None
         };
         let price_missing_reason = if price.is_some() {
             String::new()
+        } else if sec_basis {
+            sec_basis_price_gap(security, supported_currency)
         } else {
             issuer
                 .price_comparison_gap(security)
@@ -350,6 +369,38 @@ fn build_run_with_semantics(
         near_misses,
         status_counts,
     })
+}
+
+fn sec_basis_price_gap(security: &crate::model::Security, supported_currency: bool) -> String {
+    if security.price.amount().is_some() {
+        if !security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.complete)
+        {
+            return "share basis unavailable because split-history coverage is unknown or incomplete".into();
+        }
+        if !supported_currency {
+            return "price comparison unavailable because the latest mapped SEC valuation currency is unavailable or not USD"
+                .into();
+        }
+        if security.price_unit() != Some("USD_per_share") {
+            return "quote currency is unknown or mismatched; USD per share is required for valuation"
+                .into();
+        }
+        if security
+            .price
+            .amount()
+            .is_some_and(|amount| amount <= Decimal::ZERO)
+        {
+            return "nonpositive current price cannot be used for valuation".into();
+        }
+    }
+    match &security.price {
+        crate::model::Observation::Missing { reason }
+        | crate::model::Observation::NotApplicable { reason } => reason.clone(),
+        crate::model::Observation::Value { .. } => "current price unavailable".into(),
+    }
 }
 
 fn decide(
