@@ -5,8 +5,12 @@
 //! infer zero, convert currency, or reconcile the result against feed data.
 //! Revenue is limited to `Revenues`; contract revenue and net sales are not
 //! interchangeable with total revenue. Net income is limited to
-//! `NetIncomeLoss`; `ProfitLoss` includes noncontrolling interests. Preferred
-//! stock and capital leases remain explicit unsupported mappings.
+//! `NetIncomeLoss`; `ProfitLoss` includes noncontrolling interests. Interest
+//! expense uses the standalone `InterestExpense` concept (SEC definition:
+//! “Amount of the cost of borrowed funds accounted for as interest expense”);
+//! operating-only, non-operating-only, debt-only and combined interest/debt
+//! tags are not treated as aliases. Preferred stock and capital leases remain
+//! explicit unsupported mappings.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
@@ -139,7 +143,7 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "interestExpense",
-        concepts: &["InterestExpenseNonOperating"],
+        concepts: &["InterestExpense"],
         unit: UnitKind::Currency,
         period: PeriodKind::Duration,
         combine: Combine::AgreeingAliases,
@@ -991,7 +995,12 @@ fn unsupported_alternative_present(
             "SalesRevenueNet",
         ],
         "netIncome" => &["ProfitLoss"],
-        "interestExpense" => &["InterestAndDebtExpense"],
+        "interestExpense" => &[
+            "InterestAndDebtExpense",
+            "InterestExpenseDebt",
+            "InterestExpenseNonOperating",
+            "InterestExpenseOperating",
+        ],
         "totalStockholdersEquity" => {
             &["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
         }
@@ -1022,7 +1031,7 @@ fn unsupported_alternative_reason(field: &str) -> &'static str {
             "unsupported: ProfitLoss includes noncontrolling interests and is not a substitute for NetIncomeLoss"
         }
         "interestExpense" => {
-            "unsupported: InterestAndDebtExpense has broader semantics than InterestExpenseNonOperating"
+            "unsupported: only standalone InterestExpense maps to total interest expense; InterestExpenseOperating, InterestExpenseNonOperating, InterestExpenseDebt, and InterestAndDebtExpense have narrower or different scopes and are not substitutes"
         }
         "totalStockholdersEquity" => {
             "unsupported: equity including noncontrolling interests is not a substitute for StockholdersEquity"
@@ -1521,6 +1530,79 @@ mod tests {
             mapped.gaps.iter().any(|gap| gap.field == "netIncome"
                 && gap.code == "sec_companyfacts_mapping_unsupported")
         );
+    }
+
+    #[test]
+    fn standalone_interest_expense_maps_without_borrowing_subtotal_fallbacks() {
+        // Frozen original-accession controls report the native tag for BRK.B
+        // (0001193125-26-083899), JPM FY2023 (0000019617-24-000225), and
+        // Realty Income FY2023 (0000726728-24-000047). Payload hashes:
+        // ecdd61c2ed055d8c38a9ba64cd3135a27f94580d3a35eba1aad6bd8352f7896c,
+        // 6f5c79b318dabbe3211b94679e995b6398dbf712eca54943bc629d8c5cedcab7,
+        // 7fc49d6a70776de918b12b7ddcf465c865bc4e82e1930e517d9b850e35b745f2.
+        // SEC's archived definition is “Amount of the cost of borrowed funds
+        // accounted for as interest expense.” FY2025 JPM (0001628280-26-008131)
+        // and Realty Income (0000726728-26-000011) instead show the narrower
+        // Operating tag; those periods remain unavailable without the total tag.
+        let duration =
+            |amount: Value| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let native = payload(
+            vec![("InterestExpense", "USD", vec![duration(json!("12.50"))])],
+            json!(1),
+        );
+        let Some(mapped) = map(&native, &filings, "2025-03-02") else {
+            return;
+        };
+        let interest = value(&mapped, PERIOD, "interestExpense").unwrap();
+        assert_eq!(interest.amount, Some(Decimal::new(125, 1)));
+        assert_eq!(
+            interest.concepts.first().map(String::as_str),
+            Some("InterestExpense")
+        );
+        assert_eq!(interest.locations.len(), 1);
+
+        let native_with_subtotal = payload(
+            vec![
+                ("InterestExpense", "USD", vec![duration(json!(12))]),
+                ("InterestExpenseDebt", "USD", vec![duration(json!(9))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&native_with_subtotal, &filings, "2025-03-02") else {
+            return;
+        };
+        let interest = value(&mapped, PERIOD, "interestExpense").unwrap();
+        assert_eq!(interest.amount, Some(Decimal::from(12)));
+        assert_eq!(
+            interest.concepts.first().map(String::as_str),
+            Some("InterestExpense")
+        );
+
+        for unsupported_tag in [
+            "InterestExpenseDebt",
+            "InterestExpenseOperating",
+            "InterestExpenseNonOperating",
+            "InterestAndDebtExpense",
+        ] {
+            let unsupported = payload(
+                vec![(unsupported_tag, "USD", vec![duration(json!(9))])],
+                json!(1),
+            );
+            let Some(mapped) = map(&unsupported, &filings, "2025-03-02") else {
+                return;
+            };
+            assert_eq!(
+                value(&mapped, PERIOD, "interestExpense").map(|fact| &fact.state),
+                Some(&SecFactState::Missing),
+                "{unsupported_tag} must not substitute for standalone InterestExpense"
+            );
+            assert!(mapped.gaps.iter().any(|gap| {
+                gap.field == "interestExpense"
+                    && gap.code == "sec_companyfacts_mapping_unsupported"
+                    && gap.reason.contains("not substitutes")
+            }));
+        }
     }
 
     #[test]
