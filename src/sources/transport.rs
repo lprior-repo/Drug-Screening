@@ -29,6 +29,7 @@ pub(super) enum Service {
     Fmp,
     Fred,
     Sec,
+    Sponsor,
     LocalEtf,
     Alpaca,
 }
@@ -48,6 +49,7 @@ impl Request {
             Service::Fmp => "fmp:stable",
             Service::Fred => "fred",
             Service::Sec => "sec",
+            Service::Sponsor => "ssga",
             Service::LocalEtf => "local:etf",
             Service::Alpaca if self.endpoint == "v2/stocks/bars" => "alpaca:historical_sip",
             Service::Alpaca => "alpaca:corporate_actions",
@@ -291,6 +293,7 @@ impl FixtureProvider {
             Service::Fmp => "fmp",
             Service::Fred => "fred",
             Service::Sec => "sec",
+            Service::Sponsor => "ssga",
             Service::LocalEtf => "local_etf",
             Service::Alpaca => "alpaca",
         };
@@ -389,7 +392,7 @@ impl Credentials {
             Service::Fmp => self.fmp.as_deref(),
             Service::Fred => self.fred.as_deref(),
             Service::Sec => self.sec.as_deref(),
-            Service::LocalEtf => None,
+            Service::Sponsor | Service::LocalEtf => None,
             Service::Alpaca => self
                 .alpaca_key_id
                 .as_deref()
@@ -485,11 +488,12 @@ impl LiveProvider {
                 return Ok(Delivery::Throttled { detail });
             }
         }
-        if self.credentials.get(request.service).is_none() {
+        if request.service != Service::Sponsor && self.credentials.get(request.service).is_none() {
             let name = match request.service {
                 Service::Fmp => "FMP_API_KEY",
                 Service::Fred => "FRED_API_KEY",
                 Service::Sec => "SEC_USER_AGENT",
+                Service::Sponsor => "public sponsor source",
                 Service::LocalEtf => "local ETF path",
                 Service::Alpaca => "APCA_API_KEY_ID and APCA_API_SECRET_KEY",
             };
@@ -579,20 +583,24 @@ impl LiveProvider {
                 format!("https://data.sec.gov/{}", request.endpoint)
             }
             Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
+            Service::Sponsor => format!("https://www.ssga.com/{}", request.endpoint),
             Service::LocalEtf => String::new(),
             Service::Alpaca => format!("https://data.alpaca.markets/{}", request.endpoint),
         };
         let mut builder = self
             .agent
             .get(&url)
-            .header("Accept", "application/json, text/html, text/plain")
+            .header(
+                "Accept",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json, text/html, text/plain",
+            )
             .header("Accept-Encoding", "identity");
         if let Some(secret) = self.credentials.get(request.service) {
             builder = match request.service {
                 Service::Fmp => builder.query("apikey", secret),
                 Service::Fred => builder.query("api_key", secret),
                 Service::Sec => builder.header("User-Agent", secret),
-                Service::LocalEtf => builder,
+                Service::Sponsor | Service::LocalEtf => builder,
                 Service::Alpaca => {
                     if let Some((key_id, api_secret)) = self.credentials.alpaca_pair() {
                         builder

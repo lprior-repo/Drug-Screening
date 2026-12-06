@@ -170,6 +170,99 @@ pub(super) fn collect(
     Ok(entities)
 }
 
+/// Materialize securities from the dated sponsor roster without requesting a
+/// profile feed. The SEC ticker map is the only route to an issuer CIK; sponsor
+/// names are retained as labels, never used to join issuer records.
+pub(super) fn collect_free(members: Vec<Member>, collector: &mut Collector) -> Result<Entities> {
+    if members.len() > MAX_SECURITIES {
+        return Err(Error::Limit("security member count".into()));
+    }
+    let mut entities = Entities {
+        issuers: BTreeMap::new(),
+        securities: Vec::new(),
+    };
+    entities
+        .securities
+        .try_reserve(members.len())
+        .map_err(|_| Error::Limit("security allocation".into()))?;
+    for member in members {
+        let id = member.cik.as_ref().map_or_else(
+            || format!("provisional:{}", member.ticker),
+            |cik| format!("cik:{cik}"),
+        );
+        if member.cik.is_none() {
+            add_gap(
+                &mut collector.gaps,
+                Some(&id),
+                Dataset::Profile,
+                "provisional_issuer_identity",
+                "no unique SEC ticker-map CIK; roster name is not used to infer an issuer identity",
+            )?;
+        }
+        let work = entities
+            .issuers
+            .entry(id.clone())
+            .or_insert_with(|| IssuerWork {
+                issuer: Issuer {
+                    id: id.clone(),
+                    cik: member.cik.clone(),
+                    cik_provenance: member.cik_provenance.clone(),
+                    name: member.name.clone(),
+                    sector: None,
+                    industry: None,
+                    annuals: Vec::new(),
+                    sec_annuals: Vec::new(),
+                    filings: Vec::new(),
+                    filing_history_complete: None,
+                },
+                representative: member.ticker.clone(),
+                classes: 0,
+            });
+        work.classes = work.classes.saturating_add(1);
+        if work.issuer.sector.is_none() || work.issuer.industry.is_none() {
+            add_gap(
+                &mut collector.gaps,
+                Some(&id),
+                Dataset::Profile,
+                "sector_classification_unavailable",
+                "free SEC acquisition does not infer sector or industry classification",
+            )?;
+        }
+        let ticker = member.ticker;
+        entities.securities.push(SecurityWork {
+            security: Security {
+                ticker,
+                issuer_id: id,
+                exchange: None,
+                price: Observation::Missing {
+                    reason: "free acquisition has no supported closing-price source".into(),
+                },
+                price_date: None,
+                splits: Vec::new(),
+                split_history_coverage: None,
+                share_basis: Some(
+                    "free SEC mode: split history and class-specific price basis unavailable"
+                        .into(),
+                ),
+                share_basis_override: None,
+            },
+            currency: None,
+        });
+    }
+    for work in entities.issuers.values() {
+        if work.classes > 1 {
+            add_gap(
+                &mut collector.gaps,
+                Some(&work.issuer.id),
+                Dataset::Profile,
+                "share_class_allocation_unverified",
+                "SEC issuer facts are shared by multiple roster share classes; rights and class allocation remain unverified",
+            )?;
+        }
+    }
+    Ok(entities)
+}
+
 fn collect_profile(
     ticker: &str,
     provider: &mut Provider,
