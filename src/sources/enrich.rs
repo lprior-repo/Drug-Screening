@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
-use crate::model::{Dataset, Issuer, MacroSeries};
+use crate::model::{Dataset, Issuer, MacroSeries, RawPayload};
 use crate::policy::Policy;
 
 use super::collect::Collector;
@@ -58,21 +58,21 @@ pub(super) fn free_entities(
         .saturating_add(2)
         .max(policy.quality.restatement_years);
     for work in entities.issuers.values_mut() {
-        let facts_index = sec_sources(
+        let facts_payload = sec_sources(
             &mut work.issuer,
             options,
             annual_filing_years,
             provider,
             collector,
         )?;
-        if let Some(index) = facts_index {
+        if let Some(payload) = facts_payload {
             let cik = work
                 .issuer
                 .cik
                 .as_deref()
                 .ok_or_else(|| Error::Integrity("facts payload without issuer CIK".into()))?;
             let result = companyfacts::map_companyfacts_annual(
-                collector.payload(index)?,
+                &payload,
                 cik,
                 &work.issuer.filings,
                 &options.as_of,
@@ -420,7 +420,7 @@ fn sec_sources(
     history_years: u32,
     provider: &mut Provider,
     collector: &mut Collector,
-) -> Result<Option<usize>> {
+) -> Result<Option<RawPayload>> {
     let Some(cik) = &issuer.cik else {
         for dataset in [
             Dataset::SecSubmissions,
@@ -472,12 +472,16 @@ fn sec_sources(
         query: Vec::new(),
     };
     let facts_index = collector.fetch(provider, &facts_request)?;
-    if let Some(index) = facts_index {
-        let parsed = sec::validate_companyfacts(collector.payload(index)?, cik);
+    let facts_payload = if let Some(index) = facts_index {
+        let payload = collector.payload(index)?;
+        let parsed = sec::validate_companyfacts(payload, cik);
         if let Err(error) = parsed {
             collector.parse_gap(&facts_request, &error)?;
         }
-    }
+        Some(payload.clone())
+    } else {
+        None
+    };
     let mut documents = match collector.fetch(provider, &request)? {
         Some(index) => {
             let parsed = sec::index(
@@ -595,7 +599,7 @@ fn sec_sources(
     if let Some(documents) = documents {
         issuer.filings = documents.filings;
     }
-    Ok(facts_index)
+    Ok(facts_payload)
 }
 
 fn sec_document(
@@ -696,4 +700,146 @@ fn offset_date(as_of: &str, days: i64) -> Result<String> {
     start
         .format(&format)
         .map_err(|_| Error::Invalid("source date formatting".into()))
+}
+
+#[cfg(test)]
+mod staged_sec_tests {
+    use std::{fs, path::Path};
+
+    use serde_json::json;
+
+    use crate::{model::Issuer, policy, store::Store};
+
+    use super::*;
+    use crate::sources::{SecTextMode, collect::Collector, transport::Provider};
+
+    #[test]
+    fn companyfacts_payload_survives_later_staged_submission_shard_fetch() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let fixture_root = temporary.path().join("fixture");
+        fs::create_dir_all(&fixture_root)?;
+        let cik = "0000320193";
+        let facts = br#"{"cik":320193,"facts":{}}"#;
+        let submissions = json!({
+            "cik": 320193,
+            "filings": {
+                "recent": {
+                    "form": [],
+                    "accessionNumber": [],
+                    "filingDate": [],
+                    "primaryDocument": []
+                },
+                "files": [{
+                    "name": "CIK0000320193-submissions-001.json",
+                    "filingFrom": "2010-01-01",
+                    "filingTo": "2026-12-02"
+                }]
+            }
+        });
+        let history = json!({
+            "cik": 320193,
+            "filings": {
+                "recent": {
+                    "form": [],
+                    "accessionNumber": [],
+                    "filingDate": [],
+                    "primaryDocument": []
+                }
+            }
+        });
+        fs::write(fixture_root.join("companyfacts.json"), facts)?;
+        fs::write(
+            fixture_root.join("submissions.json"),
+            serde_json::to_vec(&submissions)?,
+        )?;
+        fs::write(
+            fixture_root.join("history.json"),
+            serde_json::to_vec(&history)?,
+        )?;
+        let manifest = json!({
+            "synthetic": true,
+            "description": "staged SEC Company Facts payload lifetime regression",
+            "payloads": [
+                {
+                    "source": "sec",
+                    "dataset": "sec_company_facts",
+                    "subject": format!("cik:{cik}"),
+                    "path": "companyfacts.json",
+                    "retrieved_at": "2026-12-03T00:00:00Z",
+                    "status": 200,
+                    "endpoint": format!("api/xbrl/companyfacts/CIK{cik}.json")
+                },
+                {
+                    "source": "sec",
+                    "dataset": "sec_submissions",
+                    "subject": format!("cik:{cik}"),
+                    "path": "submissions.json",
+                    "retrieved_at": "2026-12-03T00:00:01Z",
+                    "status": 200,
+                    "endpoint": format!("submissions/CIK{cik}.json")
+                },
+                {
+                    "source": "sec",
+                    "dataset": "sec_submission_history",
+                    "subject": format!("cik:{cik}"),
+                    "path": "history.json",
+                    "retrieved_at": "2026-12-03T00:00:02Z",
+                    "status": 200,
+                    "endpoint": format!("submissions/CIK{cik}-submissions-001.json")
+                }
+            ]
+        });
+        fs::write(
+            fixture_root.join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+
+        let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+        let (policy, _) = policy::load(&policy_path)?;
+        let options = RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root.clone()),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        };
+        let store = Store::open(&temporary.path().join("store"))?;
+        let mut stage = store.begin_stage()?;
+        let mut collector = Collector::new(policy.data.max_attempts, Some(&mut stage));
+        let mut provider = Provider::fixture(&fixture_root)?;
+        let mut issuer = Issuer {
+            id: format!("cik:{cik}"),
+            cik: Some(cik.into()),
+            cik_provenance: None,
+            name: "Apple Inc.".into(),
+            sector: None,
+            industry: None,
+            annuals: Vec::new(),
+            sec_annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let facts_payload = sec_sources(&mut issuer, &options, 12, &mut provider, &mut collector)?
+            .ok_or_else(|| {
+                Error::Source("fixture Company Facts payload was not captured".into())
+            })?;
+
+        assert_eq!(facts_payload.reference.hash, crate::model::sha256(facts));
+        assert_eq!(facts_payload.reference.dataset, Dataset::SecCompanyFacts);
+        assert_eq!(facts_payload.bytes, facts);
+        assert_eq!(collector.references.len(), 3);
+        assert_eq!(
+            collector.references[2].dataset,
+            Dataset::SecSubmissionHistory
+        );
+        assert!(collector.payload(0).is_err());
+        assert_eq!(stage.payload_refs()?.len(), 3);
+        assert!(
+            stage
+                .payload_refs()?
+                .iter()
+                .any(|reference| reference.hash == facts_payload.reference.hash)
+        );
+        Ok(())
+    }
 }
