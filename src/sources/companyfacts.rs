@@ -100,7 +100,7 @@ struct FiscalYear {
 enum FieldFailure {
     Missing,
     Unsupported(&'static str),
-    Ambiguous(&'static str),
+    Ambiguous(&'static str, Vec<String>),
     Invalid(&'static str),
 }
 
@@ -324,9 +324,13 @@ pub fn map_companyfacts_annual(
     for (period_end, candidates) in filings_by_period {
         let chosen = choose_annual_filing(&candidates);
         if chosen.len() != 1 {
+            let latest_filing_date = candidates
+                .first()
+                .map(|candidate| candidate.filing_date.as_str())
+                .unwrap_or("unknown");
             let accessions = candidates
                 .iter()
-                .map(|candidate| candidate.accession.as_str())
+                .map(|candidate| format!("{} ({})", candidate.accession, candidate.form))
                 .collect::<Vec<_>>()
                 .join(",");
             for spec in FIELD_SPECS {
@@ -335,7 +339,8 @@ pub fn map_companyfacts_annual(
                     field: spec.name.into(),
                     code: "sec_companyfacts_annual_filing_ambiguous".into(),
                     reason: format!(
-                        "multiple annual accessions share the latest filing date; no source selected ({accessions})"
+                        "{} annual accessions for report date {period_end} share latest filing date {latest_filing_date}; no source selected ({accessions})",
+                        candidates.len()
                     ),
                 });
             }
@@ -377,6 +382,7 @@ pub fn map_companyfacts_annual(
             let failure = if fiscal_year.ambiguous {
                 Some(FieldFailure::Ambiguous(
                     "selected annual accession has conflicting fiscal-year labels",
+                    Vec::new(),
                 ))
             } else if spec.unsupported.is_some() {
                 Some(FieldFailure::Unsupported(
@@ -389,6 +395,7 @@ pub fn map_companyfacts_annual(
             } else if spec.period == PeriodKind::Duration && duration_starts.len() > 1 {
                 Some(FieldFailure::Ambiguous(
                     "annual duration tags do not share one economic period start",
+                    Vec::new(),
                 ))
             } else {
                 None
@@ -712,6 +719,10 @@ fn map_field(
         if fact_values.iter().any(|fact| fact.amount != first) {
             return Err(FieldFailure::Ambiguous(
                 "standardized concepts disagree for this accession and period",
+                fact_values
+                    .iter()
+                    .map(|fact| fact.pointer.clone())
+                    .collect(),
             ));
         }
         let starts: BTreeSet<&str> = fact_values
@@ -721,6 +732,10 @@ fn map_field(
         if starts.len() > 1 {
             return Err(FieldFailure::Ambiguous(
                 "standardized concepts use different annual period starts",
+                fact_values
+                    .iter()
+                    .map(|fact| fact.pointer.clone())
+                    .collect(),
             ));
         }
         let amount = if matches!(spec.name, "capitalExpenditure" | "acquisitionsNet") {
@@ -745,6 +760,10 @@ fn map_field(
     if starts.len() > 1 {
         return Err(FieldFailure::Ambiguous(
             "components do not share one annual period start",
+            fact_values
+                .iter()
+                .map(|fact| fact.pointer.clone())
+                .collect(),
         ));
     }
     let mut sum = Decimal::ZERO;
@@ -864,6 +883,10 @@ fn concept_value(
     if candidates.iter().any(|candidate| candidate.amount != first) {
         return Err(FieldFailure::Ambiguous(
             "same accession has conflicting values for this concept and period",
+            candidates
+                .iter()
+                .map(|candidate| candidate.pointer.clone())
+                .collect(),
         ));
     }
     candidates.sort_by(|left, right| left.pointer.cmp(&right.pointer));
@@ -1059,7 +1082,11 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
 }
 
 fn sec_missing_value(spec: &FieldSpec, failure: FieldFailure, reason: String) -> SecFactValue {
-    let state = if matches!(failure, FieldFailure::Ambiguous(_)) {
+    let locations = match &failure {
+        FieldFailure::Ambiguous(_, locations) => locations.clone(),
+        _ => Vec::new(),
+    };
+    let state = if matches!(failure, FieldFailure::Ambiguous(..)) {
         SecFactState::Conflict
     } else {
         SecFactState::Missing
@@ -1076,7 +1103,7 @@ fn sec_missing_value(spec: &FieldSpec, failure: FieldFailure, reason: String) ->
             .iter()
             .map(|concept| (*concept).into())
             .collect(),
-        locations: Vec::new(),
+        locations,
         start_date: None,
         reason: Some(reason.clone()),
         transformations: vec![format!("mapping withheld: {reason}")],
@@ -1093,7 +1120,7 @@ fn failure_description(_spec: &FieldSpec, failure: FieldFailure) -> (String, Str
         FieldFailure::Unsupported(reason) => {
             ("sec_companyfacts_mapping_unsupported".into(), reason.into())
         }
-        FieldFailure::Ambiguous(reason) => {
+        FieldFailure::Ambiguous(reason, _) => {
             ("sec_companyfacts_fact_ambiguous".into(), reason.into())
         }
         FieldFailure::Invalid(reason) => ("sec_companyfacts_fact_invalid".into(), reason.into()),
@@ -1357,6 +1384,11 @@ mod tests {
             Some(&SecFactState::Conflict)
         );
         assert!(value(&conflicted, PERIOD, "totalDebt").is_some_and(|v| v.amount.is_none()));
+        let conflict = value(&conflicted, PERIOD, "totalDebt").unwrap();
+        assert_eq!(conflict.locations.len(), 2);
+        assert!(conflict.locations.iter().all(|location| {
+            location.starts_with("/facts/us-gaap/LongTermDebtCurrent/units/USD/")
+        }));
     }
 
     #[test]
