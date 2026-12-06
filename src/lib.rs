@@ -3,14 +3,17 @@
 
 pub mod archive;
 pub mod calendar;
+pub mod calendar_source;
 pub mod decision;
 pub mod error;
 pub mod model;
 pub mod numeric;
 pub mod policy;
 pub mod qualification;
+pub mod reference_worksheet;
 pub mod report;
 pub mod research;
+pub mod research_annual;
 pub mod sources;
 pub mod store;
 

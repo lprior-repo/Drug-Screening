@@ -18,7 +18,8 @@ use crate::{
     policy::Policy,
     research::{
         AnnualReportAmendmentEvidence, EvidencePack, EvidenceSection, MAX_EXCERPT_BYTES,
-        PackAssemblyInput, QuestionRegistry, extract_html_sections, section_terms,
+        PackAssemblyInput, QuestionRegistry, extract_source_sections_for_engine,
+        source_excerpt_budget,
     },
     sources::{
         ReconciliationStatus, proxy_filing_for_source, reconcile_companyfacts_for_accession_period,
@@ -30,6 +31,7 @@ const MAX_REFERENCE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_REFERENCE_ENTRIES: usize = 10;
 const MAX_REFERENCE_CHECKS: usize = 60;
 const DEEP_EXCERPT_BYTES: usize = 24_000;
+const MIN_QUALIFIED_ISSUERS: usize = 500;
 const ROLES: [&str; 10] = [
     "bank",
     "insurer",
@@ -185,7 +187,10 @@ pub fn qualify(
     let policy = load_snapshot_policy(store, data)?;
     let reference_tolerance = policy.data.reconciliation_tolerance;
     let registry_hash = registry.canonical_hash()?;
-    let shipped_registry = QuestionRegistry::from_toml(include_str!("../questions.toml"))?;
+    let shipped_registry = QuestionRegistry::from_toml_with_framework(
+        include_str!("../questions.toml"),
+        include_str!("../docs/FRAMEWORK.txt"),
+    )?;
     let registry_authoritative = registry_hash == shipped_registry.canonical_hash()?;
     let mut groups = Vec::new();
     let mut failures = Vec::new();
@@ -318,6 +323,7 @@ pub fn qualify(
             } else {
                 Vec::new()
             };
+            let amendment_source_count = if requires_annual { amendments.len() } else { 0 };
             let result = if requires_annual && filing.is_none() {
                 Err(Error::NotFound(
                     "annual report payload has no indexed filing accession".into(),
@@ -342,16 +348,19 @@ pub fn qualify(
                         owner_inputs: BTreeMap::new(),
                         raised_flags: Vec::new(),
                         max_excerpt_bytes: excerpt_cap_bytes,
+                        current_extraction: true,
                     },
                     amendments,
                 )
             };
             let (extracted_sources, source_failures, section_count) = if result.is_err() {
-                let source_count =
-                    usize::from(requires_annual).saturating_add(usize::from(needs_proxy));
-                let source_budget = excerpt_cap_bytes
-                    .checked_div(source_count.max(1))
-                    .unwrap_or(0);
+                let source_budget = source_excerpt_budget(
+                    excerpt_cap_bytes,
+                    requires_annual,
+                    needs_proxy,
+                    false,
+                    amendment_source_count,
+                )?;
                 let source_results = [
                     (
                         "annual_report",
@@ -368,8 +377,6 @@ pub fn qualify(
                 ];
                 let mut extracted_sources = Vec::new();
                 let mut source_failures: Vec<(String, Error)> = Vec::new();
-                let filters_set: BTreeSet<u8> = filters.iter().copied().collect();
-                let terms = section_terms(&stage, &filters_set);
                 let mut section_count = 0usize;
                 for (source, required_source, bytes, indexed) in source_results {
                     if !required_source {
@@ -380,13 +387,29 @@ pub fn qualify(
                         bytes,
                         indexed,
                         (source == "annual_report").then_some(annual_hash),
-                        &terms,
+                        &stage,
+                        &filters,
                         source_budget,
                     );
                     match extraction {
                         Ok(sections) => {
-                            extracted_sources.push(source.to_string());
-                            section_count = section_count.saturating_add(sections.len());
+                            if source == "annual_report"
+                                && !crate::research::current_annual_source_acceptable(
+                                    &stage,
+                                    &filters,
+                                    &sections.iter().collect::<Vec<_>>(),
+                                )
+                            {
+                                source_failures.push((
+                                    source.to_string(),
+                                    Error::NotFound(
+                                        "annual excerpt does not satisfy this group's source evidence contract".into(),
+                                    ),
+                                ));
+                            } else {
+                                extracted_sources.push(source.to_string());
+                                section_count = section_count.saturating_add(sections.len());
+                            }
                         }
                         Err(error) => source_failures.push((source.to_string(), error)),
                     }
@@ -440,18 +463,20 @@ pub fn qualify(
                 (Vec::new(), Vec::new(), 0)
             };
             let is_success = result.as_ref().is_ok_and(|pack| {
-                pack.extraction_gaps.iter().all(|gap| {
-                    !gap.starts_with("annual_report_amendment_without_requested_section:")
-                        && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
-                }) && document_sources.iter().all(|source| {
-                    pack.source_refs
-                        .iter()
-                        .any(|reference| reference.kind == **source)
-                        && pack
-                            .sections
+                crate::research::group_source_evidence_acceptable(pack)
+                    && pack.extraction_gaps.iter().all(|gap| {
+                        !gap.starts_with("annual_report_amendment_without_requested_section:")
+                            && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                    })
+                    && document_sources.iter().all(|source| {
+                        pack.source_refs
                             .iter()
-                            .any(|section| section.source == **source)
-                })
+                            .any(|reference| reference.kind == **source)
+                            && pack
+                                .sections
+                                .iter()
+                                .any(|section| section.source == **source)
+                    })
             });
             if is_success {
                 group.passed = group.passed.saturating_add(1);
@@ -593,8 +618,9 @@ pub fn qualify(
     };
     let reference_roles_complete =
         reference_set_hash.is_some() && roles_complete(&reference_entries);
+    let membership_complete = qualification_membership_complete(data);
     let live_filing_qualification_passed = data.mode == SnapshotMode::Live
-        && data.universe.membership_complete
+        && membership_complete
         && !data.securities.is_empty()
         && attempts > 0
         && member_extraction_rate.is_some_and(|value| value >= extraction_target())
@@ -607,7 +633,7 @@ pub fn qualify(
             "synthetic fixture evidence; cannot qualify live extraction or entitlement".into(),
         );
     }
-    if !data.universe.membership_complete {
+    if !membership_complete {
         limitations.push("constituent membership is not fully cross-checked".into());
     }
     if attempts == 0 {
@@ -640,7 +666,7 @@ pub fn qualify(
         mode: data.mode.clone(),
         universe_members: data.securities.len(),
         issuers: data.issuers.len(),
-        membership_complete: data.universe.membership_complete,
+        membership_complete,
         extraction_attempts: attempts,
         extraction_passed: passed,
         extraction_failed: failed,
@@ -662,6 +688,72 @@ pub fn qualify(
         live_filing_qualification_passed,
         limitations,
     })
+}
+
+fn qualification_membership_complete(data: &Snapshot) -> bool {
+    if !data.universe.membership_complete {
+        return false;
+    }
+    let verified_issuers: BTreeSet<&str> = data
+        .issuers
+        .iter()
+        .filter_map(|issuer| {
+            let cik = issuer
+                .cik
+                .as_deref()?
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)?;
+            let issuer_cik = issuer
+                .id
+                .strip_prefix("cik:")?
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)?;
+            (cik == issuer_cik).then_some(issuer.id.as_str())
+        })
+        .collect();
+    let security_issuers = data
+        .securities
+        .iter()
+        .map(|security| security.issuer_id.as_str())
+        .filter(|issuer_id| verified_issuers.contains(issuer_id));
+    distinct_qualified_issuer_count(security_issuers) >= MIN_QUALIFIED_ISSUERS
+}
+
+fn distinct_qualified_issuer_count<'a>(issuer_ids: impl Iterator<Item = &'a str>) -> usize {
+    issuer_ids
+        .filter(|issuer_id| issuer_id.starts_with("cik:"))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+#[cfg(test)]
+mod membership_qualification_tests {
+    use super::{MIN_QUALIFIED_ISSUERS, distinct_qualified_issuer_count};
+
+    #[test]
+    fn membership_floor_counts_distinct_resolved_issuers() {
+        let full_index: Vec<String> = (1..=500)
+            .map(|number| format!("cik:{number:010}"))
+            .collect();
+        assert_eq!(
+            distinct_qualified_issuer_count(full_index.iter().map(String::as_str)),
+            MIN_QUALIFIED_ISSUERS
+        );
+        let partial_index: Vec<String> = (1..=499)
+            .map(|number| format!("cik:{number:010}"))
+            .collect();
+        assert!(
+            distinct_qualified_issuer_count(partial_index.iter().map(String::as_str))
+                < MIN_QUALIFIED_ISSUERS
+        );
+        let duplicate_class = ["cik:0000000001", "cik:0000000001"];
+        assert_eq!(
+            distinct_qualified_issuer_count(duplicate_class.into_iter()),
+            1
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -994,7 +1086,8 @@ fn diagnose_source_extraction(
     bytes: Option<&[u8]>,
     indexed: bool,
     expected_hash: Option<&str>,
-    terms: &[&str],
+    stage: &str,
+    filters: &[u8],
     budget: usize,
 ) -> Result<Vec<EvidenceSection>> {
     if !indexed {
@@ -1011,7 +1104,8 @@ fn diagnose_source_extraction(
     }
     let html = std::str::from_utf8(bytes)
         .map_err(|_| Error::Invalid(format!("{source} text is not UTF-8")))?;
-    extract_html_sections(html, terms, budget)
+    let scope = filters.iter().copied().collect::<BTreeSet<_>>();
+    extract_source_sections_for_engine(stage, &scope, source, html, budget, true)
 }
 
 fn check_references(
@@ -1061,11 +1155,12 @@ fn check_references(
             results.push(result);
             continue;
         };
-        if !issuer.filings.iter().any(|filing| {
+        let indexed_filing = issuer.filings.iter().find(|filing| {
             is_annual_filing(filing)
                 && filing.accession == entry.accession
                 && filing.report_date.as_deref() == Some(entry.period_end.as_str())
-        }) {
+        });
+        let Some(indexed_filing) = indexed_filing else {
             result.passed = false;
             result.findings.push(reference_failure(
                 entry,
@@ -1073,21 +1168,13 @@ fn check_references(
             ));
             results.push(result);
             continue;
-        }
-        let cik_component = issuer
-            .cik
-            .as_deref()
-            .map(|cik| cik.trim_start_matches('0'))
-            .filter(|cik| !cik.is_empty())
-            .unwrap_or("0");
-        let accession_component = entry.accession.replace('-', "");
-        let expected_url_path =
-            format!("/Archives/edgar/data/{cik_component}/{accession_component}/");
-        if !entry
-            .source_url
-            .starts_with("https://www.sec.gov/Archives/edgar/data/")
-            || !entry.source_url.contains(&expected_url_path)
-        {
+        };
+        if !source_url_matches_indexed_primary(
+            &entry.source_url,
+            issuer.cik.as_deref(),
+            &entry.accession,
+            &indexed_filing.primary_document,
+        ) {
             result.passed = false;
             result.findings.push(reference_failure(
                 entry,
@@ -1139,6 +1226,9 @@ fn check_references(
                 .findings
                 .iter()
                 .find(|finding| finding.field == check.field);
+            let reconciliation_mismatch = finding.is_some_and(|finding| {
+                matches!(&finding.status, ReconciliationStatus::Mismatch { .. })
+            });
             let filing = match finding.map(|finding| &finding.status) {
                 Some(
                     ReconciliationStatus::Checked { filing, .. }
@@ -1149,14 +1239,21 @@ fn check_references(
             let unit_match=annual.and_then(|record|record.fields.get(&check.field)).is_some_and(|observation|matches!(observation,Observation::Value{provenance,..} if provenance.unit==check.unit));
             let period_match =
                 reconciliation.period_end.as_deref() == Some(entry.period_end.as_str());
-            let passed = unit_match
-                && period_match
-                && close_enough(filing, check.expected, tolerance)
-                && close_enough(feed, check.expected, tolerance);
+            let passed = reference_amounts_passed(
+                reconciliation_mismatch,
+                unit_match,
+                period_match,
+                filing,
+                feed,
+                check.expected,
+                tolerance,
+            );
             let detail = if !unit_match {
                 "feed unit does not match attested unit"
             } else if !period_match {
                 "reconciled filing period does not match reference period"
+            } else if reconciliation_mismatch {
+                "SEC and feed reconciliation is mismatched"
             } else if filing.is_none() {
                 "SEC companyfacts field is missing or not comparable"
             } else if !passed {
@@ -1180,6 +1277,95 @@ fn check_references(
     }
     Ok((results, Some(reference_set_hash)))
 }
+
+fn source_url_matches_indexed_primary(
+    source_url: &str,
+    cik: Option<&str>,
+    accession: &str,
+    primary_document: &str,
+) -> bool {
+    let cik_component = cik
+        .map(|value| value.trim_start_matches('0'))
+        .filter(|value| !value.is_empty())
+        .unwrap_or("0");
+    let accession_component = accession.replace('-', "");
+    let expected = format!(
+        "https://www.sec.gov/Archives/edgar/data/{cik_component}/{accession_component}/{primary_document}"
+    );
+    source_url == expected
+}
+
+fn reference_amounts_passed(
+    reconciliation_mismatch: bool,
+    unit_match: bool,
+    period_match: bool,
+    filing: Option<Decimal>,
+    feed: Option<Decimal>,
+    expected: Decimal,
+    tolerance: Decimal,
+) -> bool {
+    !reconciliation_mismatch
+        && unit_match
+        && period_match
+        && close_enough(filing, expected, tolerance)
+        && close_enough(feed, expected, tolerance)
+}
+
+#[cfg(test)]
+mod reference_binding_tests {
+    use super::{reference_amounts_passed, source_url_matches_indexed_primary};
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn reference_url_must_bind_to_exact_primary_document() {
+        let canonical =
+            "https://www.sec.gov/Archives/edgar/data/1234/000000000125000001/annual.htm";
+        assert!(source_url_matches_indexed_primary(
+            canonical,
+            Some("0000001234"),
+            "0000000001-25-000001",
+            "annual.htm"
+        ));
+        for sibling in [
+            "https://www.sec.gov/Archives/edgar/data/1234/000000000125000001/exhibit.htm",
+            "https://www.sec.gov/Archives/edgar/data/1234/000000000125000001/annual.htm?download=1",
+            "https://www.sec.gov/Archives/edgar/data/1234/000000000125000001/annual.htm/extra",
+            "https://www.sec.gov/Archives/edgar/data/12345/000000000125000001/annual.htm",
+        ] {
+            assert!(!source_url_matches_indexed_primary(
+                sibling,
+                Some("0000001234"),
+                "0000000001-25-000001",
+                "annual.htm"
+            ));
+        }
+    }
+
+    #[test]
+    fn mismatch_cannot_pass_reference_even_when_both_sides_are_near_expected() {
+        let expected = Decimal::from(100);
+        let tolerance = Decimal::new(1, 2);
+        assert!(!reference_amounts_passed(
+            true,
+            true,
+            true,
+            Some(Decimal::from(99)),
+            Some(Decimal::from(101)),
+            expected,
+            tolerance,
+        ));
+        assert!(reference_amounts_passed(
+            false,
+            true,
+            true,
+            Some(expected),
+            Some(expected),
+            expected,
+            tolerance,
+        ));
+    }
+}
+
 fn close_enough(observed: Option<Decimal>, expected: Decimal, tolerance: Decimal) -> bool {
     observed.is_some_and(|value| {
         let difference = value.checked_sub(expected).unwrap_or(Decimal::MAX).abs();
@@ -1296,21 +1482,33 @@ mod extraction_diagnostic_tests {
 
     #[test]
     fn annual_success_does_not_mask_headingless_proxy_failure() {
-        let terms = ["business"];
-        let annual = b"<html><h2>Business</h2><p>Annual body evidence.</p></html>";
+        let annual = b"<html><h2>Management</h2><p>Annual body evidence.</p></html>";
         let proxy = b"<html><p>Headingless proxy body.</p></html>";
         let annual_result = diagnose_source_extraction(
             "annual_report",
             Some(annual),
             true,
             Some(&crate::model::sha256(annual)),
-            &terms,
+            "deep",
+            &[3],
             4096,
         );
         let proxy_result =
-            diagnose_source_extraction("proxy", Some(proxy), true, None, &terms, 4096);
-        assert!(annual_result.is_ok());
+            diagnose_source_extraction("proxy", Some(proxy), true, None, "deep", &[3], 4096);
+        assert!(annual_result.is_ok(), "{annual_result:?}");
         assert!(matches!(proxy_result, Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn filter6_proxy_diagnostic_uses_the_same_substantive_gate_as_pack_assembly() {
+        let irrelevant = b"<html><h2>Human Capital Management and Compensation Committee</h2><p>The committee reviews named executive officer compensation arrangements and incentive awards.</p></html>";
+        let substantive = b"<html><h2>CEO and Senior Leadership Succession Planning</h2><p>The board reviews CEO and senior executive succession plans and develops internal candidates to support leadership transition. The process identifies potential successors and discusses development plans with management throughout the year.</p></html>";
+        let rejected =
+            diagnose_source_extraction("proxy", Some(irrelevant), true, None, "deep", &[6], 4096);
+        let accepted =
+            diagnose_source_extraction("proxy", Some(substantive), true, None, "deep", &[6], 4096);
+        assert!(matches!(rejected, Err(Error::NotFound(_))));
+        assert!(accepted.is_ok());
     }
 
     #[test]

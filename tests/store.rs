@@ -6,10 +6,11 @@ use std::sync::{Arc, Barrier};
 use rust_decimal::Decimal;
 use screener::error::{Error, Result};
 use screener::model::{
-    AnnualRecord, AttemptState, Dataset, DatedObservation, FailedRefresh, FetchAttempt, Gap,
-    Issuer, MAX_PAYLOAD_BYTES, MAX_SECURITIES, MacroSeries, Observation, Provenance, RawPayload,
-    SCHEMA_VERSION, Security, ShareBasisMetadata, ShareCountBasis, Snapshot, SnapshotDraft,
-    SnapshotMode, Split, Universe, sha256,
+    AnnualRecord, AttemptState, Dataset, DatedObservation, FailedRefresh, FetchAttempt,
+    FilingEvidence, Gap, Issuer, MAX_PAYLOAD_BYTES, MAX_SECURITIES, MacroSeries, Observation,
+    Provenance, RawPayload, SCHEMA_VERSION, SecAnnualRecord, SecFactState, SecFactValue, Security,
+    ShareBasisMetadata, ShareCountBasis, Snapshot, SnapshotDraft, SnapshotMode, Split, Universe,
+    sha256,
 };
 use screener::store::Store;
 
@@ -118,6 +119,7 @@ fn draft() -> Result<SnapshotDraft> {
                     denominator: observed(&splits, 1, "2022-06-01", "/1/denominator"),
                 },
             ],
+            split_history_coverage: None,
             share_basis: Some("reported".into()),
             share_basis_override: None,
         },
@@ -128,6 +130,7 @@ fn draft() -> Result<SnapshotDraft> {
             price: observed(&price_b, 60, DATE, "/0/close"),
             price_date: Some(DATE.into()),
             splits: Vec::new(),
+            split_history_coverage: None,
             share_basis: Some("reported".into()),
             share_basis_override: None,
         },
@@ -166,6 +169,7 @@ fn draft() -> Result<SnapshotDraft> {
             annual(&income, 2024, "2024-12-31", 90),
             annual(&income, 2025, "2025-12-31", 100),
         ],
+        sec_annuals: Vec::new(),
         filings: Vec::new(),
         filing_history_complete: None,
     }];
@@ -179,12 +183,16 @@ fn draft() -> Result<SnapshotDraft> {
         captured_at: CAPTURE.into(),
         mode: SnapshotMode::Fixture,
         policy_hash,
+        financial_basis: None,
+        derived_from_snapshot: None,
         universe: Universe {
             source: "synthetic:test".into(),
             membership_complete: false,
             cross_check: "synthetic fixture only".into(),
             etf_only: vec!["XAA".into(), "XBB".into()],
             feed_only: vec!["YAA".into(), "YBB".into()],
+            sponsor_position_count: None,
+            non_equity_positions: Vec::new(),
         },
         issuers,
         securities,
@@ -255,6 +263,319 @@ fn staged_snapshot_publishes_with_the_original_canonical_identity() -> Result<()
     let actual_id = store.publish_staged(snapshot, &stage)?;
     assert_eq!(actual_id, expected_id);
     assert_eq!(store.load(&actual_id)?.as_of, DATE);
+    Ok(())
+}
+
+#[test]
+fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let mut parent = draft()?;
+    let split_hash = parent
+        .payloads
+        .iter()
+        .find(|payload| payload.reference.dataset == Dataset::Splits)
+        .map(|payload| payload.reference.hash.clone())
+        .ok_or_else(|| Error::Invalid("split payload missing".into()))?;
+    let price_hash = parent
+        .payloads
+        .iter()
+        .find(|payload| {
+            payload.reference.dataset == Dataset::Prices
+                && payload.reference.subject.as_deref() == Some("AAA")
+        })
+        .map(|payload| payload.reference.hash.clone())
+        .ok_or_else(|| Error::Invalid("price payload missing".into()))?;
+    let companyfacts = raw(
+        Dataset::SecCompanyFacts,
+        Some(ISSUER),
+        br#"{"cik":1,"facts":{"us-gaap":{}}}"#,
+    )?;
+    parent
+        .snapshot
+        .payloads
+        .push(companyfacts.reference.clone());
+    parent.snapshot.attempts.push(attempt(&companyfacts));
+    parent.payloads.push(companyfacts.clone());
+    let parent_id = store.publish(parent.clone())?;
+
+    let mut derived = store.verify(&parent_id)?;
+    derived.financial_basis = Some(screener::model::FinancialBasis::SecCompanyFacts);
+    derived.captured_at = "2026-12-03T12:00:00Z".into();
+    if let Some(security) = derived
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "AAA")
+    {
+        if let Observation::Value { provenance, .. } = &mut security.price {
+            provenance.unit = "USD_per_share".into();
+        }
+    }
+    let issuer = derived
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == ISSUER)
+        .ok_or_else(|| Error::Invalid("test issuer missing".into()))?;
+    issuer.filings.push(FilingEvidence {
+        form: "10-K".into(),
+        accession: "0000000001-26-000001".into(),
+        filing_date: "2026-02-15".into(),
+        report_date: Some("2025-12-31".into()),
+        primary_document: "example-2025.htm".into(),
+        items: None,
+        amended_annual: false,
+        non_reliance: false,
+    });
+    issuer.sec_annuals = vec![SecAnnualRecord {
+        fiscal_year: Some(2025),
+        period_end: "2025-12-31".into(),
+        currency: "USD".into(),
+        accession: "0000000001-26-000001".into(),
+        form: "10-K".into(),
+        filing_date: "2026-02-15".into(),
+        report_date: "2025-12-31".into(),
+        payload_hash: companyfacts.reference.hash.clone(),
+        source: companyfacts.reference.source.clone(),
+        retrieved_at: CAPTURE.into(),
+        fields: BTreeMap::from([
+            (
+                "revenue".into(),
+                SecFactValue {
+                    state: SecFactState::Value,
+                    amount: Some(Decimal::new(12345, 2)),
+                    unit: "USD".into(),
+                    concepts: vec!["RevenueFromContractWithCustomerExcludingAssessedTax".into()],
+                    locations: vec!["/facts/us-gaap/Revenue/units/USD/0".into()],
+                    start_date: Some("2025-01-01".into()),
+                    reason: None,
+                    transformations: Vec::new(),
+                },
+            ),
+            (
+                "net_income".into(),
+                SecFactValue {
+                    state: SecFactState::Conflict,
+                    amount: None,
+                    unit: "USD".into(),
+                    concepts: vec!["NetIncomeLoss".into(), "ProfitLoss".into()],
+                    locations: vec!["/facts/us-gaap/NetIncomeLoss/units/USD/0".into()],
+                    start_date: Some("2025-01-01".into()),
+                    reason: Some("same-period SEC concepts conflict".into()),
+                    transformations: Vec::new(),
+                },
+            ),
+            (
+                "cash".into(),
+                SecFactValue {
+                    state: SecFactState::Missing,
+                    amount: None,
+                    unit: "USD".into(),
+                    concepts: vec!["CashAndCashEquivalentsAtCarryingValue".into()],
+                    locations: Vec::new(),
+                    start_date: None,
+                    reason: Some("no eligible instant row for this filing period".into()),
+                    transformations: Vec::new(),
+                },
+            ),
+        ]),
+    }];
+    derived.gaps.push(Gap {
+        subject: Some(ISSUER.into()),
+        dataset: Dataset::Prices,
+        code: "price_not_captured".into(),
+        detail: "test fixture has no close quote".into(),
+    });
+    let mut no_history = derived.clone();
+    let derived_id = store.publish_derived_from(&parent_id, derived.clone())?;
+    assert_ne!(derived_id, parent_id);
+    assert_eq!(store.sec_financial_fact_count(&derived_id)?, 6);
+    let read_only = Store::open_read_only(directory.path())?;
+    let loaded = read_only.verify(&derived_id)?;
+    assert_eq!(
+        loaded.derived_from_snapshot.as_deref(),
+        Some(parent_id.as_str())
+    );
+    assert_eq!(loaded.payloads, store.verify(&parent_id)?.payloads);
+    let database = rusqlite::Connection::open(directory.path().join("index.sqlite3"))?;
+    let row: (String, String, String, String, String, String) = database.query_row(
+        "SELECT amount, unit, accession, payload_hash, concepts_json, locations_json FROM sec_financial_facts WHERE snapshot_id = ?1 AND ticker = 'AAA' AND field = 'revenue'",
+        [&derived_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+    )?;
+    assert_eq!(row.0, "123.45");
+    assert_eq!(row.1, "USD");
+    assert_eq!(row.2, "0000000001-26-000001");
+    assert_eq!(row.3, companyfacts.reference.hash);
+    assert!(
+        row.4
+            .contains("RevenueFromContractWithCustomerExcludingAssessedTax")
+    );
+    assert!(row.5.contains("/facts/us-gaap/Revenue/units/USD/0"));
+    let missing: i64 = database.query_row(
+        "SELECT count(*) FROM sec_financial_facts WHERE snapshot_id = ?1 AND state = 'missing' AND reason IS NOT NULL",
+        [&derived_id],
+        |row| row.get(0),
+    )?;
+    let conflicts: i64 = database.query_row(
+        "SELECT count(*) FROM sec_financial_facts WHERE snapshot_id = ?1 AND state = 'conflict' AND amount IS NULL AND reason IS NOT NULL",
+        [&derived_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!((missing, conflicts), (2, 2));
+    assert_eq!(store.security_observation_count(&derived_id)?, 2);
+    assert_eq!(store.security_split_count(&derived_id)?, 2);
+    assert!(store.snapshot_gap_count(&derived_id)? > 0);
+    let security_row: (String, String, i64, i64, String, String) = database.query_row(
+        "SELECT price_state,split_coverage_state,split_event_count,sec_annual_record_count,issuer_status,issuer_reason FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
+    )?;
+    assert_eq!(security_row.1, "unknown");
+    assert_eq!(security_row.2, 2);
+    assert_eq!(security_row.3, 1);
+    assert_eq!(security_row.4, "partial");
+    assert!(security_row.5.contains("mapped"));
+    let price_row: (Option<String>, Option<String>, Option<String>) = database.query_row(
+        "SELECT price_amount,price_unit,price_provenance_json FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    assert_eq!(price_row.0.as_deref(), Some("50"));
+    assert_eq!(price_row.1.as_deref(), Some("USD_per_share"));
+    assert!(
+        price_row
+            .2
+            .as_deref()
+            .is_some_and(|json| json.contains(&price_hash))
+    );
+    let split_reason: String = database.query_row(
+        "SELECT split_coverage_limitation FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+        |row| row.get(0),
+    )?;
+    assert!(split_reason.contains("does not establish complete history"));
+    let price_gap: i64 = database.query_row(
+        "SELECT count(*) FROM snapshot_gaps WHERE snapshot_id=?1 AND subject='cik:0000000001' AND dataset='prices'",
+        [&derived_id],
+        |row| row.get(0),
+    )?;
+    assert!(price_gap > 0);
+    let split_row: (String, String, String, String) = database.query_row(
+        "SELECT numerator_amount,denominator_amount,numerator_observation_json,denominator_observation_json FROM security_splits WHERE snapshot_id=?1 AND ticker='AAA' AND split_date='2020-06-01'",
+        [&derived_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    )?;
+    assert_eq!((split_row.0.as_str(), split_row.1.as_str()), ("2", "1"));
+    assert!(split_row.2.contains(&split_hash));
+
+    let repeated_id = store.publish_derived_from(&parent_id, derived)?;
+    assert_eq!(derived_id, repeated_id);
+    assert_eq!(store.sec_financial_fact_count(&derived_id)?, 6);
+    database.execute(
+        "UPDATE sec_financial_facts SET amount = '999' WHERE snapshot_id = ?1 AND ticker = 'AAA' AND field = 'revenue'",
+        [&derived_id],
+    )?;
+    assert!(matches!(
+        store.verify(&derived_id),
+        Err(Error::Integrity(_))
+    ));
+    database.execute(
+        "UPDATE sec_financial_facts SET amount='123.45' WHERE snapshot_id=?1 AND ticker='AAA' AND field='revenue'",
+        [&derived_id],
+    )?;
+    database.execute(
+        "UPDATE security_observations SET issuer_reason='tampered' WHERE snapshot_id=?1 AND ticker='AAA'",
+        [&derived_id],
+    )?;
+    assert!(matches!(
+        store.verify(&derived_id),
+        Err(Error::Integrity(_))
+    ));
+    database.execute(
+        "UPDATE security_observations SET issuer_reason=?1 WHERE snapshot_id=?2 AND ticker='AAA'",
+        rusqlite::params![security_row.5, derived_id],
+    )?;
+    database.execute(
+        "UPDATE security_splits SET numerator_amount='999' WHERE snapshot_id=?1 AND ticker='AAA' AND split_date='2020-06-01'",
+        [&derived_id],
+    )?;
+    assert!(matches!(
+        store.verify(&derived_id),
+        Err(Error::Integrity(_))
+    ));
+    let no_history_issuer = no_history
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == ISSUER)
+        .ok_or_else(|| Error::Invalid("test issuer missing".into()))?;
+    no_history_issuer.sec_annuals.clear();
+    no_history.captured_at = "2026-12-04T12:00:00Z".into();
+    let no_history_security = no_history
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "AAA.B")
+        .ok_or_else(|| Error::Invalid("test security missing".into()))?;
+    no_history_security.price = Observation::Missing {
+        reason: "price not captured".into(),
+    };
+    no_history_security.price_date = None;
+    let no_history_id = store.publish_derived_from(&parent_id, no_history)?;
+    let status: (String, String, String, String, i64) = database.query_row(
+        "SELECT issuer_status,issuer_reason,price_state,split_coverage_state,split_event_count FROM security_observations WHERE snapshot_id=?1 AND ticker='AAA.B'",
+        [&no_history_id],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    )?;
+    assert_eq!(status.0, "no_sec_annual_periods");
+    assert!(status.1.contains("no SEC annual records"));
+    assert_eq!(status.3, "unknown");
+    assert_eq!(status.4, 0);
+    assert_eq!(status.2, "missing");
+    Ok(())
+}
+
+#[test]
+fn staged_corruption_is_rejected_before_publication_and_stages_are_owned() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let draft = draft()?;
+    let snapshot = draft.snapshot.clone();
+    let payload = draft
+        .payloads
+        .first()
+        .ok_or_else(|| Error::Invalid("missing raw".into()))?;
+    let original = payload.bytes.clone();
+    let reference = payload.reference.clone();
+    let mut stage = store.begin_stage()?;
+    let other_stage = store.begin_stage()?;
+    for payload in &draft.payloads {
+        stage.put_payload(payload)?;
+    }
+    let stage_dir = fs::read_dir(directory.path().join("staging"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|path| path.join("objects").join(&reference.hash).exists())
+        .ok_or_else(|| Error::Invalid("stage object missing".into()))?;
+    let staged_object = stage_dir.join("objects").join(&reference.hash);
+    let mut damaged = original.clone();
+    if let Some(first) = damaged.first_mut() {
+        *first ^= 1;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&staged_object, fs::Permissions::from_mode(0o600))?;
+    fs::write(&staged_object, &damaged)?;
+    assert!(store.publish_staged(snapshot.clone(), &stage).is_err());
+    assert!(store.list(10)?.is_empty());
+    fs::write(&staged_object, &original)?;
+    assert!(store.publish_staged(snapshot, &stage).is_ok());
+    drop(stage);
+    assert!(!stage_dir.exists());
+    drop(other_stage);
+    assert!(
+        fs::read_dir(directory.path().join("staging"))?
+            .next()
+            .is_none()
+    );
     Ok(())
 }
 
@@ -423,6 +744,7 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
         sector: None,
         industry: None,
         annuals: Vec::new(),
+        sec_annuals: Vec::new(),
         filings: Vec::new(),
         filing_history_complete: None,
     });
@@ -435,6 +757,7 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
         },
         price_date: None,
         splits: Vec::new(),
+        split_history_coverage: None,
         share_basis: None,
         share_basis_override: None,
     });

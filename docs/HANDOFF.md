@@ -1,36 +1,24 @@
 # Continue in a new Codex session
 
-Attach the GitHub repository `lprior-repo/Drug-Screening` to the new session. Select branch `implementation/seven-filter`. The base `main` is the original uploaded Rust slice. The implementation PR contains the completed offline workflow. GitHub stores the source and the handoff. Each Codex environment controls its own credentials.
+Attach the GitHub repository `lprior-repo/Drug-Screening` and check the current implementation PR and branch before editing. Read [the build specification](BUILD_SPEC.md), [the framework](FRAMEWORK.txt), and the [latest verification record](VERIFICATION.md). Preserve existing user changes and keep measured results separate from gaps and owner-supplied evidence.
 
-## Current qualification status
+## Current status and acquisition choices
 
-A live screen and offline replay have been recorded for the December 2, 2026 SPY holdings. Start with the measured coverage, input gaps and outstanding human evidence in the [live verification report](VERIFICATION.md#live-qualification-on-december-3-2026). FMP constituent and history entitlements and a sufficient request quota remain prerequisites for a verified financial screen. The SEC contact is private to the operator.
+The project has two acquisition paths. The normal `refresh` path retains the historical FMP-based workflow and its existing snapshots. The no-FMP `refresh --free-sec` path captures a dated State Street SPY sponsor roster, SEC Company Facts and filings, with optional free Alpaca market data and FRED macro data. SEC acquisition does not require a paid credential. The free roster is provisional: sponsor holdings identify fund positions but do not certify S&P 500 membership, and the run records that limitation.
 
-## Original continuation instructions
+Consult [the free refresh operator guide](FREE_REFRESH.md) for the commands, runtime credentials, price and split limits, gaps, and read-only SQL examples. Use the [verification record](VERIFICATION.md) for the latest measured status; do not treat old qualification notes as current results.
 
-> Continue the Rust seven-filter S&P 500 investment screener in lprior-repo/Drug-Screening. Check out implementation/seven-filter or the open implementation PR. Read docs/VERIFICATION.md, docs/BUILD_SPEC.md and docs/FRAMEWORK.txt, then check the PR head and any later commits. Treat existing user work as authoritative and preserve it. Start by running cargo test --locked and cargo build --release --locked, then python3 tests/acceptance_cli.py target/release/screener. Use Linux with unshare support. Use the latest available Luna for implementation and Sol for independent review. Keep the owner informed of blockers.
->
-> Complete the pending live qualification. Check only whether FMP_API_KEY, FRED_API_KEY and SEC_USER_AGENT are available. Never print their values. If the keys are only in Personal vault, tell me how to bind the existing entries to this environment. Ask me for the SEC contact user agent if one is missing. Probe each provider with a small request and report only the HTTP status or coverage. Download the dated SPY sponsor holdings for the capture date, keep its source and date, normalize the file to ticker,name,as_of, and retain membership discrepancies. Run the live snapshot and offline replay. Measure filing extraction across the full membership. Report all missing or ambiguous inputs and leave unsupported answers Unknown.
->
-> Compare six fields against the exact filings for ten distinct awkward issuers using independent human-attested values. Record actual usage receipts for ten external Claude light cards and run the audit. The owner supplies required owner-only answers. Do not invent attestations, usage, owner answers, or a live Ready list. Put reproducible software fixes on the PR, with tests. Report measured results separately from work awaiting a provider or the owner. Leave the PR open for review.
+The default free refresh fetches the dated State Street SPY workbook. `--etf-holdings` instead accepts an explicit local CSV with `ticker,name,as_of`; it is an operator-supplied roster, not an official membership cross-check. Keep the effective date and source attribution with the snapshot. `--index-only` omits filing text and is unsuitable when research packs need filing evidence.
 
-## Data and commands
+The blank reviewer worksheet in [the reference-review folder](../evidence/reference-review/worksheet.csv) is a separate human-attestation workflow. It contains no human values or confirmations. Copy it outside the checkout before entering private information; do not invent attestations or owner answers.
 
-The free FRED key supplies CPI and investment-grade bond yields. The FMP account needs endpoint entitlements for historical annual statements and current S&P 500 constituents. SEC EDGAR uses a declared contact user agent. The CLI obtains research answers by importing JSON from an external session. No model key is required by the binary.
+## Credential handling
 
-The SPY sponsor workbook is available directly from State Street. Its first sheet identifies the fund, effective date and constituent rows. Update the holdings for the chosen snapshot date. Keep fund-only positions visible for membership reconciliation. [State Street SPY holdings](https://www.ssga.com/library-content/products/fund-data/etfs/us/holdings-daily-us-en-spy.xlsx)
-
-Use the commands in the [README](../README.md) for fixture runs, acquisition, research packs and owner decisions. For live validation, `qualify --snapshot ID --references FILE --output FILE` produces the per-member and per-field evidence. Keep paid payloads, credentials, personal contact details and private owner research in the run's local store.
-
-The blank offline-derived reviewer packet is in [the worksheet](../evidence/reference-review/worksheet.csv) and its [review instructions](../evidence/reference-review/README.md). It binds ten proposed role candidates to indexed originals and captured Company Facts hashes, but contains no human values or confirmations. Copy the CSV outside the checkout before entering any names or amounts. It is intentionally non-importable until the reviewer fills and verifies the required fields. The frozen December 2 snapshot has no FMP annual statement rows, so a complete `--references` comparison also needs a future comparably entitled snapshot.
-
-## Credential setup
-
-Open **Edit Environment** for the new chat. Select the existing `FMP_API_KEY` and `FRED_API_KEY` entries from the personal vault, save, and apply to that chat. For domain-scoped network secrets use `financialmodelingprep.com` and `api.stlouisfed.org` respectively. Set `SEC_USER_AGENT` to the owner's declared organization and monitored contact. Verify availability by name and run a minimal provider probe. Saving an entry to the vault and binding it to a running environment are separate steps.
+Set `SEC_USER_AGENT` at runtime to the operator's organization and monitored contact. Keep the actual value private and out of logs, docs, source control, and chat. The free SEC route does not need FMP credentials. `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` are optional for Alpaca; without them, acquisition records explicit missing-data gaps. `FRED_API_KEY` is optional for FRED data. FMP remains available to the normal paid refresh path. Never print credential values or probe a provider unless that work is requested.
 
 ## Portable copy
 
-The downloadable ZIP also contains `handoff/Drug-Screening.bundle` and `bin/screener`. To recreate the two branches locally, extract the ZIP and run the following commands from its top-level directory.
+The downloadable ZIP also contains `handoff/Drug-Screening.bundle` and `bin/screener`. To recreate the two branches locally, extract the ZIP and run these commands from its top-level directory:
 
 ```sh
 git clone -b main handoff/Drug-Screening.bundle continued-screener

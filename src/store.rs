@@ -20,8 +20,8 @@ use crate::model::{
     AnnualRecord, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, Issuer, MAX_GAPS,
     MAX_ISSUERS, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, MAX_SECURITIES,
     MAX_SNAPSHOT_PAYLOAD_BYTES, MAX_YEARS, Observation, PayloadRef, Provenance, RawPayload,
-    SCHEMA_VERSION, Security, Snapshot, SnapshotDraft, SnapshotMode, sha256, validate_date,
-    validate_hash, validate_timestamp,
+    SCHEMA_VERSION, SecFactState, Security, Snapshot, SnapshotDraft, SnapshotMode, sha256,
+    validate_date, validate_hash, validate_timestamp,
 };
 
 const MAX_ATTEMPTS: usize = 60_000;
@@ -39,7 +39,12 @@ const MAX_TEMP_ATTEMPTS: usize = 16;
 const MAX_STAGED_PAYLOADS: usize = MAX_PAYLOADS;
 const MAX_STAGED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 128;
-const DATABASE_VERSION: u32 = 1;
+// 2,000 share classes × 40 periods × 20 mapped/source-status fields.
+// This allows a full 12-year 504-holding capture without a lower
+// database-only ceiling than the mapper and snapshot bounds.
+const MAX_INDEXED_SEC_FACT_ROWS: usize = MAX_SECURITIES * MAX_YEARS * 20;
+const MAX_INDEXED_SPLIT_ROWS: usize = 100_000;
+const DATABASE_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const SCHEMA: &str = "
@@ -52,7 +57,83 @@ CREATE TABLE IF NOT EXISTS snapshots (
     manifest_bytes INTEGER NOT NULL CHECK(manifest_bytes > 0)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS snapshots_capture ON snapshots(captured_at DESC, id ASC);
-PRAGMA user_version = 1;";
+CREATE TABLE IF NOT EXISTS sec_financial_facts (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    issuer_id TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    fiscal_year INTEGER,
+    period_end TEXT NOT NULL,
+    field TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('value', 'missing', 'conflict')),
+    amount TEXT,
+    unit TEXT NOT NULL,
+    accession TEXT NOT NULL,
+    form TEXT NOT NULL,
+    filing_date TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    source TEXT NOT NULL,
+    payload_hash TEXT NOT NULL CHECK(length(payload_hash) = 64),
+    concepts_json TEXT NOT NULL,
+    locations_json TEXT NOT NULL,
+    start_date TEXT,
+    retrieved_at TEXT NOT NULL,
+    reason TEXT,
+    transformations_json TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, issuer_id, ticker, period_end, field)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sec_facts_lookup ON sec_financial_facts(issuer_id, field, period_end);
+CREATE TABLE IF NOT EXISTS security_observations (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    ticker TEXT NOT NULL,
+    issuer_id TEXT NOT NULL,
+    price_state TEXT NOT NULL CHECK(price_state IN ('value', 'missing', 'not_applicable')),
+    price_amount TEXT,
+    price_unit TEXT,
+    price_date TEXT,
+    price_reason TEXT,
+    price_provenance_json TEXT,
+    issuer_status TEXT NOT NULL,
+    issuer_reason TEXT NOT NULL,
+    sec_annual_record_count INTEGER NOT NULL,
+    sec_value_field_count INTEGER NOT NULL,
+    sec_missing_field_count INTEGER NOT NULL,
+    sec_conflict_field_count INTEGER NOT NULL,
+    split_coverage_state TEXT NOT NULL CHECK(split_coverage_state IN ('unknown', 'complete', 'incomplete')),
+    split_coverage_from TEXT,
+    split_coverage_through TEXT,
+    split_coverage_source TEXT,
+    split_coverage_limitation TEXT,
+    split_event_count INTEGER NOT NULL,
+    selected_annual_count INTEGER NOT NULL,
+    financial_basis TEXT NOT NULL,
+    security_json TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, ticker)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS security_splits (
+    snapshot_id TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    split_date TEXT NOT NULL,
+    numerator_amount TEXT,
+    numerator_state TEXT NOT NULL,
+    numerator_observation_json TEXT NOT NULL,
+    denominator_amount TEXT,
+    denominator_state TEXT NOT NULL,
+    denominator_observation_json TEXT NOT NULL,
+    split_json TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, ticker, split_date),
+    FOREIGN KEY(snapshot_id, ticker) REFERENCES security_observations(snapshot_id, ticker)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS snapshot_gaps (
+    snapshot_id TEXT NOT NULL REFERENCES snapshots(id),
+    subject TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    code TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    PRIMARY KEY(snapshot_id, subject, dataset, code, detail)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gaps_lookup ON snapshot_gaps(subject, dataset, code);
+CREATE TABLE IF NOT EXISTS store_migrations (version INTEGER PRIMARY KEY);
+PRAGMA user_version = 3;";
 
 /// An opened snapshot store. Only `open` grants a private write capability.
 pub struct Store {
@@ -67,6 +148,12 @@ pub struct StagingStore {
     root: PathBuf,
     payloads: BTreeMap<String, Vec<PayloadRef>>,
     unique_bytes: u64,
+}
+
+impl Drop for StagingStore {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.root));
+    }
 }
 
 impl StagingStore {
@@ -352,6 +439,7 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let mut connection = Connection::open_with_flags(database, flags)?;
         configure_writer(&mut connection, &capability)?;
+        ensure_projection_migration(&root, &mut connection)?;
         sync_directory(&root, &capability)?;
         Ok(Self {
             root,
@@ -392,9 +480,21 @@ impl Store {
             }
             Err(error) => return Err(Error::Io(error)),
         }
-        let id = next_temporary_sequence()?;
-        let stage_root = staging.join(format!("{}-{id}", std::process::id()));
-        fs::create_dir(&stage_root)?;
+        let mut stage_root = None;
+        for _attempt in 0..MAX_TEMP_ATTEMPTS {
+            let id = next_temporary_sequence()?;
+            let candidate = staging.join(format!("{}-{id}", std::process::id()));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    stage_root = Some(candidate);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        let stage_root =
+            stage_root.ok_or_else(|| Error::Limit("staging directory attempts".into()))?;
         let objects = stage_root.join("objects");
         fs::create_dir(&objects)?;
         sync_directory(&objects, capability)?;
@@ -464,6 +564,37 @@ impl Store {
         index_staged_snapshot(&mut self.connection, &prepared, capability)?;
         sync_directory(&self.root, capability)?;
         Ok(prepared.id.0)
+    }
+
+    /// Publishes a local derived snapshot while reusing the exact parent's raw
+    /// payload references. No payload bytes are copied or rewritten.
+    pub fn publish_derived_from(
+        &mut self,
+        parent_id: &str,
+        mut snapshot: Snapshot,
+    ) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let parent = self.verify_manifest(parent_id)?;
+        if snapshot.payloads != parent.payloads {
+            return Err(Error::Integrity(
+                "derived snapshot must reuse the parent's exact payload references".into(),
+            ));
+        }
+        snapshot.derived_from_snapshot = Some(parent_id.into());
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        verify_payload_files(&self.root, &snapshot.payloads)?;
+        let manifest = encode_manifest(&snapshot)?;
+        validate_manifest_size(&manifest)?;
+        let id = ContentHash::parse(&sha256(&manifest))?;
+        write_object(&self.root.join("manifests"), &id, &manifest, capability)?;
+        index_snapshot_parts(&mut self.connection, &snapshot, &manifest, &id)?;
+        sync_directory(&self.root, capability)?;
+        Ok(id.0)
     }
 
     /// Archives a blocked refresh without adding it to the publication index.
@@ -573,7 +704,61 @@ impl Store {
             return Err(Error::Integrity("manifest is not canonical".into()));
         }
         index.check(&snapshot, bytes.len())?;
+        verify_sec_fact_index(&self.connection, &snapshot, &id)?;
+        if database_version(&self.connection)? >= 3 {
+            verify_security_observation_index(&self.connection, &snapshot, &id)?;
+            verify_split_index(&self.connection, &snapshot, &id)?;
+            verify_gap_index(&self.connection, &snapshot, &id)?;
+        }
         Ok(snapshot)
+    }
+
+    /// Number of source-preserving SEC financial rows indexed for one snapshot.
+    pub fn sec_financial_fact_count(&self, snapshot_id: &str) -> Result<u64> {
+        let id = ContentHash::parse(snapshot_id)?;
+        read_index(&self.connection, &id)?;
+        if database_version(&self.connection)? == 1 {
+            return Ok(0);
+        }
+        let count: i64 = self.connection.query_row(
+            "SELECT count(*) FROM sec_financial_facts WHERE snapshot_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(|_| Error::Integrity("negative SEC fact count".into()))
+    }
+
+    /// Number of per-security price, split coverage, and issuer status rows.
+    pub fn security_observation_count(&self, snapshot_id: &str) -> Result<u64> {
+        self.indexed_count(snapshot_id, "security_observations")
+    }
+
+    /// Number of issuer split events indexed with their raw observations.
+    pub fn security_split_count(&self, snapshot_id: &str) -> Result<u64> {
+        self.indexed_count(snapshot_id, "security_splits")
+    }
+
+    /// Number of typed missing/conflict gaps indexed for a snapshot.
+    pub fn snapshot_gap_count(&self, snapshot_id: &str) -> Result<u64> {
+        self.indexed_count(snapshot_id, "snapshot_gaps")
+    }
+
+    fn indexed_count(&self, snapshot_id: &str, table: &str) -> Result<u64> {
+        let id = ContentHash::parse(snapshot_id)?;
+        read_index(&self.connection, &id)?;
+        if database_version(&self.connection)? < 3 {
+            return Ok(0);
+        }
+        let sql = match table {
+            "security_observations" | "security_splits" | "snapshot_gaps" => {
+                format!("SELECT count(*) FROM {table} WHERE snapshot_id=?1")
+            }
+            _ => return Err(Error::Invalid("unsupported index table".into())),
+        };
+        let count: i64 = self
+            .connection
+            .query_row(&sql, [id.as_str()], |row| row.get(0))?;
+        u64::try_from(count).map_err(|_| Error::Integrity("negative index count".into()))
     }
 
     /// Lists at most 10,000 IDs by capture timestamp, then ID, deterministically.
@@ -670,11 +855,21 @@ fn validate_bounds(snapshot: &Snapshot) -> Result<()> {
         MAX_SECURITIES,
         "feed-only tickers",
     )?;
+    bounded(
+        snapshot.universe.non_equity_positions.len(),
+        MAX_SECURITIES,
+        "non-equity sponsor positions",
+    )?;
     for issuer in &snapshot.issuers {
         identifier(&issuer.id)?;
         bounded(issuer.annuals.len(), MAX_YEARS, "annual records")?;
+        bounded(issuer.sec_annuals.len(), MAX_YEARS, "SEC annual records")?;
         for annual in &issuer.annuals {
             bounded(annual.fields.len(), MAX_FIELDS, "annual fields")?;
+            date(&annual.period_end)?;
+        }
+        for annual in &issuer.sec_annuals {
+            bounded(annual.fields.len(), MAX_FIELDS, "SEC annual fields")?;
             date(&annual.period_end)?;
         }
     }
@@ -870,6 +1065,35 @@ fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
         false,
         "universe cross-check",
     )?;
+    if let Some(count) = snapshot.universe.sponsor_position_count {
+        bounded(count, MAX_SECURITIES + MAX_GAPS, "sponsor position rows")?;
+        if count < snapshot.universe.non_equity_positions.len() {
+            return Err(Error::Integrity(
+                "sponsor denominator is smaller than retained non-equity rows".into(),
+            ));
+        }
+    }
+    for row in &snapshot.universe.non_equity_positions {
+        text(&row.row_id, 128, false, "sponsor row identifier")?;
+        text(&row.name, 1_024, false, "sponsor row name")?;
+        text(&row.reason, MAX_TEXT, false, "sponsor exclusion reason")?;
+        if let Some(ticker) = &row.ticker {
+            text(ticker, MAX_IDENTIFIER, false, "sponsor row ticker")?;
+        }
+    }
+    if snapshot.financial_basis.is_none()
+        && snapshot
+            .issuers
+            .iter()
+            .any(|issuer| !issuer.sec_annuals.is_empty())
+    {
+        return Err(Error::Integrity(
+            "SEC annual records require an explicit financial basis".into(),
+        ));
+    }
+    if let Some(parent) = &snapshot.derived_from_snapshot {
+        validate_hash(parent)?;
+    }
     validate_unique_collections(snapshot)?;
     validate_attribution_graph(
         &snapshot.payloads,
@@ -1120,12 +1344,100 @@ fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
     for annual in &issuer.annuals {
         validate_annual(annual, issuer, snapshot)?;
     }
+    unique_by(
+        &issuer.sec_annuals,
+        |a, b| a.period_end == b.period_end,
+        "SEC annual period end",
+    )?;
+    for annual in &issuer.sec_annuals {
+        validate_sec_annual(annual, issuer, snapshot)?;
+    }
     if !snapshot
         .securities
         .iter()
         .any(|security| security.issuer_id == issuer.id)
     {
         return Err(Error::Integrity("issuer has no listed security".into()));
+    }
+    Ok(())
+}
+
+fn validate_sec_annual(
+    annual: &crate::model::SecAnnualRecord,
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    if snapshot.financial_basis != Some(crate::model::FinancialBasis::SecCompanyFacts) {
+        return Err(Error::Integrity(
+            "SEC annual record is outside the declared SEC financial basis".into(),
+        ));
+    }
+    let cik = issuer
+        .cik
+        .as_deref()
+        .ok_or_else(|| Error::Integrity("SEC annual record has no verified issuer CIK".into()))?;
+    if issuer.id != format!("cik:{cik}") {
+        return Err(Error::Integrity(
+            "SEC annual record CIK differs from issuer identity".into(),
+        ));
+    }
+    validate_hash(&annual.payload_hash)?;
+    if !snapshot.payloads.iter().any(|payload| {
+        payload.hash == annual.payload_hash
+            && payload.dataset == Dataset::SecCompanyFacts
+            && payload.subject.as_deref() == Some(issuer.id.as_str())
+            && payload.source == annual.source
+            && payload.retrieved_at == annual.retrieved_at
+    }) {
+        return Err(Error::Integrity(
+            "SEC annual record payload is not attributed to its issuer Company Facts".into(),
+        ));
+    }
+    date(&annual.period_end)?;
+    date(&annual.filing_date)?;
+    date(&annual.report_date)?;
+    timestamp(&annual.retrieved_at)?;
+    identifier(&annual.accession)?;
+    text(&annual.form, 32, false, "SEC annual form")?;
+    text(&annual.source, MAX_IDENTIFIER, false, "SEC annual source")?;
+    text(&annual.currency, 16, false, "SEC annual currency")?;
+    if !issuer.filings.iter().any(|filing| {
+        filing.accession == annual.accession
+            && filing.form == annual.form
+            && filing.filing_date == annual.filing_date
+            && filing.report_date.as_deref() == Some(annual.report_date.as_str())
+    }) {
+        return Err(Error::Integrity(
+            "SEC annual record does not bind to an indexed filing row".into(),
+        ));
+    }
+    for (field, fact) in &annual.fields {
+        identifier(field)?;
+        text(&fact.unit, 64, false, "SEC fact unit")?;
+        match (&fact.state, fact.amount, &fact.reason) {
+            (SecFactState::Value, Some(_), None) => {}
+            (SecFactState::Value, _, _) => {
+                return Err(Error::Integrity(
+                    "SEC value state requires exactly one amount".into(),
+                ));
+            }
+            (SecFactState::Missing | SecFactState::Conflict, None, Some(reason)) => {
+                text(reason, MAX_TEXT, false, "SEC fact reason")?
+            }
+            _ => {
+                return Err(Error::Integrity(
+                    "SEC missing/conflict state must have a reason and no amount".into(),
+                ));
+            }
+        }
+        bounded(fact.concepts.len(), MAX_FIELDS, "SEC fact concepts")?;
+        bounded(fact.locations.len(), MAX_FIELDS, "SEC fact locations")?;
+        for value in fact.concepts.iter().chain(&fact.locations) {
+            text(value, 2_048, false, "SEC fact source locator")?;
+        }
+        if let Some(start) = &fact.start_date {
+            date(start)?;
+        }
     }
     Ok(())
 }
@@ -1217,6 +1529,34 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
         .flatten()
     {
         text(value, MAX_TEXT, false, "security metadata")?;
+    }
+    if let Some(coverage) = &security.split_history_coverage {
+        text(
+            &coverage.source,
+            MAX_IDENTIFIER,
+            false,
+            "split coverage source",
+        )?;
+        date(&coverage.through_date)?;
+        if let Some(start) = &coverage.from_date {
+            date(start)?;
+            if start > &coverage.through_date {
+                return Err(Error::Invalid("split coverage start follows end".into()));
+            }
+        }
+        if let Some(limitation) = &coverage.limitation {
+            text(limitation, MAX_TEXT, false, "split coverage limitation")?;
+        }
+        if !coverage.complete && coverage.limitation.is_none() {
+            return Err(Error::Integrity(
+                "incomplete split coverage requires an explicit limitation".into(),
+            ));
+        }
+        if coverage.complete && coverage.from_date.is_none() {
+            return Err(Error::Integrity(
+                "complete split coverage requires a declared start date".into(),
+            ));
+        }
     }
     if let Some(value) = &security.price_date {
         date(value)?;
@@ -1575,7 +1915,7 @@ fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) 
     connection.pragma_update(None, "synchronous", "EXTRA")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != 0 && version != DATABASE_VERSION {
+    if version != 0 && version != 1 && version != 2 && version != DATABASE_VERSION {
         return Err(Error::Invalid("unsupported store database version".into()));
     }
     transaction.execute_batch(SCHEMA)?;
@@ -1583,12 +1923,54 @@ fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) 
     validate_database_version(connection)
 }
 
+fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Result<()> {
+    let applied: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
+        [],
+        |row| row.get(0),
+    )?;
+    if applied {
+        return Ok(());
+    }
+    let ids = {
+        let mut statement = connection.prepare("SELECT id FROM snapshots ORDER BY id")?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for id_text in ids {
+        let id = ContentHash::parse(&id_text)?;
+        let bytes = read_object(&root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
+        let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        if encode_manifest(&snapshot)? != bytes {
+            return Err(Error::Integrity(
+                "manifest is not canonical during projection migration".into(),
+            ));
+        }
+        index_snapshot_parts(connection, &snapshot, &bytes, &id)?;
+    }
+    connection.execute(
+        "INSERT OR IGNORE INTO store_migrations(version) VALUES (3)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn validate_database_version(connection: &Connection) -> Result<()> {
-    let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != DATABASE_VERSION {
+    let version = database_version(connection)?;
+    if version != 1 && version != 2 && version != DATABASE_VERSION {
         return Err(Error::Invalid("unsupported store database version".into()));
     }
     Ok(())
+}
+
+fn database_version(connection: &Connection) -> Result<u32> {
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(Error::from)
 }
 
 fn validate_read_only_header(database: &Path) -> Result<()> {
@@ -1629,7 +2011,11 @@ fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 fn read_object(directory: &Path, hash: &ContentHash, limit: u64) -> Result<Vec<u8>> {
     require_directory(directory)?;
-    read_regular_file(&directory.join(hash.as_str()), limit)
+    let bytes = read_regular_file(&directory.join(hash.as_str()), limit)?;
+    if sha256(&bytes) != hash.as_str() {
+        return Err(Error::Integrity("stored object hash mismatch".into()));
+    }
+    Ok(bytes)
 }
 
 fn verify_payload_files(root: &Path, payloads: &[PayloadRef]) -> Result<()> {
@@ -1642,10 +2028,8 @@ fn verify_payload_files(root: &Path, payloads: &[PayloadRef]) -> Result<()> {
         let bytes = read_object(&root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)?;
         let length = u64::try_from(bytes.len())
             .map_err(|_| Error::Limit("payload verification length".into()))?;
-        if length != payload.bytes || sha256(&bytes) != hash.as_str() {
-            return Err(Error::Integrity(
-                "stored payload size or hash mismatch".into(),
-            ));
+        if length != payload.bytes {
+            return Err(Error::Integrity("stored payload size mismatch".into()));
         }
         previous = Some(payload.hash.as_str());
     }
@@ -1841,7 +2225,705 @@ fn index_snapshot_parts(
             mode_name(&snapshot.mode), snapshot.policy_hash, size],
     )?;
     read_index(&transaction, id)?.check(snapshot, manifest.len())?;
+    transaction.execute(
+        "DELETE FROM sec_financial_facts WHERE snapshot_id = ?1",
+        [id.as_str()],
+    )?;
+    transaction.execute(
+        "DELETE FROM snapshot_gaps WHERE snapshot_id = ?1",
+        [id.as_str()],
+    )?;
+    transaction.execute(
+        "DELETE FROM security_splits WHERE snapshot_id = ?1",
+        [id.as_str()],
+    )?;
+    transaction.execute(
+        "DELETE FROM security_observations WHERE snapshot_id = ?1",
+        [id.as_str()],
+    )?;
+    index_sec_financial_facts(&transaction, snapshot, id)?;
+    index_security_observations(&transaction, snapshot, id)?;
+    index_snapshot_gaps(&transaction, snapshot, id)?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn index_sec_financial_facts(
+    transaction: &rusqlite::Transaction<'_>,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let rows = sec_financial_fact_rows(snapshot, id)?;
+    let mut statement = transaction.prepare(
+        "INSERT INTO sec_financial_facts(snapshot_id, issuer_id, ticker, fiscal_year, period_end, field, state, amount, unit, accession, form, filing_date, report_date, source, payload_hash, concepts_json, locations_json, start_date, retrieved_at, reason, transformations_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+    )?;
+    for row in rows {
+        statement.execute(params![
+            row.snapshot_id,
+            row.issuer_id,
+            row.ticker,
+            row.fiscal_year,
+            row.period_end,
+            row.field,
+            row.state,
+            row.amount,
+            row.unit,
+            row.accession,
+            row.form,
+            row.filing_date,
+            row.report_date,
+            row.source,
+            row.payload_hash,
+            row.concepts_json,
+            row.locations_json,
+            row.start_date,
+            row.retrieved_at,
+            row.reason,
+            row.transformations_json,
+        ])?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SecurityObservationIndexRow {
+    snapshot_id: String,
+    ticker: String,
+    issuer_id: String,
+    price_state: String,
+    price_amount: Option<String>,
+    price_unit: Option<String>,
+    price_date: Option<String>,
+    price_reason: Option<String>,
+    price_provenance_json: Option<String>,
+    issuer_status: String,
+    issuer_reason: String,
+    sec_annual_record_count: i64,
+    sec_value_field_count: i64,
+    sec_missing_field_count: i64,
+    sec_conflict_field_count: i64,
+    split_coverage_state: String,
+    split_coverage_from: Option<String>,
+    split_coverage_through: Option<String>,
+    split_coverage_source: Option<String>,
+    split_coverage_limitation: Option<String>,
+    split_event_count: i64,
+    selected_annual_count: i64,
+    financial_basis: String,
+    security_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitObservationIndexRow {
+    snapshot_id: String,
+    ticker: String,
+    split_date: String,
+    numerator_amount: Option<String>,
+    numerator_state: String,
+    numerator_observation_json: String,
+    denominator_amount: Option<String>,
+    denominator_state: String,
+    denominator_observation_json: String,
+    split_json: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotGapIndexRow {
+    snapshot_id: String,
+    subject: String,
+    dataset: String,
+    code: String,
+    detail: String,
+}
+
+fn observation_state(observation: &Observation) -> &'static str {
+    match observation {
+        Observation::Value { .. } => "value",
+        Observation::Missing { .. } => "missing",
+        Observation::NotApplicable { .. } => "not_applicable",
+    }
+}
+
+fn observation_reason(observation: &Observation) -> Option<String> {
+    match observation {
+        Observation::Missing { reason } | Observation::NotApplicable { reason } => {
+            Some(reason.clone())
+        }
+        Observation::Value { .. } => None,
+    }
+}
+
+fn observation_provenance_json(observation: &Observation) -> Result<Option<String>> {
+    match observation {
+        Observation::Value { provenance, .. } => Ok(Some(serde_json::to_string(provenance)?)),
+        Observation::Missing { .. } | Observation::NotApplicable { .. } => Ok(None),
+    }
+}
+
+fn selected_annual_count(snapshot: &Snapshot, issuer: &Issuer) -> usize {
+    if snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts) {
+        issuer
+            .sec_annuals
+            .iter()
+            .filter(|annual| annual.fiscal_year.is_some())
+            .count()
+    } else {
+        issuer.annuals.len()
+    }
+}
+
+fn issuer_sec_status(
+    snapshot: &Snapshot,
+    issuer: &Issuer,
+) -> (String, String, usize, usize, usize, usize) {
+    let annual_count = issuer.sec_annuals.len();
+    let (mut values, mut missing, mut conflicts) = (0_usize, 0_usize, 0_usize);
+    for fact in issuer
+        .sec_annuals
+        .iter()
+        .flat_map(|annual| annual.fields.values())
+    {
+        let counter = match &fact.state {
+            SecFactState::Value => &mut values,
+            SecFactState::Missing => &mut missing,
+            SecFactState::Conflict => &mut conflicts,
+        };
+        *counter = counter.saturating_add(1);
+    }
+    let sec_basis = snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
+    let status = if !sec_basis {
+        "not_sec_basis"
+    } else if annual_count == 0 {
+        "no_sec_annual_periods"
+    } else if values == 0 && conflicts > 0 && missing == 0 {
+        "conflicts_only"
+    } else if values == 0 {
+        "no_mapped_values"
+    } else if missing > 0 || conflicts > 0 {
+        "partial"
+    } else {
+        "mapped"
+    };
+    let reason = if !sec_basis {
+        "snapshot uses provider-normalized financial basis".to_owned()
+    } else if annual_count == 0 {
+        snapshot
+            .gaps
+            .iter()
+            .find(|gap| {
+                gap.subject.as_deref() == Some(issuer.id.as_str())
+                    && gap.dataset == Dataset::SecCompanyFacts
+            })
+            .map(|gap| format!("{}: {}", gap.code, gap.detail))
+            .unwrap_or_else(|| "no SEC annual records were mapped for this issuer".to_owned())
+    } else if values == 0 {
+        "SEC annual periods exist, but no usable mapped field values are available".to_owned()
+    } else if missing > 0 || conflicts > 0 {
+        format!("mapped {values} values; {missing} missing and {conflicts} conflicting fields")
+    } else {
+        format!("mapped {values} SEC field values")
+    };
+    (
+        status.into(),
+        reason,
+        annual_count,
+        values,
+        missing,
+        conflicts,
+    )
+}
+
+fn security_observation_rows(
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<Vec<SecurityObservationIndexRow>> {
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(snapshot.securities.len())
+        .map_err(|_| Error::Limit("security observation index allocation failed".into()))?;
+    for security in &snapshot.securities {
+        let issuer = snapshot
+            .issuers
+            .iter()
+            .find(|issuer| issuer.id == security.issuer_id)
+            .ok_or_else(|| Error::Integrity("indexed security has no issuer".into()))?;
+        let (price_amount, price_unit) = match &security.price {
+            Observation::Value { amount, provenance } => {
+                (Some(amount.to_string()), Some(provenance.unit.clone()))
+            }
+            Observation::Missing { .. } | Observation::NotApplicable { .. } => (None, None),
+        };
+        let (
+            split_coverage_state,
+            split_coverage_from,
+            split_coverage_through,
+            split_coverage_source,
+            split_coverage_limitation,
+        ) = match &security.split_history_coverage {
+            None => (
+                "unknown",
+                None,
+                None,
+                None,
+                Some("coverage metadata is absent; event-list presence or absence does not establish complete history".to_owned()),
+            ),
+            Some(coverage) => (
+                if coverage.complete {
+                    "complete"
+                } else {
+                    "incomplete"
+                },
+                coverage.from_date.clone(),
+                Some(coverage.through_date.clone()),
+                Some(coverage.source.clone()),
+                coverage.limitation.clone(),
+            ),
+        };
+        let (
+            issuer_status,
+            issuer_reason,
+            annual_count,
+            value_count,
+            missing_count,
+            conflict_count,
+        ) = issuer_sec_status(snapshot, issuer);
+        rows.push(SecurityObservationIndexRow {
+            snapshot_id: id.as_str().to_owned(),
+            ticker: security.ticker.clone(),
+            issuer_id: security.issuer_id.clone(),
+            price_state: observation_state(&security.price).into(),
+            price_amount,
+            price_unit,
+            price_date: security.price_date.clone(),
+            price_reason: observation_reason(&security.price),
+            price_provenance_json: observation_provenance_json(&security.price)?,
+            issuer_status,
+            issuer_reason,
+            sec_annual_record_count: i64::try_from(annual_count)
+                .map_err(|_| Error::Limit("SEC annual count".into()))?,
+            sec_value_field_count: i64::try_from(value_count)
+                .map_err(|_| Error::Limit("SEC value field count".into()))?,
+            sec_missing_field_count: i64::try_from(missing_count)
+                .map_err(|_| Error::Limit("SEC missing field count".into()))?,
+            sec_conflict_field_count: i64::try_from(conflict_count)
+                .map_err(|_| Error::Limit("SEC conflict field count".into()))?,
+            split_coverage_state: split_coverage_state.into(),
+            split_coverage_from,
+            split_coverage_through,
+            split_coverage_source,
+            split_coverage_limitation,
+            split_event_count: i64::try_from(security.splits.len())
+                .map_err(|_| Error::Limit("split event count".into()))?,
+            selected_annual_count: i64::try_from(selected_annual_count(snapshot, issuer))
+                .map_err(|_| Error::Limit("selected annual count".into()))?,
+            financial_basis: match snapshot.financial_basis {
+                Some(crate::model::FinancialBasis::SecCompanyFacts) => "sec_company_facts".into(),
+                None => "provider_normalized".into(),
+            },
+            security_json: serde_json::to_string(security)?,
+        });
+    }
+    rows.sort_by(|left, right| left.ticker.cmp(&right.ticker));
+    Ok(rows)
+}
+
+fn split_observation_rows(
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<Vec<SplitObservationIndexRow>> {
+    let count = snapshot
+        .securities
+        .iter()
+        .try_fold(0_usize, |total, security| {
+            total
+                .checked_add(security.splits.len())
+                .ok_or_else(|| Error::Limit("split observation count".into()))
+        })?;
+    bounded(count, MAX_INDEXED_SPLIT_ROWS, "indexed split events")?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| Error::Limit("split observation index allocation failed".into()))?;
+    for security in &snapshot.securities {
+        for split in &security.splits {
+            rows.push(SplitObservationIndexRow {
+                snapshot_id: id.as_str().to_owned(),
+                ticker: security.ticker.clone(),
+                split_date: split.date.clone(),
+                numerator_amount: split.numerator.amount().map(|amount| amount.to_string()),
+                numerator_state: observation_state(&split.numerator).into(),
+                numerator_observation_json: serde_json::to_string(&split.numerator)?,
+                denominator_amount: split.denominator.amount().map(|amount| amount.to_string()),
+                denominator_state: observation_state(&split.denominator).into(),
+                denominator_observation_json: serde_json::to_string(&split.denominator)?,
+                split_json: serde_json::to_string(split)?,
+            });
+        }
+    }
+    rows.sort_by(|left, right| {
+        (&left.ticker, &left.split_date).cmp(&(&right.ticker, &right.split_date))
+    });
+    Ok(rows)
+}
+
+fn dataset_label(dataset: &Dataset) -> &'static str {
+    match dataset {
+        Dataset::Policy => "policy",
+        Dataset::Constituents => "constituents",
+        Dataset::EtfHoldings => "etf_holdings",
+        Dataset::Profile => "profile",
+        Dataset::Income => "income",
+        Dataset::Balance => "balance",
+        Dataset::CashFlow => "cash_flow",
+        Dataset::Prices => "prices",
+        Dataset::Splits => "splits",
+        Dataset::IgYield => "ig_yield",
+        Dataset::Cpi => "cpi",
+        Dataset::SecSubmissions => "sec_submissions",
+        Dataset::SecTickerMap => "sec_ticker_map",
+        Dataset::SecCompanyFacts => "sec_company_facts",
+        Dataset::SecSubmissionHistory => "sec_submission_history",
+        Dataset::ShareBasisMetadata => "share_basis_metadata",
+        Dataset::AnnualReport => "annual_report",
+        Dataset::AnnualReportAmendment => "annual_report_amendment",
+        Dataset::Proxy => "proxy",
+    }
+}
+
+fn snapshot_gap_rows(snapshot: &Snapshot, id: &ContentHash) -> Vec<SnapshotGapIndexRow> {
+    let mut rows: Vec<_> = snapshot
+        .gaps
+        .iter()
+        .map(|gap| SnapshotGapIndexRow {
+            snapshot_id: id.as_str().to_owned(),
+            subject: gap.subject.clone().unwrap_or_default(),
+            dataset: dataset_label(&gap.dataset).into(),
+            code: gap.code.clone(),
+            detail: gap.detail.clone(),
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        (&left.subject, &left.dataset, &left.code, &left.detail).cmp(&(
+            &right.subject,
+            &right.dataset,
+            &right.code,
+            &right.detail,
+        ))
+    });
+    rows
+}
+
+fn index_security_observations(
+    transaction: &rusqlite::Transaction<'_>,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let security_rows = security_observation_rows(snapshot, id)?;
+    let mut security_statement = transaction.prepare(
+        "INSERT INTO security_observations(snapshot_id,ticker,issuer_id,price_state,price_amount,price_unit,price_date,price_reason,price_provenance_json,issuer_status,issuer_reason,sec_annual_record_count,sec_value_field_count,sec_missing_field_count,sec_conflict_field_count,split_coverage_state,split_coverage_from,split_coverage_through,split_coverage_source,split_coverage_limitation,split_event_count,selected_annual_count,financial_basis,security_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+    )?;
+    for row in security_rows {
+        security_statement.execute(params![
+            row.snapshot_id,
+            row.ticker,
+            row.issuer_id,
+            row.price_state,
+            row.price_amount,
+            row.price_unit,
+            row.price_date,
+            row.price_reason,
+            row.price_provenance_json,
+            row.issuer_status,
+            row.issuer_reason,
+            row.sec_annual_record_count,
+            row.sec_value_field_count,
+            row.sec_missing_field_count,
+            row.sec_conflict_field_count,
+            row.split_coverage_state,
+            row.split_coverage_from,
+            row.split_coverage_through,
+            row.split_coverage_source,
+            row.split_coverage_limitation,
+            row.split_event_count,
+            row.selected_annual_count,
+            row.financial_basis,
+            row.security_json,
+        ])?;
+    }
+    let split_rows = split_observation_rows(snapshot, id)?;
+    let mut split_statement = transaction.prepare(
+        "INSERT INTO security_splits(snapshot_id,ticker,split_date,numerator_amount,numerator_state,numerator_observation_json,denominator_amount,denominator_state,denominator_observation_json,split_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+    )?;
+    for row in split_rows {
+        split_statement.execute(params![
+            row.snapshot_id,
+            row.ticker,
+            row.split_date,
+            row.numerator_amount,
+            row.numerator_state,
+            row.numerator_observation_json,
+            row.denominator_amount,
+            row.denominator_state,
+            row.denominator_observation_json,
+            row.split_json,
+        ])?;
+    }
+    Ok(())
+}
+
+fn index_snapshot_gaps(
+    transaction: &rusqlite::Transaction<'_>,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let mut statement = transaction.prepare(
+        "INSERT INTO snapshot_gaps(snapshot_id,subject,dataset,code,detail) VALUES (?1,?2,?3,?4,?5)",
+    )?;
+    for row in snapshot_gap_rows(snapshot, id) {
+        statement.execute(params![
+            row.snapshot_id,
+            row.subject,
+            row.dataset,
+            row.code,
+            row.detail
+        ])?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SecFinancialFactIndexRow {
+    snapshot_id: String,
+    issuer_id: String,
+    ticker: String,
+    fiscal_year: Option<i64>,
+    period_end: String,
+    field: String,
+    state: String,
+    amount: Option<String>,
+    unit: String,
+    accession: String,
+    form: String,
+    filing_date: String,
+    report_date: String,
+    source: String,
+    payload_hash: String,
+    concepts_json: String,
+    locations_json: String,
+    start_date: Option<String>,
+    retrieved_at: String,
+    reason: Option<String>,
+    transformations_json: String,
+}
+
+fn sec_financial_fact_rows(
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<Vec<SecFinancialFactIndexRow>> {
+    let mut rows = Vec::new();
+    for issuer in &snapshot.issuers {
+        let mut tickers: Vec<&str> = snapshot
+            .securities
+            .iter()
+            .filter(|security| security.issuer_id == issuer.id)
+            .map(|security| security.ticker.as_str())
+            .collect();
+        tickers.sort_unstable();
+        tickers.dedup();
+        if tickers.is_empty() {
+            tickers.push("");
+        }
+        for annual in &issuer.sec_annuals {
+            for (field, fact) in &annual.fields {
+                let state = match &fact.state {
+                    SecFactState::Value => "value",
+                    SecFactState::Missing => "missing",
+                    SecFactState::Conflict => "conflict",
+                };
+                for ticker in &tickers {
+                    if rows.len() >= MAX_INDEXED_SEC_FACT_ROWS {
+                        return Err(Error::Limit("indexed SEC fact row limit exceeded".into()));
+                    }
+                    rows.try_reserve(1)
+                        .map_err(|_| Error::Limit("SEC fact index allocation failed".into()))?;
+                    rows.push(SecFinancialFactIndexRow {
+                        snapshot_id: id.as_str().to_owned(),
+                        issuer_id: issuer.id.clone(),
+                        ticker: (*ticker).to_owned(),
+                        fiscal_year: annual.fiscal_year.map(i64::from),
+                        period_end: annual.period_end.clone(),
+                        field: field.clone(),
+                        state: state.into(),
+                        amount: fact.amount.map(|value| value.to_string()),
+                        unit: fact.unit.clone(),
+                        accession: annual.accession.clone(),
+                        form: annual.form.clone(),
+                        filing_date: annual.filing_date.clone(),
+                        report_date: annual.report_date.clone(),
+                        source: annual.source.clone(),
+                        payload_hash: annual.payload_hash.clone(),
+                        concepts_json: serde_json::to_string(&fact.concepts)?,
+                        locations_json: serde_json::to_string(&fact.locations)?,
+                        start_date: fact.start_date.clone(),
+                        retrieved_at: annual.retrieved_at.clone(),
+                        reason: fact.reason.clone(),
+                        transformations_json: serde_json::to_string(&fact.transformations)?,
+                    });
+                }
+            }
+        }
+    }
+    rows.sort_by(|left, right| {
+        (&left.issuer_id, &left.ticker, &left.period_end, &left.field).cmp(&(
+            &right.issuer_id,
+            &right.ticker,
+            &right.period_end,
+            &right.field,
+        ))
+    });
+    Ok(rows)
+}
+
+fn verify_sec_fact_index(
+    connection: &Connection,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let expected = sec_financial_fact_rows(snapshot, id)?;
+    if expected.is_empty() && database_version(connection)? == 1 {
+        return Ok(());
+    }
+    let mut statement = connection.prepare(
+        "SELECT snapshot_id, issuer_id, ticker, fiscal_year, period_end, field, state, amount, unit, accession, form, filing_date, report_date, source, payload_hash, concepts_json, locations_json, start_date, retrieved_at, reason, transformations_json FROM sec_financial_facts WHERE snapshot_id = ?1 ORDER BY issuer_id, ticker, period_end, field",
+    )?;
+    let actual = statement
+        .query_map([id.as_str()], |row| {
+            Ok(SecFinancialFactIndexRow {
+                snapshot_id: row.get(0)?,
+                issuer_id: row.get(1)?,
+                ticker: row.get(2)?,
+                fiscal_year: row.get(3)?,
+                period_end: row.get(4)?,
+                field: row.get(5)?,
+                state: row.get(6)?,
+                amount: row.get(7)?,
+                unit: row.get(8)?,
+                accession: row.get(9)?,
+                form: row.get(10)?,
+                filing_date: row.get(11)?,
+                report_date: row.get(12)?,
+                source: row.get(13)?,
+                payload_hash: row.get(14)?,
+                concepts_json: row.get(15)?,
+                locations_json: row.get(16)?,
+                start_date: row.get(17)?,
+                retrieved_at: row.get(18)?,
+                reason: row.get(19)?,
+                transformations_json: row.get(20)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if actual != expected {
+        return Err(Error::Integrity(
+            "SEC financial fact index differs from immutable snapshot".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_security_observation_index(
+    connection: &Connection,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let expected = security_observation_rows(snapshot, id)?;
+    let mut statement = connection.prepare("SELECT snapshot_id,ticker,issuer_id,price_state,price_amount,price_unit,price_date,price_reason,price_provenance_json,issuer_status,issuer_reason,sec_annual_record_count,sec_value_field_count,sec_missing_field_count,sec_conflict_field_count,split_coverage_state,split_coverage_from,split_coverage_through,split_coverage_source,split_coverage_limitation,split_event_count,selected_annual_count,financial_basis,security_json FROM security_observations WHERE snapshot_id=?1 ORDER BY ticker")?;
+    let actual = statement
+        .query_map([id.as_str()], |row| {
+            Ok(SecurityObservationIndexRow {
+                snapshot_id: row.get(0)?,
+                ticker: row.get(1)?,
+                issuer_id: row.get(2)?,
+                price_state: row.get(3)?,
+                price_amount: row.get(4)?,
+                price_unit: row.get(5)?,
+                price_date: row.get(6)?,
+                price_reason: row.get(7)?,
+                price_provenance_json: row.get(8)?,
+                issuer_status: row.get(9)?,
+                issuer_reason: row.get(10)?,
+                sec_annual_record_count: row.get(11)?,
+                sec_value_field_count: row.get(12)?,
+                sec_missing_field_count: row.get(13)?,
+                sec_conflict_field_count: row.get(14)?,
+                split_coverage_state: row.get(15)?,
+                split_coverage_from: row.get(16)?,
+                split_coverage_through: row.get(17)?,
+                split_coverage_source: row.get(18)?,
+                split_coverage_limitation: row.get(19)?,
+                split_event_count: row.get(20)?,
+                selected_annual_count: row.get(21)?,
+                financial_basis: row.get(22)?,
+                security_json: row.get(23)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if actual != expected {
+        return Err(Error::Integrity(
+            "security observation index differs from immutable snapshot".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_split_index(
+    connection: &Connection,
+    snapshot: &Snapshot,
+    id: &ContentHash,
+) -> Result<()> {
+    let expected = split_observation_rows(snapshot, id)?;
+    let mut statement = connection.prepare("SELECT snapshot_id,ticker,split_date,numerator_amount,numerator_state,numerator_observation_json,denominator_amount,denominator_state,denominator_observation_json,split_json FROM security_splits WHERE snapshot_id=?1 ORDER BY ticker,split_date")?;
+    let actual = statement
+        .query_map([id.as_str()], |row| {
+            Ok(SplitObservationIndexRow {
+                snapshot_id: row.get(0)?,
+                ticker: row.get(1)?,
+                split_date: row.get(2)?,
+                numerator_amount: row.get(3)?,
+                numerator_state: row.get(4)?,
+                numerator_observation_json: row.get(5)?,
+                denominator_amount: row.get(6)?,
+                denominator_state: row.get(7)?,
+                denominator_observation_json: row.get(8)?,
+                split_json: row.get(9)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if actual != expected {
+        return Err(Error::Integrity(
+            "security split index differs from immutable snapshot".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_gap_index(connection: &Connection, snapshot: &Snapshot, id: &ContentHash) -> Result<()> {
+    let expected = snapshot_gap_rows(snapshot, id);
+    let mut statement = connection.prepare("SELECT snapshot_id,subject,dataset,code,detail FROM snapshot_gaps WHERE snapshot_id=?1 ORDER BY subject,dataset,code,detail")?;
+    let actual = statement
+        .query_map([id.as_str()], |row| {
+            Ok(SnapshotGapIndexRow {
+                snapshot_id: row.get(0)?,
+                subject: row.get(1)?,
+                dataset: row.get(2)?,
+                code: row.get(3)?,
+                detail: row.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if actual != expected {
+        return Err(Error::Integrity(
+            "snapshot gap index differs from immutable snapshot".into(),
+        ));
+    }
     Ok(())
 }
 

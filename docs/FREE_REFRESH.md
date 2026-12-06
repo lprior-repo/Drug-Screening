@@ -1,0 +1,89 @@
+# Free SEC refresh and review
+
+This guide describes the no-FMP acquisition path. It uses a dated State Street SPY holdings workbook as a **provisional roster**, SEC Company Facts and filings, and optional Alpaca and FRED data. A roster from a fund is not an independent confirmation of index membership. The report preserves that caveat and lists gaps instead of filling unsupported inputs.
+
+## Runtime setup
+
+Set `SEC_USER_AGENT` in the process environment to the operator's organization and a monitored contact. SEC requests need an identifying user agent, not a paid account or API key. Keep the contact value private and do not put it in commands, checked-in files, or logs.
+
+`APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` are optional. If absent, the free refresh still runs, but Alpaca observations are unavailable and are recorded as gaps. `FRED_API_KEY` is optional; unavailable macro series remain gaps. This route does not call FMP. The ordinary `refresh` path remains available for the historical FMP-based acquisition and its existing entitlement requirements.
+
+## Capture and screen a dated roster
+
+Use the effective date of the roster and the actual capture timestamp. These prompts collect values from the operator; no example date or snapshot ID is implied.
+
+```sh
+STORE=data/free
+read -r -p 'Roster effective date (YYYY-MM-DD): ' AS_OF
+read -r -p 'Capture timestamp (RFC3339 with timezone): ' CAPTURED_AT
+
+screener --store "$STORE" refresh \
+  --free-sec \
+  --as-of "$AS_OF" \
+  --captured-at "$CAPTURED_AT"
+```
+
+The command fetches the State Street SPY workbook by default and requires its effective date to match `--as-of`. Copy the published snapshot ID from its output, then screen that snapshot:
+
+```sh
+read -r -p 'Snapshot ID printed by refresh: ' SNAPSHOT_ID
+screener --store "$STORE" run --snapshot "$SNAPSHOT_ID"
+```
+
+Copy the run ID from the output to inspect coverage or export a result:
+
+```sh
+read -r -p 'Run ID printed by run: ' RUN_ID
+screener --store "$STORE" coverage --run "$RUN_ID"
+screener --store "$STORE" export --run "$RUN_ID" --format csv --output results.csv
+```
+
+Use `screener --store "$STORE" explain --run "$RUN_ID" --ticker TICKER` to inspect a security's provenance and gaps. `screener --store "$STORE" verify --snapshot "$SNAPSHOT_ID"` checks stored hashes and references without network access. `screener --store "$STORE" replay --snapshot "$SNAPSHOT_ID" --output replay.json` writes the verified canonical snapshot offline. Use actual ticker symbols where `TICKER` is shown.
+
+`--etf-holdings PATH` selects an explicit local CSV roster with `ticker,name,as_of`; its date must match `--as-of`. This is an operator-supplied roster and does not establish official index membership. `--index-only` captures the filing index but omits filing text, so evidence packs requiring filing text will lack that source.
+
+For a later capture, use a new effective date and capture timestamp to publish a new immutable snapshot, then screen its returned ID. Existing snapshots and runs remain available for replay and comparison. Offline `derive-sec` is a separate workflow for mapping Company Facts already captured in a compatible parent snapshot; it does not acquire new data and will not derive from a parent that already declares a financial basis:
+
+```sh
+read -r -p 'Parent snapshot ID with captured SEC Company Facts: ' PARENT_ID
+read -r -p 'Derivation timestamp (RFC3339 with timezone): ' DERIVED_AT
+screener --store "$STORE" derive-sec --snapshot "$PARENT_ID" --captured-at "$DERIVED_AT"
+```
+
+Screen the derived child using the child ID printed by `derive-sec`. The mapper reuses content-addressed raw payloads and performs no network request.
+
+## Interpret price and split coverage
+
+Alpaca observations are unadjusted daily USD closes for the requested listed symbol and date. A raw close can be retained when its source, date, currency, and security identity are established. The available corporate-action responses do not certify a complete historical split record. The snapshot therefore records split events and an explicit incomplete coverage boundary/limitation; an empty event list is not proof that no splits occurred. Split-dependent share-basis valuation, price-to-value comparison, and price-trigger eligibility remain unavailable until split history is complete. A raw price observation is not itself a valuation-eligible price.
+
+Check `coverage`, `explain`, and the exported snapshot for per-security and run-level gaps. Missing credentials, missing prices, throttling, incomplete split history, unavailable filings, or unmapped SEC facts remain explicit; do not infer a zero, a no-split history, or a complete value from missing data. The provider collector uses bounded requests and stops further Alpaca work after a rate-limit response.
+
+## Read-only SQLite inspection
+
+The store's SQLite schema v3 includes `sec_financial_facts`, `security_observations`, `security_splits`, and `snapshot_gaps`. `subject=''` in `snapshot_gaps` denotes a run- or universe-level gap. The following read-only queries were checked against the current schema and the derived-store projection. The `sqlite3` shell is an optional external client; it is not a repository dependency.
+
+```sh
+read -r -p 'Snapshot ID to inspect: ' SNAPSHOT_ID
+sqlite3 -readonly "$STORE/index.sqlite3" <<SQL
+.parameter init
+.parameter set :snapshot_id "$SNAPSHOT_ID"
+SELECT ticker, period_end, field, state, amount, unit, source, accession
+FROM sec_financial_facts
+WHERE snapshot_id = :snapshot_id
+ORDER BY ticker, period_end, field;
+
+SELECT ticker, price_state, price_amount, price_unit, price_date,
+       split_coverage_state, split_coverage_from, split_coverage_through,
+       split_event_count, financial_basis
+FROM security_observations
+WHERE snapshot_id = :snapshot_id
+ORDER BY ticker;
+
+SELECT subject, dataset, code, detail
+FROM snapshot_gaps
+WHERE snapshot_id = :snapshot_id
+ORDER BY subject, dataset, code, detail;
+SQL
+```
+
+These queries inspect indexed provenance and coverage. They do not replace `verify`, and the immutable store should not be edited directly.

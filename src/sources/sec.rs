@@ -112,6 +112,7 @@ pub(super) struct Documents {
     pub filings: Vec<FilingEvidence>,
     pub history_files: Vec<HistoryFile>,
     pub history_complete: bool,
+    unresolved_8k_items: bool,
     oldest_recent_date: Option<String>,
 }
 
@@ -153,7 +154,7 @@ pub(super) fn index(
     let recent = filings
         .get("recent")
         .ok_or_else(|| Error::Source("SEC recent filings absent".into()))?;
-    let mut selected = parse_filing_rows(recent, as_of, None)?;
+    let mut selected = parse_filing_rows(recent, as_of, None, Some(history_start))?;
     let files = filings
         .get("files")
         .and_then(Value::as_array)
@@ -193,7 +194,7 @@ pub(super) fn index(
     }
     history_files.sort_by(|left, right| left.from.cmp(&right.from));
     let oldest_recent_date = selected.oldest_recent_date.clone();
-    selected.history_complete = if oldest_recent_date
+    let coverage_complete = if oldest_recent_date
         .as_deref()
         .is_some_and(|date| date <= history_start)
     {
@@ -201,6 +202,7 @@ pub(super) fn index(
     } else {
         history_coverage(history_start, oldest_recent_date.as_deref(), &history_files)?
     };
+    selected.history_complete = coverage_complete && !selected.unresolved_8k_items;
     selected.history_files = history_files;
     selected.oldest_recent_date = oldest_recent_date;
     Ok(selected)
@@ -235,7 +237,7 @@ pub(super) fn history(
         .get("filings")
         .and_then(|filings| filings.get("recent"))
         .unwrap_or(&value);
-    parse_filing_rows(recent, as_of, Some(history_start))
+    parse_filing_rows(recent, as_of, Some(history_start), Some(history_start))
 }
 
 pub(super) fn merge(target: &mut Documents, newer: Documents) {
@@ -247,6 +249,8 @@ pub(super) fn merge(target: &mut Documents, newer: Documents) {
     }) {
         target.proxy = newer.proxy;
     }
+    target.unresolved_8k_items |= newer.unresolved_8k_items;
+    target.history_complete &= !newer.unresolved_8k_items;
     target.filings.extend(newer.filings);
     target.filings.sort();
     target
@@ -255,7 +259,12 @@ pub(super) fn merge(target: &mut Documents, newer: Documents) {
     select_annual(target);
 }
 
-fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> Result<Documents> {
+fn parse_filing_rows(
+    rows: &Value,
+    as_of: &str,
+    history_start: Option<&str>,
+    notice_start: Option<&str>,
+) -> Result<Documents> {
     let forms = column(rows, "form")?;
     let accessions = column(rows, "accessionNumber")?;
     let dates = column(rows, "filingDate")?;
@@ -276,6 +285,7 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
         filings: Vec::new(),
         history_files: Vec::new(),
         history_complete: false,
+        unresolved_8k_items: false,
         oldest_recent_date: None,
     };
     for (index, (((form, accession), date), document)) in forms
@@ -302,7 +312,14 @@ fn parse_filing_rows(rows: &Value, as_of: &str, history_start: Option<&str>) -> 
         let items = column_optional_text(rows, "items", forms.len(), index)?;
         let annual = annual_form_base(form).is_some();
         let proxy = form == "DEF 14A";
-        let non_reliance = form == "8-K"
+        let current_report = matches!(form, "8-K" | "8-K/A");
+        if current_report
+            && notice_start.is_none_or(|cutoff| filing_date >= cutoff)
+            && items.as_deref().is_none_or(str::is_empty)
+        {
+            selected.unresolved_8k_items = true;
+        }
+        let non_reliance = current_report
             && items
                 .as_deref()
                 .is_some_and(|value| value.split(',').any(|item| item.trim() == "4.02"));
@@ -787,6 +804,7 @@ mod annual_selection_tests {
             filings,
             history_files: Vec::new(),
             history_complete: false,
+            unresolved_8k_items: false,
             oldest_recent_date: None,
         }
     }
@@ -898,8 +916,55 @@ mod annual_selection_tests {
             "primaryDocument": ["annual.htm"]
         });
         assert!(matches!(
-            super::parse_filing_rows(&rows, "2026-12-03", None),
+            super::parse_filing_rows(&rows, "2026-12-03", None, None),
             Err(crate::error::Error::Source(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod current_report_tests {
+    use crate::model::{Dataset, RawPayload};
+
+    use super::index;
+
+    fn submissions(form: &str, items: serde_json::Value) -> crate::error::Result<RawPayload> {
+        let json = serde_json::json!({
+            "cik": 1,
+            "filings": {
+                "recent": {
+                    "form": [form],
+                    "accessionNumber": ["0000000001-26-000001"],
+                    "filingDate": ["2025-01-01"],
+                    "primaryDocument": ["notice.htm"],
+                    "reportDate": [""],
+                    "items": [items]
+                },
+                "files": []
+            }
+        });
+        RawPayload::new(
+            "sec:submissions",
+            Dataset::SecSubmissions,
+            Some("cik:0000000001".into()),
+            "2026-01-02T00:00:00Z",
+            serde_json::to_vec(&json)?,
+        )
+    }
+
+    #[test]
+    fn missing_current_report_items_prevents_history_certification() -> crate::error::Result<()> {
+        let payload = submissions("8-K", serde_json::Value::Null)?;
+        let indexed = index(&payload, "0000000001", "2026-01-02", "2025-01-01")?;
+        assert!(!indexed.history_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn amended_current_report_item_402_is_retained() -> crate::error::Result<()> {
+        let payload = submissions("8-K/A", serde_json::Value::String("4.02".into()))?;
+        let indexed = index(&payload, "0000000001", "2026-01-02", "2025-01-01")?;
+        assert!(indexed.filings.iter().any(|filing| filing.non_reliance));
+        Ok(())
     }
 }

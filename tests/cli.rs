@@ -102,6 +102,49 @@ fn fixture_to_published_snapshot_to_byte_identical_offline_replay() {
 }
 
 #[test]
+fn frozen_run_replay_does_not_depend_on_project_working_directory() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path().join("store");
+    let snapshot = seed(&root);
+    let run_output = command(&root, &["run", "--snapshot", &snapshot]);
+    assert!(
+        run_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_output.stderr)
+    );
+    let run_text = String::from_utf8(run_output.stdout).expect("run output UTF-8");
+    let run_id = run_text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Run "))
+        .expect("run receipt");
+    let replay_path = temp.path().join("run-replay.json");
+    let replay = Command::new(env!("CARGO_BIN_EXE_screener"))
+        .current_dir(temp.path())
+        .arg("--store")
+        .arg(&root)
+        .arg("replay")
+        .arg("--run")
+        .arg(run_id)
+        .arg("--output")
+        .arg(&replay_path)
+        .env_remove("FMP_API_KEY")
+        .env_remove("FRED_API_KEY")
+        .env_remove("SEC_USER_AGENT")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .output()
+        .expect("execute replay outside project directory");
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert!(replay_path.exists());
+}
+
+#[test]
 fn dual_class_zero_missing_and_full_explanation_remain_distinct() {
     let temp = TempDir::new().expect("temp");
     let root = temp.path().join("store");

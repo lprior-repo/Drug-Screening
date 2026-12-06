@@ -47,6 +47,101 @@ pub enum SnapshotMode {
     Live,
 }
 
+/// Selects the issuer-level annual history used by the current screen.
+/// Provider-normalized records remain the default for all historical snapshots;
+/// free SEC-derived records are used only when a snapshot declares that basis.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FinancialBasis {
+    SecCompanyFacts,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SecFactState {
+    Value,
+    Missing,
+    Conflict,
+}
+
+/// Queryable SEC Company Facts value plus the exact source rows used (or the
+/// reason no unambiguous value was selected).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecFactValue {
+    pub state: SecFactState,
+    pub amount: Option<Decimal>,
+    pub unit: String,
+    pub concepts: Vec<String>,
+    pub locations: Vec<String>,
+    pub start_date: Option<String>,
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transformations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecAnnualRecord {
+    pub fiscal_year: Option<i32>,
+    pub period_end: String,
+    pub currency: String,
+    pub accession: String,
+    pub form: String,
+    pub filing_date: String,
+    pub report_date: String,
+    pub payload_hash: String,
+    pub source: String,
+    pub retrieved_at: String,
+    pub fields: BTreeMap<String, SecFactValue>,
+}
+
+impl SecAnnualRecord {
+    /// Projects the separately stored SEC observations into the screen's
+    /// numeric input shape without mutating provider-normalized annuals.
+    pub fn as_annual_record(&self) -> Option<AnnualRecord> {
+        let fiscal_year = self.fiscal_year?;
+        let fields = self
+            .fields
+            .iter()
+            .map(|(field, fact)| {
+                let observation = match (&fact.state, fact.amount) {
+                    (SecFactState::Value, Some(amount)) => Observation::Value {
+                        amount,
+                        provenance: Provenance {
+                            payload_hash: self.payload_hash.clone(),
+                            source: self.source.clone(),
+                            location: fact.locations.join(";"),
+                            fiscal_period: Some(self.period_end.clone()),
+                            unit: fact.unit.clone(),
+                            retrieved_at: self.retrieved_at.clone(),
+                            transformations: {
+                                let mut transformations = fact.transformations.clone();
+                                transformations.push(format!(
+                                    "SEC Company Facts accession {} ({})",
+                                    self.accession, self.form
+                                ));
+                                transformations
+                            },
+                        },
+                    },
+                    (_, _) => Observation::Missing {
+                        reason: fact
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "SEC fact is unavailable or ambiguous".into()),
+                    },
+                };
+                (field.clone(), observation)
+            })
+            .collect();
+        Some(AnnualRecord {
+            fiscal_year,
+            period_end: self.period_end.clone(),
+            currency: self.currency.clone(),
+            fields,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PayloadRef {
     pub hash: String,
@@ -140,6 +235,9 @@ pub struct Issuer {
     pub sector: Option<String>,
     pub industry: Option<String>,
     pub annuals: Vec<AnnualRecord>,
+    /// SEC-derived annual facts, kept separate from independent provider data.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sec_annuals: Vec<SecAnnualRecord>,
     /// Normalized recent SEC filing-index rows. Raw submissions JSON remains
     /// separately content-addressed for complete provenance and re-parsing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +245,42 @@ pub struct Issuer {
     /// Whether captured SEC history spans the policy stale-answer lookback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filing_history_complete: Option<bool>,
+}
+
+impl Issuer {
+    /// The live valuation model has no annual FX normalization; USD quotes are
+    /// comparable only when every supplied annual record is explicitly USD.
+    /// An empty history carries no conflicting currency evidence; it also
+    /// supplies no valuation against which a quote can be compared.
+    pub fn has_supported_usd_annual_currency(&self) -> bool {
+        self.annuals.iter().all(|annual| annual.currency == "USD")
+    }
+
+    pub fn price_comparison_gap(&self, security: &Security) -> Option<&'static str> {
+        if security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| !coverage.complete)
+            && security.price.amount().is_some()
+        {
+            Some("share basis unavailable because split-history coverage is unverified")
+        } else if !self.has_supported_usd_annual_currency() && security.price.amount().is_some() {
+            Some("price comparison unavailable because annual valuation currency is not USD")
+        } else if self.has_supported_usd_annual_currency()
+            && security.price.amount().is_some()
+            && security.price_unit() != Some("USD_per_share")
+        {
+            Some("quote currency is unknown or mismatched; USD per share is required for valuation")
+        } else if security
+            .price
+            .amount()
+            .is_some_and(|amount| amount <= Decimal::ZERO)
+        {
+            Some("positive current price unavailable")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,10 +310,55 @@ pub struct Security {
     pub price: Observation,
     pub price_date: Option<String>,
     pub splits: Vec<Split>,
+    /// Provider-reported split history coverage. `Some(false)` retains the
+    /// observed price/split rows but blocks comparisons that need verified
+    /// split-adjusted share basis. `None` preserves historical semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_history_coverage: Option<SplitHistoryCoverage>,
     pub share_basis: Option<String>,
     /// Explicit owner supplied price/share basis for this listed class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_basis_override: Option<ShareBasisMetadata>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SplitHistoryCoverage {
+    pub from_date: Option<String>,
+    pub through_date: String,
+    pub complete: bool,
+    pub source: String,
+    pub limitation: Option<String>,
+}
+
+impl Security {
+    /// A quote can be compared with the screener's USD valuation only when its
+    /// source explicitly identifies the amount as USD per share.
+    pub fn usd_price_per_share(&self) -> Option<Decimal> {
+        if self
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| !coverage.complete)
+        {
+            return None;
+        }
+        match &self.price {
+            Observation::Value { amount, provenance }
+                if provenance.unit == "USD_per_share" && *amount > Decimal::ZERO =>
+            {
+                Some(*amount)
+            }
+            Observation::Value { .. }
+            | Observation::Missing { .. }
+            | Observation::NotApplicable { .. } => None,
+        }
+    }
+
+    pub fn price_unit(&self) -> Option<&str> {
+        match &self.price {
+            Observation::Value { provenance, .. } => Some(provenance.unit.as_str()),
+            Observation::Missing { .. } | Observation::NotApplicable { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -244,6 +423,20 @@ pub struct Universe {
     pub cross_check: String,
     pub etf_only: Vec<String>,
     pub feed_only: Vec<String>,
+    /// Count of dated sponsor workbook rows before cash/contra exclusions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sponsor_position_count: Option<usize>,
+    /// Non-equity sponsor rows retained for denominator and auditability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_equity_positions: Vec<ExcludedSponsorPosition>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ExcludedSponsorPosition {
+    pub row_id: String,
+    pub ticker: Option<String>,
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -254,6 +447,13 @@ pub struct Snapshot {
     pub captured_at: String,
     pub mode: SnapshotMode,
     pub policy_hash: String,
+    /// Absent on historical and provider-normalized snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub financial_basis: Option<FinancialBasis>,
+    /// Parent manifest when this snapshot is a deterministic local derivation
+    /// that reuses the parent's content-addressed raw payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from_snapshot: Option<String>,
     pub universe: Universe,
     pub issuers: Vec<Issuer>,
     pub securities: Vec<Security>,

@@ -14,7 +14,7 @@ pub(super) fn compute(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, false)
+    compute_with_semantics(store, archive, snap, frozen, false, false, true)
 }
 
 pub(super) fn compute_legacy(
@@ -23,7 +23,35 @@ pub(super) fn compute_legacy(
     snap: &Snapshot,
     frozen: &Frozen,
 ) -> Result<RunResult> {
-    compute_with_semantics(store, archive, snap, frozen, true)
+    compute_with_semantics(store, archive, snap, frozen, true, true, false)
+}
+
+pub(super) fn compute_previous(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, false, true, false)
+}
+
+pub(super) fn compute_0_2_2(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    compute_with_semantics(store, archive, snap, frozen, false, false, false)
+}
+
+pub(super) fn compute_0_2_3(
+    store: &Store,
+    archive: &Archive,
+    snap: &Snapshot,
+    frozen: &Frozen,
+) -> Result<RunResult> {
+    // 0.2.3 had current answer/context semantics but the generic filing parser.
+    compute_with_semantics(store, archive, snap, frozen, false, false, true)
 }
 
 fn compute_with_semantics(
@@ -32,11 +60,19 @@ fn compute_with_semantics(
     snap: &Snapshot,
     frozen: &Frozen,
     legacy: bool,
+    legacy_numeric: bool,
+    current_evidence: bool,
 ) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
-    let registry = QuestionRegistry::from_toml(&frozen.registry)?;
-    let metrics = numeric::screen(snap, &policy)?;
+    let registry = QuestionRegistry::from_frozen_toml(&frozen.registry)?;
+    let metrics = if legacy_numeric {
+        numeric::screen_legacy(snap, &policy)?
+    } else if current_evidence {
+        numeric::screen_with_policy_hash(snap, &policy, &model::sha256(frozen.policy.as_bytes()))?
+    } else {
+        numeric::screen_0_2_2(snap, &policy)?
+    };
     let mut cards = BTreeMap::new();
     let mut audits = BTreeMap::new();
     let accepted = load_answers(archive, &frozen.answers)?;
@@ -47,11 +83,14 @@ fn compute_with_semantics(
         let context = CardContext {
             stamp: &stamp,
             snapshot_id: &frozen.snapshot,
+            policy_hash: model::sha256(frozen.policy.as_bytes()),
+            current_evidence,
             filing_history_complete: iss.filing_history_complete,
             registry: &registry,
             metrics: item,
             policy: &policy,
             owners: &owner_data,
+            light_answer_hash: None,
             note: frozen.cycle_note.is_some(),
             check_proxy: !legacy,
             proxy: if legacy {
@@ -65,8 +104,9 @@ fn compute_with_semantics(
                 .filter(|q| q.run_level && q.answer_required)
                 .all(|q| frozen.cycle_answers.contains_key(&q.id)),
         };
-        let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &context)?;
-        let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &context)?;
+        let mut context = context;
+        let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &mut context, false)?;
+        let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &mut context, true)?;
         cards.insert(item.ticker.clone(), regular);
         if audit.deep_complete {
             audits.insert(item.ticker.clone(), audit.filters);
@@ -82,8 +122,28 @@ fn compute_with_semantics(
             &BTreeMap::new(),
             frozen.cycle_note.clone(),
         )?
-    } else {
+    } else if legacy_numeric {
+        decision::build_run_previous(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    } else if current_evidence {
         decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &BTreeMap::new(),
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run_0_2_2(
             &frozen.snapshot,
             snap,
             &policy,
@@ -113,7 +173,10 @@ fn compute_with_semantics(
         }
         if !by_issuer.contains_key(&c.issuer_id) {
             let iss = issuer(snap, &c.ticker)?;
-            by_issuer.insert(c.issuer_id.clone(), reconcile(store, snap, iss, &policy)?);
+            by_issuer.insert(
+                c.issuer_id.clone(),
+                reconcile(store, snap, iss, &policy, current_evidence)?,
+            );
         }
         if let Some(check) = by_issuer.get(&c.issuer_id) {
             reconciliations.insert(c.ticker.clone(), check.clone());
@@ -129,8 +192,28 @@ fn compute_with_semantics(
             &reconciliations,
             frozen.cycle_note.clone(),
         )?
-    } else {
+    } else if legacy_numeric {
+        decision::build_run_previous(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    } else if current_evidence {
         decision::build_run(
+            &frozen.snapshot,
+            snap,
+            &policy,
+            &metrics,
+            &cards,
+            &reconciliations,
+            frozen.cycle_note.clone(),
+        )?
+    } else {
+        decision::build_run_0_2_2(
             &frozen.snapshot,
             snap,
             &policy,
@@ -164,6 +247,7 @@ fn reconcile(
     snap: &Snapshot,
     issuer: &Issuer,
     policy: &Policy,
+    current_evidence: bool,
 ) -> Result<Reconciliation> {
     let payload = attachment(snap, &Dataset::SecCompanyFacts, &issuer.id);
     let Some(payload) = payload else {
@@ -173,12 +257,21 @@ fn reconcile(
         });
     };
     let bytes = store.payload_bytes(&payload.hash)?;
-    let report = match sources::reconcile_companyfacts(
-        issuer,
-        &bytes,
-        &snap.as_of,
-        policy.data.reconciliation_tolerance,
-    ) {
+    let report = match if current_evidence {
+        sources::reconcile_companyfacts(
+            issuer,
+            &bytes,
+            &snap.as_of,
+            policy.data.reconciliation_tolerance,
+        )
+    } else {
+        sources::reconcile_companyfacts_legacy(
+            issuer,
+            &bytes,
+            &snap.as_of,
+            policy.data.reconciliation_tolerance,
+        )
+    } {
         Ok(report) => report,
         Err(e) => {
             return Ok(Reconciliation {
@@ -246,23 +339,31 @@ fn load_answers(archive: &Archive, refs: &[ArtifactRef]) -> Result<ByIssuer> {
 struct CardContext<'a> {
     stamp: &'a str,
     snapshot_id: &'a str,
+    policy_hash: String,
+    current_evidence: bool,
     filing_history_complete: Option<bool>,
     registry: &'a QuestionRegistry,
     metrics: &'a Metrics,
     policy: &'a Policy,
     owners: &'a BTreeMap<(String, String), String>,
+    light_answer_hash: Option<String>,
     note: bool,
     cycle_complete: bool,
     check_proxy: bool,
     proxy: Option<(&'a model::PayloadRef, String)>,
 }
-fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<ResearchRecord> {
+fn aggregate(
+    group: Option<&Vec<Resolved>>,
+    ctx: &mut CardContext<'_>,
+    audit_group: bool,
+) -> Result<ResearchRecord> {
     let mut parts = BTreeSet::new();
     let mut verdicts = BTreeMap::new();
     let mut hashes = Vec::new();
     let mut answers_log = BTreeMap::new();
     let mut tier = None;
     let mut light_pass = false;
+    let mut verified_rows = Vec::new();
     for row in group.into_iter().flatten() {
         let p = &row.registered.pack;
         if row.registered.stamp != ctx.stamp || p.registry_hash != ctx.registry.canonical_hash()? {
@@ -275,17 +376,39 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         ) {
             continue;
         }
+        // Filter 4 uses security-specific price and valuation facts. Other
+        // deep groups remain issuer-level when filing, owner, proxy, and flag
+        // inputs still match. Archived replay keeps the historical contract.
+        if row.registered.part == Part::Deep4
+            && !deep4_pack_is_current(
+                &row.registered.snapshot,
+                ctx.snapshot_id,
+                p.computed_facts
+                    .get("screening_policy_hash")
+                    .map(String::as_str),
+                &ctx.policy_hash,
+                p.computed_facts.get("security_ticker").map(String::as_str),
+                &ctx.metrics.ticker,
+                ctx.current_evidence,
+            )
+        {
+            continue;
+        }
         if ctx.check_proxy && !cards::proxy_sources_match(&p.source_refs, ctx.proxy.as_ref()) {
             continue;
         }
-        if research::carries_flags(&p.stage, &p.scope_filters)
-            && ctx
-                .metrics
-                .flags
-                .iter()
-                .any(|flag| !p.raised_flags.contains(flag))
-        {
-            continue;
+        if research::carries_flags(&p.stage, &p.scope_filters) {
+            let current_flags: BTreeSet<&str> =
+                ctx.metrics.flags.iter().map(String::as_str).collect();
+            let pack_flags: BTreeSet<&str> = p.raised_flags.iter().map(String::as_str).collect();
+            let flags_match = if ctx.current_evidence {
+                current_flags == pack_flags
+            } else {
+                current_flags.is_subset(&pack_flags)
+            };
+            if !flags_match {
+                continue;
+            }
         }
         let changed_owner = p.questions.iter().filter(|q| q.source == "owner").any(|q| {
             let key = (p.subject_id.clone(), q.id.clone());
@@ -294,7 +417,56 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
         if changed_owner {
             continue;
         }
-        let verified = research::verify_answers(p, ctx.registry, row.answer.clone())?;
+        let verified = if ctx.current_evidence {
+            match research::verify_answers(p, ctx.registry, row.answer.clone()) {
+                Ok(verified) => verified,
+                // Current validation can invalidate previously accepted
+                // artifacts. Withhold them and requeue research instead of
+                // failing the entire current run.
+                Err(_) => continue,
+            }
+        } else {
+            research::verify_answers_legacy(p, ctx.registry, row.answer.clone())?
+        };
+        verified_rows.push((row, verified));
+    }
+    // Frozen .2.3 answer lists can contain both old flat pointers and the
+    // new context-scoped pointers. Prefer a verified current-context artifact
+    // per part, falling back to flat artifacts only when no current one exists.
+    let verified_rows = prefer_current_context(
+        verified_rows
+            .into_iter()
+            .map(|(row, verified)| {
+                let part = row.registered.part;
+                let is_current = is_current_answer_context(&row.registered.pack);
+                (part, is_current, (row, verified))
+            })
+            .collect(),
+        ctx.current_evidence,
+    );
+    if ctx.light_answer_hash.is_none() {
+        ctx.light_answer_hash = verified_rows
+            .iter()
+            .find(|(row, _)| row.registered.part == Part::Light)
+            .map(|(row, _)| row.hash.clone());
+    }
+    let verified_rows: Vec<_> = verified_rows
+        .into_iter()
+        .filter(|(row, _)| {
+            row.registered.part != Part::Deep4
+                || deep4_light_context_matches(
+                    row.registered
+                        .pack
+                        .computed_facts
+                        .get("light_answer_hash")
+                        .map(String::as_str),
+                    ctx.light_answer_hash.as_deref(),
+                    audit_group,
+                    !ctx.current_evidence,
+                )
+        })
+        .collect();
+    for (row, verified) in verified_rows {
         for a in &verified.answers {
             answers_log.insert((row.registered.part, a.question_id.clone()), a.clone());
         }
@@ -381,6 +553,29 @@ fn aggregate(group: Option<&Vec<Resolved>>, ctx: &CardContext<'_>) -> Result<Res
     })
 }
 
+fn is_current_answer_context(pack: &research::EvidencePack) -> bool {
+    pack.computed_facts
+        .get("answer_context_version")
+        .is_some_and(|version| version == screener::ENGINE_VERSION)
+}
+
+fn prefer_current_context<T>(rows: Vec<(Part, bool, T)>, current_evidence: bool) -> Vec<T> {
+    let current_parts: BTreeSet<Part> = if current_evidence {
+        rows.iter()
+            .filter(|(_, is_current, _)| *is_current)
+            .map(|(part, _, _)| *part)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    rows.into_iter()
+        .filter(|(part, is_current, _)| {
+            !current_evidence || !current_parts.contains(part) || *is_current
+        })
+        .map(|(_, _, value)| value)
+        .collect()
+}
+
 fn can_reuse_pack(
     pack_snapshot: &str,
     current_snapshot: &str,
@@ -389,9 +584,59 @@ fn can_reuse_pack(
     pack_snapshot == current_snapshot || history_complete == Some(true)
 }
 
+fn deep4_pack_is_current(
+    pack_snapshot: &str,
+    current_snapshot: &str,
+    pack_policy_hash: Option<&str>,
+    current_policy_hash: &str,
+    pack_security_ticker: Option<&str>,
+    current_security_ticker: &str,
+    current_evidence: bool,
+) -> bool {
+    !current_evidence
+        || (pack_snapshot == current_snapshot
+            && pack_policy_hash == Some(current_policy_hash)
+            && pack_security_ticker == Some(current_security_ticker))
+}
+
+fn deep4_light_context_matches(
+    pack_light_answer_hash: Option<&str>,
+    current_light_answer_hash: Option<&str>,
+    audit_group: bool,
+    legacy_evidence: bool,
+) -> bool {
+    legacy_evidence
+        || (pack_light_answer_hash == current_light_answer_hash
+            && (audit_group || current_light_answer_hash.is_some()))
+}
+
 #[cfg(test)]
 mod freshness_tests {
-    use super::can_reuse_pack;
+    use super::{
+        can_reuse_pack, deep4_light_context_matches, deep4_pack_is_current, prefer_current_context,
+    };
+    use crate::Part;
+
+    #[test]
+    fn current_context_answer_supersedes_flat_answer_with_fallback() {
+        let rows = vec![
+            (Part::Light, false, "old fail"),
+            (Part::Light, true, "current pass"),
+            (Part::Deep12, false, "old deep"),
+        ];
+        assert_eq!(
+            prefer_current_context(rows, true),
+            vec!["current pass", "old deep"]
+        );
+        assert_eq!(
+            prefer_current_context(vec![(Part::Light, false, "legacy")], true),
+            vec!["legacy"]
+        );
+        assert_eq!(
+            prefer_current_context(vec![(Part::Light, true, "current")], false),
+            vec!["current"]
+        );
+    }
 
     #[test]
     fn incomplete_filing_history_allows_only_current_snapshot_answers() {
@@ -399,5 +644,72 @@ mod freshness_tests {
         assert!(!can_reuse_pack("snap-a", "snap-b", None));
         assert!(!can_reuse_pack("snap-a", "snap-b", Some(false)));
         assert!(can_reuse_pack("snap-a", "snap-b", Some(true)));
+    }
+
+    #[test]
+    fn current_deep_answers_require_same_snapshot_and_policy() {
+        assert!(deep4_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "AAA",
+            true
+        ));
+        assert!(!deep4_pack_is_current(
+            "snap-a",
+            "snap-b",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "AAA",
+            true
+        ));
+        assert!(!deep4_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p2",
+            Some("AAA"),
+            "AAA",
+            true
+        ));
+        assert!(!deep4_pack_is_current(
+            "snap-a",
+            "snap-a",
+            Some("p1"),
+            "p1",
+            Some("AAA"),
+            "BBB",
+            true
+        ));
+        assert!(!deep4_pack_is_current(
+            "snap-a",
+            "snap-a",
+            None,
+            "p1",
+            Some("AAA"),
+            "AAA",
+            true
+        ));
+        // Archived 0.2.0–0.2.2 runs keep their original reuse contract.
+        assert!(deep4_pack_is_current(
+            "snap-a", "snap-b", None, "p2", None, "BBB", false
+        ));
+        assert!(!deep4_light_context_matches(
+            Some("light-a"),
+            Some("light-b"),
+            false,
+            false
+        ));
+        assert!(deep4_light_context_matches(
+            Some("light-a"),
+            Some("light-a"),
+            false,
+            false
+        ));
+        assert!(!deep4_light_context_matches(None, None, false, false));
+        assert!(deep4_light_context_matches(None, None, true, false));
     }
 }

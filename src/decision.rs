@@ -143,6 +143,8 @@ pub fn build_run(
         RunSemantics {
             run_note,
             legacy: false,
+            price_currency_guard: true,
+            current_output_rules: true,
         },
     )
 }
@@ -166,6 +168,60 @@ pub fn build_run_legacy(
         RunSemantics {
             run_note,
             legacy: true,
+            price_currency_guard: false,
+            current_output_rules: false,
+        },
+    )
+}
+
+pub fn build_run_previous(
+    snapshot_id: &str,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    metrics: &[Metrics],
+    research: &BTreeMap<String, ResearchRecord>,
+    reconciliations: &BTreeMap<String, Reconciliation>,
+    run_note: Option<String>,
+) -> Result<RunResult> {
+    build_run_with_semantics(
+        snapshot_id,
+        snapshot,
+        policy,
+        metrics,
+        research,
+        reconciliations,
+        RunSemantics {
+            run_note,
+            legacy: false,
+            price_currency_guard: false,
+            current_output_rules: false,
+        },
+    )
+}
+
+/// Replays the 0.2.2 decision behavior with its price-currency guard, before
+/// the 0.2.3 blocker/audit output corrections.
+pub fn build_run_0_2_2(
+    snapshot_id: &str,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    metrics: &[Metrics],
+    research: &BTreeMap<String, ResearchRecord>,
+    reconciliations: &BTreeMap<String, Reconciliation>,
+    run_note: Option<String>,
+) -> Result<RunResult> {
+    build_run_with_semantics(
+        snapshot_id,
+        snapshot,
+        policy,
+        metrics,
+        research,
+        reconciliations,
+        RunSemantics {
+            run_note,
+            legacy: false,
+            price_currency_guard: true,
+            current_output_rules: false,
         },
     )
 }
@@ -173,6 +229,18 @@ pub fn build_run_legacy(
 struct RunSemantics {
     run_note: Option<String>,
     legacy: bool,
+    price_currency_guard: bool,
+    current_output_rules: bool,
+}
+
+struct PriceContext {
+    amount: Option<Decimal>,
+    missing_reason: String,
+}
+
+struct DecisionRules {
+    legacy: bool,
+    current_output: bool,
 }
 
 fn build_run_with_semantics(
@@ -182,7 +250,12 @@ fn build_run_with_semantics(
     metrics: &[Metrics],
     research: &BTreeMap<String, ResearchRecord>,
     reconciliations: &BTreeMap<String, Reconciliation>,
-    RunSemantics { run_note, legacy }: RunSemantics,
+    RunSemantics {
+        run_note,
+        legacy,
+        price_currency_guard,
+        current_output_rules,
+    }: RunSemantics,
 ) -> Result<RunResult> {
     if metrics.len() > crate::model::MAX_SECURITIES || snapshot.securities.len() != metrics.len() {
         return Err(Error::Limit(
@@ -204,21 +277,70 @@ fn build_run_with_semantics(
             .ok_or_else(|| Error::Integrity(format!("missing metrics for {}", security.ticker)))?;
         let evidence = research.get(&security.ticker);
         let reconciliation = reconciliations.get(&security.ticker);
-        let price = security.price.amount();
+        let issuer = snapshot
+            .issuers
+            .iter()
+            .find(|issuer| issuer.id == security.issuer_id)
+            .ok_or_else(|| Error::Integrity(format!("issuer absent for {}", security.ticker)))?;
+        let sec_basis =
+            snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
+        let supported_currency = if sec_basis {
+            issuer
+                .sec_annuals
+                .iter()
+                .max_by(|left, right| left.period_end.cmp(&right.period_end))
+                .is_some_and(|annual| annual.fiscal_year.is_some() && annual.currency == "USD")
+        } else {
+            issuer.has_supported_usd_annual_currency()
+        };
+        let price = if !price_currency_guard {
+            security.price.amount()
+        } else if supported_currency
+            && (!sec_basis
+                || security
+                    .split_history_coverage
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.complete))
+        {
+            security.usd_price_per_share()
+        } else {
+            None
+        };
+        let price_missing_reason = if price.is_some() {
+            String::new()
+        } else if sec_basis {
+            sec_basis_price_gap(security, supported_currency)
+        } else {
+            issuer
+                .price_comparison_gap(security)
+                .unwrap_or("current price unavailable")
+                .into()
+        };
         companies.push(decide(
             m,
-            price,
+            PriceContext {
+                amount: price,
+                missing_reason: price_missing_reason,
+            },
             evidence,
             reconciliation,
             policy,
             run_note.as_deref(),
-            legacy,
+            DecisionRules {
+                legacy,
+                current_output: current_output_rules,
+            },
         )?);
     }
     companies.sort_by(|a, b| a.ticker.cmp(&b.ticker).then(a.issuer_id.cmp(&b.issuer_id)));
-    let coverage = coverage(&companies);
-    let audit = seeded_audit(snapshot_id, &companies, policy.research.audit_sample_size);
-    let near_misses = near_misses(&companies, policy);
+    let coverage = coverage(&companies, current_output_rules);
+    let audit = seeded_audit(
+        snapshot_id,
+        &companies,
+        policy.research.audit_sample_size,
+        current_output_rules,
+    );
+    let near_misses = near_misses(&companies, policy, current_output_rules);
     let mut status_counts = BTreeMap::new();
     for c in &companies {
         let key = status_name(&c.status).to_string();
@@ -226,7 +348,8 @@ fn build_run_with_semantics(
         *count = count.saturating_add(1);
     }
     let investment_grade_yield = latest_ig_yield(snapshot);
-    let median_earnings_yield = median_earnings_yield(metrics, &investment_grade_yield);
+    let median_earnings_yield =
+        median_earnings_yield(metrics, &investment_grade_yield, current_output_rules);
     let members_at_or_below_trigger = companies
         .iter()
         .filter(|company| company.choices.iter().any(|choice| choice.eligible))
@@ -248,21 +371,59 @@ fn build_run_with_semantics(
     })
 }
 
+fn sec_basis_price_gap(security: &crate::model::Security, supported_currency: bool) -> String {
+    if security.price.amount().is_some() {
+        if !security
+            .split_history_coverage
+            .as_ref()
+            .is_some_and(|coverage| coverage.complete)
+        {
+            return "share basis unavailable because split-history coverage is unknown or incomplete".into();
+        }
+        if !supported_currency {
+            return "price comparison unavailable because the latest mapped SEC valuation currency is unavailable or not USD"
+                .into();
+        }
+        if security.price_unit() != Some("USD_per_share") {
+            return "quote currency is unknown or mismatched; USD per share is required for valuation"
+                .into();
+        }
+        if security
+            .price
+            .amount()
+            .is_some_and(|amount| amount <= Decimal::ZERO)
+        {
+            return "nonpositive current price cannot be used for valuation".into();
+        }
+    }
+    match &security.price {
+        crate::model::Observation::Missing { reason }
+        | crate::model::Observation::NotApplicable { reason } => reason.clone(),
+        crate::model::Observation::Value { .. } => "current price unavailable".into(),
+    }
+}
+
 fn decide(
     m: &Metrics,
-    price: Option<Decimal>,
+    PriceContext {
+        amount: price,
+        missing_reason: price_missing_reason,
+    }: PriceContext,
     e: Option<&ResearchRecord>,
     r: Option<&Reconciliation>,
     p: &Policy,
     note: Option<&str>,
-    legacy: bool,
+    DecisionRules {
+        legacy,
+        current_output,
+    }: DecisionRules,
 ) -> Result<CompanyResult> {
     let mut reasons = Vec::new();
     if !m.complete {
         reasons.extend(m.gaps.iter().cloned());
     }
-    if price.is_none() {
-        reasons.push("current price unavailable".into());
+    if price.is_none() && !reasons.contains(&price_missing_reason) {
+        reasons.push(price_missing_reason.clone());
     }
     if r.is_some_and(|x| !x.passed) {
         reasons.extend(r.map(|x| x.reasons.clone()).unwrap_or_default());
@@ -352,6 +513,29 @@ fn decide(
     }
     rejected.sort();
     rejected.dedup();
+    let missing_cycle_note = note.is_none_or(|value| value.trim().is_empty())
+        || e.is_some_and(|record| !record.run_note_present);
+    let incomplete_run_level = !legacy && e.is_some_and(|record| !record.run_level_complete);
+    let owner_decision_incomplete = e.is_some_and(|record| {
+        record
+            .owner_filters
+            .iter()
+            .any(|filter| filter.verdict != Verdict::Pass)
+    });
+    if current_output {
+        if !rejected.is_empty() {
+            reasons.push(hard_stop_reason(&rejected));
+        }
+        if missing_cycle_note {
+            reasons.push("run-level cycle note or owner decision missing".into());
+        }
+        if incomplete_run_level {
+            reasons.push("run-level framework answers incomplete".into());
+        }
+        if owner_decision_incomplete {
+            reasons.push("owner decision is incomplete or unfavorable".into());
+        }
+    }
     let excluded = p
         .circle_of_competence
         .iter()
@@ -365,36 +549,34 @@ fn decide(
     } else if !m.complete || price.is_none() || r.is_some_and(|x| !x.passed) || recon_pending {
         Status::DataIncomplete
     } else if !rejected.is_empty() {
-        reasons.push(format!(
-            "verified hard-stop failure: filters {}",
-            rejected
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
+        reasons.push(hard_stop_reason(&rejected));
         Status::Rejected
     } else if e.is_none_or(|x| !x.light_complete || !x.light_fresh || !x.light_pass) {
         reasons.push("current-filing light card missing, stale, or incomplete".into());
         Status::NeedsResearch
     } else if !selected.is_some_and(|c| price.is_some_and(|v| v <= c.research_price)) {
-        reasons.push("price is outside the 125% research band".into());
+        reasons.push(if current_output {
+            format!(
+                "price is outside the {} research band",
+                percentage_label(p.margin.research_band)
+            )
+        } else {
+            "price is outside the 125% research band".into()
+        });
         Status::Watchlist
     } else if e.is_none_or(|x| !x.deep_complete || !x.deep_fresh) {
         reasons.push("deep questionnaire missing or stale".into());
         Status::DeepReview
     } else if ![1, 2, 3, 5].iter().all(|f| filter_pass(e, *f, p))
         || (selected.is_some_and(|c| c.lens == "growth") && !filter_pass(e, 6, p))
-        || e.is_some_and(|x| x.owner_filters.iter().any(|f| f.verdict != Verdict::Pass))
+        || owner_decision_incomplete
     {
         reasons.push("required filters or owner decisions have not all passed".into());
         Status::DeepReview
-    } else if note.is_none_or(|value| value.trim().is_empty())
-        || e.is_some_and(|x| !x.run_note_present)
-    {
+    } else if missing_cycle_note {
         reasons.push("run-level cycle note or owner decision missing".into());
         Status::DeepReview
-    } else if !legacy && e.is_some_and(|x| !x.run_level_complete) {
+    } else if incomplete_run_level {
         reasons.push("run-level framework answers incomplete".into());
         Status::DeepReview
     } else if !selected.is_some_and(|c| c.eligible) {
@@ -420,12 +602,7 @@ fn decide(
         if selected.is_some_and(|choice| choice.lens == "growth") && !filter_pass(e, 6, p) {
             reasons.push("growth lens requires a current passing filter 6".into());
         }
-        if e.is_some_and(|record| {
-            record
-                .owner_filters
-                .iter()
-                .any(|filter| filter.verdict != Verdict::Pass)
-        }) {
+        if owner_decision_incomplete {
             reasons.push("owner decision is incomplete or unfavorable".into());
         }
     }
@@ -447,7 +624,7 @@ fn decide(
         status,
         reasons,
         price: price.map_or(
-            NumericValue::Missing("current price unavailable".into()),
+            NumericValue::Missing(price_missing_reason),
             NumericValue::Amount,
         ),
         trigger,
@@ -494,6 +671,24 @@ fn add_choice(
         });
     }
     Ok(())
+}
+
+fn hard_stop_reason(filters: &[u8]) -> String {
+    format!(
+        "verified hard-stop failure: filters {}",
+        filters
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+fn percentage_label(fraction: Decimal) -> String {
+    fraction.checked_mul(Decimal::ONE_HUNDRED).map_or_else(
+        || "invalid policy percentage".into(),
+        |value| format!("{}%", display_decimal(value)),
+    )
 }
 fn distance(price: Option<Decimal>, trigger: Decimal) -> Decimal {
     price
@@ -542,7 +737,7 @@ fn filter_pass(e: Option<&ResearchRecord>, filter: u8, _p: &Policy) -> bool {
                 .any(|f| f.filter == filter && f.verdict == Verdict::Pass && !f.verified_fail)
     })
 }
-fn coverage(c: &[CompanyResult]) -> Coverage {
+fn coverage(c: &[CompanyResult], current_output: bool) -> Coverage {
     Coverage {
         universe: c.len(),
         complete_data: c
@@ -564,9 +759,13 @@ fn coverage(c: &[CompanyResult]) -> Coverage {
         complete_deep: c
             .iter()
             .filter(|x| {
-                x.evidence
-                    .as_ref()
-                    .is_some_and(|r| r.deep_complete && r.deep_fresh)
+                x.evidence.as_ref().is_some_and(|record| {
+                    deep_coverage_complete(
+                        record,
+                        x.chosen_lens.as_deref() == Some("growth"),
+                        current_output,
+                    )
+                })
             })
             .count(),
         queue: c
@@ -580,6 +779,18 @@ fn coverage(c: &[CompanyResult]) -> Coverage {
             })
             .count(),
     }
+}
+
+fn deep_coverage_complete(
+    record: &ResearchRecord,
+    growth_selected: bool,
+    current_output: bool,
+) -> bool {
+    record.deep_complete
+        && record.deep_fresh
+        && (!current_output
+            || !growth_selected
+            || record.filters.iter().any(|filter| filter.filter == 6))
 }
 
 fn latest_ig_yield(snapshot: &Snapshot) -> NumericValue {
@@ -596,15 +807,30 @@ fn latest_ig_yield(snapshot: &Snapshot) -> NumericValue {
         )
 }
 
-fn median_earnings_yield(metrics: &[Metrics], ig_yield: &NumericValue) -> NumericValue {
+fn median_earnings_yield(
+    metrics: &[Metrics],
+    ig_yield: &NumericValue,
+    current_output: bool,
+) -> NumericValue {
+    if current_output {
+        let yields = metrics
+            .iter()
+            .filter_map(|row| row.anchors.earnings_yield.as_ref().and_then(numeric_amount));
+        return median_decimal_amounts(yields);
+    }
     let Some(ig) = numeric_amount(ig_yield) else {
         return NumericValue::Missing("investment-grade yield unavailable".into());
     };
-    let mut yields: Vec<Decimal> = metrics
+    let yields: Vec<Decimal> = metrics
         .iter()
         .filter_map(|row| numeric_amount(&row.anchors.earnings_yield_spread))
         .filter_map(|spread| spread.checked_add(ig))
         .collect();
+    median_decimal_amounts(yields.into_iter())
+}
+
+fn median_decimal_amounts(values: impl Iterator<Item = Decimal>) -> NumericValue {
+    let mut yields: Vec<Decimal> = values.collect();
     if yields.is_empty() {
         return NumericValue::Missing("no eligible earnings-yield anchors".into());
     }
@@ -625,7 +851,12 @@ fn median_earnings_yield(metrics: &[Metrics], ig_yield: &NumericValue) -> Numeri
         NumericValue::Amount,
     )
 }
-fn seeded_audit(seed: &str, c: &[CompanyResult], size: usize) -> Vec<AuditItem> {
+fn seeded_audit(
+    seed: &str,
+    c: &[CompanyResult],
+    size: usize,
+    current_output: bool,
+) -> Vec<AuditItem> {
     let rejected: Vec<_> = c.iter().filter(|x| x.status == Status::Rejected).collect();
     let candidates: Vec<_> = rejected
         .iter()
@@ -643,11 +874,7 @@ fn seeded_audit(seed: &str, c: &[CompanyResult], size: usize) -> Vec<AuditItem> 
                     r.filters
                         .iter()
                         .filter(|f| {
-                            let fresh = if f.filter <= 2 {
-                                r.light_fresh
-                            } else {
-                                r.deep_fresh
-                            };
+                            let fresh = filter_is_fresh(r, f.filter, current_output);
                             fresh && f.verified_fail && (1..=3).contains(&f.filter)
                         })
                         .map(|f| f.filter)
@@ -661,6 +888,16 @@ fn seeded_audit(seed: &str, c: &[CompanyResult], size: usize) -> Vec<AuditItem> 
             }
         })
         .collect()
+}
+
+fn filter_is_fresh(record: &ResearchRecord, filter: u8, current_output: bool) -> bool {
+    if filter <= 2 {
+        record.light_fresh
+    } else if filter == 3 && current_output {
+        record.light_fresh || record.deep_fresh
+    } else {
+        record.deep_fresh
+    }
 }
 
 fn seeded_unique_tickers(seed: &str, candidates: &[(&str, &str)], size: usize) -> Vec<String> {
@@ -716,18 +953,128 @@ mod audit_tests {
         );
     }
 }
-fn near_misses(c: &[CompanyResult], p: &Policy) -> Vec<NearMiss> {
+
+#[cfg(test)]
+mod near_miss_tests {
+    use super::{near_above_failed, near_below_failed, percentage_label};
+    use crate::numeric::NumericValue;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn current_near_anchor_interval_is_strict_and_policy_based() {
+        let target = Decimal::from(100);
+        let fraction = Decimal::new(1, 1);
+        assert!(near_above_failed(
+            &NumericValue::Amount(Decimal::from(109)),
+            target,
+            fraction,
+            true
+        ));
+        assert!(!near_above_failed(
+            &NumericValue::Amount(Decimal::from(110)),
+            target,
+            fraction,
+            true
+        ));
+        assert!(near_above_failed(
+            &NumericValue::Amount(Decimal::from(110)),
+            target,
+            fraction,
+            false
+        ));
+        assert!(!near_below_failed(
+            &NumericValue::Amount(Decimal::from(90)),
+            target,
+            fraction,
+            true
+        ));
+        assert_eq!(percentage_label(Decimal::new(15, 1)), "150.0%");
+    }
+}
+
+#[cfg(test)]
+mod market_median_tests {
+    use super::median_decimal_amounts;
+    use crate::numeric::NumericValue;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn current_market_earnings_median_keeps_negative_and_zero_members() {
+        let values = [Decimal::new(-10, 2), Decimal::ZERO, Decimal::new(5, 2)];
+        assert_eq!(
+            median_decimal_amounts(values.into_iter()),
+            NumericValue::Amount(Decimal::ZERO)
+        );
+    }
+
+    #[test]
+    fn even_market_earnings_median_uses_the_middle_pair() {
+        let values = [Decimal::new(-10, 2), Decimal::new(5, 2)];
+        assert_eq!(
+            median_decimal_amounts(values.into_iter()),
+            NumericValue::Amount(Decimal::new(-25, 3))
+        );
+    }
+}
+
+#[cfg(test)]
+mod deep_coverage_tests {
+    use super::{ResearchRecord, deep_coverage_complete};
+    use crate::decision::VerifiedFilter;
+    use crate::research::Verdict;
+
+    fn record(filters: Vec<VerifiedFilter>) -> ResearchRecord {
+        ResearchRecord {
+            filing_hash: "f".repeat(64),
+            light_complete: true,
+            light_fresh: true,
+            light_pass: true,
+            certainty_tier: Some("A".into()),
+            filters,
+            answers: Vec::new(),
+            deep_complete: true,
+            deep_fresh: true,
+            owner_filters: Vec::new(),
+            run_level_complete: true,
+            run_note_present: true,
+            answer_fingerprint: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn growth_coverage_requires_a_filter_six_submission_but_not_a_pass() {
+        let without_growth = record(Vec::new());
+        assert!(!deep_coverage_complete(&without_growth, true, true));
+        assert!(deep_coverage_complete(&without_growth, true, false));
+
+        let submitted_unknown = record(vec![VerifiedFilter {
+            filter: 6,
+            verdict: Verdict::Unknown,
+            verified_fail: false,
+        }]);
+        assert!(deep_coverage_complete(&submitted_unknown, true, true));
+    }
+}
+
+fn near_misses(c: &[CompanyResult], p: &Policy, current_output: bool) -> Vec<NearMiss> {
     let mut out = Vec::new();
     for x in c {
         let mut why = Vec::new();
         if x.status == Status::Watchlist && price_inside_research(x) {
             why.push("watchlist inside research band".into());
         }
-        if x.status == Status::Rejected && hard_fail_count(x) == 1 {
+        if x.status == Status::Rejected && hard_fail_count(x, current_output) == 1 {
             why.push("rejected on exactly one filter".into());
         }
-        if anchor_near_miss(&x.metrics.anchors, p) {
-            why.push("anchor within 10% of its threshold".into());
+        if anchor_near_miss(&x.metrics.anchors, p, current_output) {
+            why.push(if current_output {
+                format!(
+                    "anchor within {} of its threshold",
+                    percentage_label(p.research.near_anchor_fraction)
+                )
+            } else {
+                "anchor within 10% of its threshold".into()
+            });
         }
         if !why.is_empty() {
             out.push(NearMiss {
@@ -738,16 +1085,12 @@ fn near_misses(c: &[CompanyResult], p: &Policy) -> Vec<NearMiss> {
     }
     out
 }
-fn hard_fail_count(c: &CompanyResult) -> usize {
+fn hard_fail_count(c: &CompanyResult, current_output: bool) -> usize {
     c.evidence.as_ref().map_or(0, |r| {
         r.filters
             .iter()
             .filter(|f| {
-                let fresh = if f.filter <= 2 {
-                    r.light_fresh
-                } else {
-                    r.deep_fresh
-                };
+                let fresh = filter_is_fresh(r, f.filter, current_output);
                 fresh && f.verified_fail && (1..=3).contains(&f.filter)
             })
             .map(|f| f.filter)
@@ -755,26 +1098,45 @@ fn hard_fail_count(c: &CompanyResult) -> usize {
             .len()
     })
 }
-fn anchor_near_miss(a: &crate::numeric::Anchors, p: &Policy) -> bool {
+fn anchor_near_miss(a: &crate::numeric::Anchors, p: &Policy, current_output: bool) -> bool {
     near_above_failed(
         &a.cycle_average_pe,
         p.valuation.pe_anchor,
         p.research.near_anchor_fraction,
+        current_output,
     ) || near_above_failed(
         &a.pe_times_book,
         p.valuation.pe_book_anchor,
         p.research.near_anchor_fraction,
+        current_output,
     ) || near_below_failed(
         &a.earnings_yield_spread,
         p.valuation.required_ig_spread,
         p.research.near_anchor_fraction,
+        current_output,
     )
 }
-fn near_above_failed(v: &NumericValue, target: Decimal, fraction: Decimal) -> bool {
-    matches!(v,NumericValue::Amount(n) if *n>target&&*n<=target.checked_mul(Decimal::ONE.checked_add(fraction).unwrap_or(Decimal::MAX)).unwrap_or(Decimal::MAX))
+fn near_above_failed(
+    v: &NumericValue,
+    target: Decimal,
+    fraction: Decimal,
+    current_output: bool,
+) -> bool {
+    let boundary = target
+        .checked_mul(Decimal::ONE.checked_add(fraction).unwrap_or(Decimal::MAX))
+        .unwrap_or(Decimal::MAX);
+    matches!(v, NumericValue::Amount(n) if *n > target && if current_output { *n < boundary } else { *n <= boundary })
 }
-fn near_below_failed(v: &NumericValue, target: Decimal, fraction: Decimal) -> bool {
-    matches!(v,NumericValue::Amount(n) if *n<target&&*n>=target.checked_mul(Decimal::ONE.checked_sub(fraction).unwrap_or(Decimal::ZERO)).unwrap_or(Decimal::ZERO))
+fn near_below_failed(
+    v: &NumericValue,
+    target: Decimal,
+    fraction: Decimal,
+    current_output: bool,
+) -> bool {
+    let boundary = target
+        .checked_mul(Decimal::ONE.checked_sub(fraction).unwrap_or(Decimal::ZERO))
+        .unwrap_or(Decimal::ZERO);
+    matches!(v, NumericValue::Amount(n) if *n < target && if current_output { *n > boundary } else { *n >= boundary })
 }
 fn numeric_amount(v: &NumericValue) -> Option<Decimal> {
     match v {
@@ -1016,8 +1378,14 @@ pub fn summary(run: &RunResult) -> Result<String> {
             .then(a.ticker.cmp(&b.ticker))
     });
     for x in ranked.iter().take(20) {
+        let lens_label = x.chosen_lens.as_deref().unwrap_or("none");
+        let sector_label = if x.metrics.simple_sector_value {
+            " (simple sector value)"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  {} | {} | price {} trigger {} {} | distance {}",
+            "  {} | {} | price {} trigger {} {} | lens {}{} | distance {}",
             x.ticker,
             status_name(&x.status),
             display(&x.price),
@@ -1027,6 +1395,8 @@ pub fn summary(run: &RunResult) -> Result<String> {
             } else {
                 "(confirmed)"
             },
+            lens_label,
+            sector_label,
             distance_display(&x.distance_to_trigger)
         ));
     }

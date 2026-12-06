@@ -14,8 +14,11 @@ pub struct Coverage {
     pub universe_members: usize,
     pub issuers: usize,
     pub members_with_price: usize,
-    pub members_with_at_least_seven_annuals: usize,
-    pub members_with_at_least_ten_annuals: usize,
+    pub members_with_at_least_seven_period_records: usize,
+    pub members_with_at_least_ten_period_records: usize,
+    pub financial_basis: Option<crate::model::FinancialBasis>,
+    pub sponsor_position_count: Option<usize>,
+    pub non_equity_sponsor_positions: usize,
     pub named_gaps: usize,
     pub failed_fetches: usize,
     pub complete_data_members: usize,
@@ -37,7 +40,7 @@ pub fn coverage(snapshot: &Snapshot) -> Coverage {
             .filter(|security| {
                 issuers
                     .get(security.issuer_id.as_str())
-                    .is_some_and(|issuer| issuer.annuals.len() >= years)
+                    .is_some_and(|issuer| annual_count(snapshot, issuer) >= years)
             })
             .count()
     };
@@ -49,8 +52,11 @@ pub fn coverage(snapshot: &Snapshot) -> Coverage {
             .iter()
             .filter(|security| security.price.amount().is_some())
             .count(),
-        members_with_at_least_seven_annuals: history(7),
-        members_with_at_least_ten_annuals: history(10),
+        members_with_at_least_seven_period_records: history(7),
+        members_with_at_least_ten_period_records: history(10),
+        financial_basis: snapshot.financial_basis.clone(),
+        sponsor_position_count: snapshot.universe.sponsor_position_count,
+        non_equity_sponsor_positions: snapshot.universe.non_equity_positions.len(),
         named_gaps: snapshot.gaps.len(),
         failed_fetches: snapshot
             .attempts
@@ -90,13 +96,30 @@ pub fn summary(snapshot_id: &str, snapshot: &Snapshot) -> Result<String> {
             safe_text(&snapshot.universe.cross_check, 120)
         ),
     )?;
+    if let Some(basis) = &snapshot.financial_basis {
+        let label = match basis {
+            crate::model::FinancialBasis::SecCompanyFacts => {
+                "SEC Company Facts; independent feed comparison remains separate"
+            }
+        };
+        push(&mut out, format_args!("Financial basis: {label}"))?;
+    }
+    if let Some(position_count) = snapshot.universe.sponsor_position_count {
+        push(
+            &mut out,
+            format_args!(
+                "Dated sponsor rows: {position_count} | cash/contra rows retained: {}",
+                snapshot.universe.non_equity_positions.len()
+            ),
+        )?;
+    }
     push(
         &mut out,
         format_args!(
-            "Prices present: {} | >=7 annuals: {} | >=10 annuals: {}",
+            "Prices present: {} | >=7 fiscal-period records: {} | >=10 fiscal-period records: {}",
             coverage.members_with_price,
-            coverage.members_with_at_least_seven_annuals,
-            coverage.members_with_at_least_ten_annuals
+            coverage.members_with_at_least_seven_period_records,
+            coverage.members_with_at_least_ten_period_records
         ),
     )?;
     push(
@@ -190,10 +213,30 @@ pub fn explain(snapshot_id: &str, snapshot: &Snapshot, ticker: &str) -> Result<S
         &mut out,
         format_args!(
             "Annual observations: {} | split events: {}",
-            issuer.annuals.len(),
+            annual_count(snapshot, issuer),
             security.splits.len()
         ),
     )?;
+    if let Some(coverage) = &security.split_history_coverage {
+        let state = if coverage.complete {
+            "complete"
+        } else {
+            "unverified"
+        };
+        push(
+            &mut out,
+            format_args!(
+                "Split-history coverage: {state} through {}",
+                coverage.through_date
+            ),
+        )?;
+        if let Some(limitation) = &coverage.limitation {
+            push(
+                &mut out,
+                format_args!("Split-history limitation: {limitation}"),
+            )?;
+        }
+    }
     push(
         &mut out,
         format_args!(
@@ -204,7 +247,32 @@ pub fn explain(snapshot_id: &str, snapshot: &Snapshot, ticker: &str) -> Result<S
                 .map_or("unverified", |value| value)
         ),
     )?;
-    if let Some(annual) = issuer
+    if snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts) {
+        if let Some(annual) = issuer
+            .sec_annuals
+            .iter()
+            .max_by_key(|annual| &annual.period_end)
+        {
+            push(
+                &mut out,
+                format_args!(
+                    "Latest SEC fiscal period: {} ({}) | filing {} {}",
+                    annual.period_end, annual.currency, annual.accession, annual.form
+                ),
+            )?;
+            for (field, fact) in annual.fields.iter().take(16) {
+                let shown = fact.amount.map_or_else(
+                    || {
+                        fact.reason
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", fact.state))
+                    },
+                    |value| format!("{value} {}", fact.unit),
+                );
+                push(&mut out, format_args!("  {field}: {shown}"))?;
+            }
+        }
+    } else if let Some(annual) = issuer
         .annuals
         .iter()
         .max_by_key(|annual| &annual.period_end)
@@ -289,7 +357,8 @@ pub fn explanation_json(snapshot_id: &str, snapshot: &Snapshot, ticker: &str) ->
         .collect();
     Ok(serde_json::to_vec_pretty(&serde_json::json!({
         "engine_version": ENGINE_VERSION, "snapshot_id": snapshot_id, "as_of": snapshot.as_of,
-        "mode": snapshot.mode, "security": security, "issuer": issuer, "gaps": gaps,
+        "mode": snapshot.mode, "financial_basis": snapshot.financial_basis,
+        "security": security, "issuer": issuer, "gaps": gaps,
         "scope": "snapshot evidence only; no investment status"
     }))?)
 }
@@ -304,7 +373,7 @@ pub fn csv_bytes(snapshot: &Snapshot) -> Result<Vec<u8>> {
         "price_state",
         "price",
         "price_date",
-        "annual_count",
+        "fiscal_period_record_count",
         "scope",
     ])?;
     let issuers: BTreeMap<_, _> = snapshot
@@ -320,7 +389,7 @@ pub fn csv_bytes(snapshot: &Snapshot) -> Result<Vec<u8>> {
         };
         let years = issuers
             .get(security.issuer_id.as_str())
-            .map_or(0, |issuer| issuer.annuals.len())
+            .map_or(0, |issuer| annual_count(snapshot, issuer))
             .to_string();
         writer.write_record([
             security.ticker.as_str(),
@@ -356,6 +425,18 @@ fn mode_name(mode: &SnapshotMode) -> &'static str {
     match mode {
         SnapshotMode::Fixture => "SYNTHETIC FIXTURE",
         SnapshotMode::Live => "LIVE SOURCE CAPTURE",
+    }
+}
+
+fn annual_count(snapshot: &Snapshot, issuer: &crate::model::Issuer) -> usize {
+    if snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts) {
+        issuer
+            .sec_annuals
+            .iter()
+            .filter(|annual| annual.fiscal_year.is_some())
+            .count()
+    } else {
+        issuer.annuals.len()
     }
 }
 

@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use rust_decimal::Decimal;
 
 use crate::error::{Error, Result};
-use crate::model::{Dataset, Issuer, MacroSeries};
+use crate::model::{Dataset, Issuer, MacroSeries, RawPayload};
 use crate::policy::Policy;
 
 use super::collect::Collector;
+use super::companyfacts;
 use super::entities::{Entities, SecurityWork};
 use super::parse::add_gap;
 use super::transport::{Provider, Request, Service};
@@ -28,7 +29,7 @@ pub(super) fn entities(
             provider,
             collector,
         )?;
-        sec_sources(
+        let _ = sec_sources(
             &mut work.issuer,
             options,
             policy.quality.restatement_years,
@@ -38,6 +39,121 @@ pub(super) fn entities(
     }
     for work in &mut entities.securities {
         security(work, options, provider, collector)?;
+    }
+    Ok(())
+}
+
+/// Free route: capture SEC filing indexes first, then map the exact Company
+/// Facts response against indexed annual accessions. SEC-derived values stay in
+/// their own model field and are never used as an independent reconciliation.
+pub(super) fn free_entities(
+    options: &RefreshOptions,
+    policy: &Policy,
+    provider: &mut Provider,
+    collector: &mut Collector,
+    entities: &mut Entities,
+) -> Result<()> {
+    let annual_filing_years = u32::try_from(policy.data.target_annual_years)
+        .map_err(|_| Error::Limit("annual filing history range".into()))?
+        .saturating_add(2)
+        .max(policy.quality.restatement_years);
+    for work in entities.issuers.values_mut() {
+        let facts_payload = sec_sources(
+            &mut work.issuer,
+            options,
+            annual_filing_years,
+            provider,
+            collector,
+        )?;
+        if let Some(payload) = facts_payload {
+            let cik = work
+                .issuer
+                .cik
+                .as_deref()
+                .ok_or_else(|| Error::Integrity("facts payload without issuer CIK".into()))?;
+            let result = companyfacts::map_companyfacts_annual(
+                &payload,
+                cik,
+                &work.issuer.filings,
+                &options.as_of,
+            );
+            match result {
+                Ok(mapped) => {
+                    work.issuer.sec_annuals = mapped.sec_annuals;
+                    for mapping_gap in mapped.gaps {
+                        let detail = format!(
+                            "{} field {}: {}",
+                            mapping_gap.period_end, mapping_gap.field, mapping_gap.reason,
+                        );
+                        add_gap(
+                            &mut collector.gaps,
+                            Some(&work.issuer.id),
+                            Dataset::SecCompanyFacts,
+                            &mapping_gap.code,
+                            detail,
+                        )?;
+                    }
+                    add_gap(
+                        &mut collector.gaps,
+                        Some(&work.issuer.id),
+                        Dataset::SecCompanyFacts,
+                        "sec_financials_not_independently_reconciled",
+                        "SEC-derived annual facts are the sole financial source in free mode; comparison against the same SEC payload is not an independent check",
+                    )?;
+                    let usable_years = work
+                        .issuer
+                        .sec_annuals
+                        .iter()
+                        .filter(|record| {
+                            record.as_annual_record().is_some_and(|annual| {
+                                ["revenue", "operatingIncome", "netIncome"]
+                                    .iter()
+                                    .all(|field| {
+                                        annual
+                                            .fields
+                                            .get(*field)
+                                            .and_then(crate::model::Observation::amount)
+                                            .is_some()
+                                    })
+                            })
+                        })
+                        .count();
+                    if usable_years < policy.data.minimum_annual_years {
+                        add_gap(
+                            &mut collector.gaps,
+                            Some(&work.issuer.id),
+                            Dataset::SecCompanyFacts,
+                            "sec_insufficient_annual_history",
+                            format!(
+                                "{usable_years} SEC annual periods have revenue, operating income and net income; minimum {} required",
+                                policy.data.minimum_annual_years
+                            ),
+                        )?;
+                    } else if usable_years < policy.data.target_annual_years {
+                        add_gap(
+                            &mut collector.gaps,
+                            Some(&work.issuer.id),
+                            Dataset::SecCompanyFacts,
+                            "sec_partial_annual_history",
+                            format!(
+                                "{usable_years} SEC annual periods have the required income fields; target {} not met",
+                                policy.data.target_annual_years
+                            ),
+                        )?;
+                    }
+                }
+                Err(error) => {
+                    let request = Request {
+                        dataset: Dataset::SecCompanyFacts,
+                        subject: Some(work.issuer.id.clone()),
+                        service: Service::Sec,
+                        endpoint: format!("api/xbrl/companyfacts/CIK{cik}.json"),
+                        query: Vec::new(),
+                    };
+                    collector.parse_gap(&request, &error)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -304,7 +420,7 @@ fn sec_sources(
     history_years: u32,
     provider: &mut Provider,
     collector: &mut Collector,
-) -> Result<()> {
+) -> Result<Option<RawPayload>> {
     let Some(cik) = &issuer.cik else {
         for dataset in [
             Dataset::SecSubmissions,
@@ -335,7 +451,7 @@ fn sec_sources(
             "sec_filing_history_incomplete",
             "verified CIK is required to establish the five-year filing history; stored answers cannot be assumed current",
         )?;
-        return Ok(());
+        return Ok(None);
     };
     let history_days = i64::from(history_years)
         .checked_mul(366)
@@ -355,12 +471,17 @@ fn sec_sources(
         endpoint: format!("api/xbrl/companyfacts/CIK{cik}.json"),
         query: Vec::new(),
     };
-    if let Some(index) = collector.fetch(provider, &facts_request)? {
-        let parsed = sec::validate_companyfacts(collector.payload(index)?, cik);
+    let facts_index = collector.fetch(provider, &facts_request)?;
+    let facts_payload = if let Some(index) = facts_index {
+        let payload = collector.payload(index)?.clone();
+        let parsed = sec::validate_companyfacts(&payload, cik);
         if let Err(error) = parsed {
             collector.parse_gap(&facts_request, &error)?;
         }
-    }
+        Some(payload)
+    } else {
+        None
+    };
     let mut documents = match collector.fetch(provider, &request)? {
         Some(index) => {
             let parsed = sec::index(
@@ -404,6 +525,7 @@ fn sec_sources(
                 None => filing_history_complete = false,
             }
         }
+        filing_history_complete &= documents.history_complete;
         if let Some(detail) = &documents.annual_selection_issue {
             add_gap(
                 &mut collector.gaps,
@@ -477,7 +599,7 @@ fn sec_sources(
     if let Some(documents) = documents {
         issuer.filings = documents.filings;
     }
-    Ok(())
+    Ok(facts_payload)
 }
 
 fn sec_document(
@@ -578,4 +700,146 @@ fn offset_date(as_of: &str, days: i64) -> Result<String> {
     start
         .format(&format)
         .map_err(|_| Error::Invalid("source date formatting".into()))
+}
+
+#[cfg(test)]
+mod staged_sec_tests {
+    use std::{fs, path::Path};
+
+    use serde_json::json;
+
+    use crate::{model::Issuer, policy, store::Store};
+
+    use super::*;
+    use crate::sources::{SecTextMode, collect::Collector, transport::Provider};
+
+    #[test]
+    fn companyfacts_payload_survives_later_staged_submission_shard_fetch() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let fixture_root = temporary.path().join("fixture");
+        fs::create_dir_all(&fixture_root)?;
+        let cik = "0000320193";
+        let facts = br#"{"cik":320193,"facts":{}}"#;
+        let submissions = json!({
+            "cik": 320193,
+            "filings": {
+                "recent": {
+                    "form": [],
+                    "accessionNumber": [],
+                    "filingDate": [],
+                    "primaryDocument": []
+                },
+                "files": [{
+                    "name": "CIK0000320193-submissions-001.json",
+                    "filingFrom": "2010-01-01",
+                    "filingTo": "2026-12-02"
+                }]
+            }
+        });
+        let history = json!({
+            "cik": 320193,
+            "filings": {
+                "recent": {
+                    "form": [],
+                    "accessionNumber": [],
+                    "filingDate": [],
+                    "primaryDocument": []
+                }
+            }
+        });
+        fs::write(fixture_root.join("companyfacts.json"), facts)?;
+        fs::write(
+            fixture_root.join("submissions.json"),
+            serde_json::to_vec(&submissions)?,
+        )?;
+        fs::write(
+            fixture_root.join("history.json"),
+            serde_json::to_vec(&history)?,
+        )?;
+        let manifest = json!({
+            "synthetic": true,
+            "description": "synthetic staged SEC Company Facts payload lifetime regression",
+            "payloads": [
+                {
+                    "source": "sec",
+                    "dataset": "sec_company_facts",
+                    "subject": format!("cik:{cik}"),
+                    "path": "companyfacts.json",
+                    "retrieved_at": "2026-12-03T00:00:00Z",
+                    "status": 200,
+                    "endpoint": format!("api/xbrl/companyfacts/CIK{cik}.json")
+                },
+                {
+                    "source": "sec",
+                    "dataset": "sec_submissions",
+                    "subject": format!("cik:{cik}"),
+                    "path": "submissions.json",
+                    "retrieved_at": "2026-12-03T00:00:01Z",
+                    "status": 200,
+                    "endpoint": format!("submissions/CIK{cik}.json")
+                },
+                {
+                    "source": "sec",
+                    "dataset": "sec_submission_history",
+                    "subject": format!("cik:{cik}"),
+                    "path": "history.json",
+                    "retrieved_at": "2026-12-03T00:00:02Z",
+                    "status": 200,
+                    "endpoint": format!("submissions/CIK{cik}-submissions-001.json")
+                }
+            ]
+        });
+        fs::write(
+            fixture_root.join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+
+        let policy_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("policy.toml");
+        let (policy, _) = policy::load(&policy_path)?;
+        let options = RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(fixture_root.clone()),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        };
+        let store = Store::open(&temporary.path().join("store"))?;
+        let mut stage = store.begin_stage()?;
+        let mut collector = Collector::new(policy.data.max_attempts, Some(&mut stage));
+        let mut provider = Provider::fixture(&fixture_root)?;
+        let mut issuer = Issuer {
+            id: format!("cik:{cik}"),
+            cik: Some(cik.into()),
+            cik_provenance: None,
+            name: "Apple Inc.".into(),
+            sector: None,
+            industry: None,
+            annuals: Vec::new(),
+            sec_annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let facts_payload = sec_sources(&mut issuer, &options, 12, &mut provider, &mut collector)?
+            .ok_or_else(|| {
+                Error::Source("fixture Company Facts payload was not captured".into())
+            })?;
+
+        assert_eq!(facts_payload.reference.hash, crate::model::sha256(facts));
+        assert_eq!(facts_payload.reference.dataset, Dataset::SecCompanyFacts);
+        assert_eq!(facts_payload.bytes, facts);
+        assert_eq!(collector.references.len(), 3);
+        assert_eq!(
+            collector.references[2].dataset,
+            Dataset::SecSubmissionHistory
+        );
+        assert!(collector.payload(0).is_err());
+        assert_eq!(stage.payload_refs()?.len(), 3);
+        assert!(
+            stage
+                .payload_refs()?
+                .iter()
+                .any(|reference| reference.hash == facts_payload.reference.hash)
+        );
+        Ok(())
+    }
 }

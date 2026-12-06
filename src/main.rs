@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
+// Clap emits a large stack-frame `Subcommand` adapter for this complete CLI.
+#![allow(clippy::large_unopt_stack_frames)]
 
 use std::{
     fs::OpenOptions,
@@ -14,7 +16,7 @@ mod workflow;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use screener::{
     error::{Error, Result},
-    model::{self, AttemptState, Dataset, FetchAttempt, RawPayload},
+    model::{self, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, RawPayload},
     policy, report,
     sources::{self, RefreshOptions, SecTextMode},
     store::Store,
@@ -54,6 +56,17 @@ enum Command {
         /// Dated share class and split basis metadata for affected issuers.
         #[arg(long)]
         share_basis: Option<PathBuf>,
+        /// Acquire SEC Company Facts and the dated sponsor roster without FMP.
+        #[arg(long, conflicts_with_all = ["fixture", "reported_facts", "share_basis"])]
+        free_sec: bool,
+    },
+    /// Build a source-separated SEC annual-facts snapshot from an already captured snapshot.
+    /// Reuses the parent's content-addressed raw payloads and performs no network access.
+    DeriveSec {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        captured_at: String,
     },
     /// Show universe, financial data and questionnaire coverage.
     Coverage {
@@ -300,6 +313,7 @@ fn execute(cli: Cli) -> Result<()> {
             index_only,
             reported_facts,
             share_basis,
+            free_sec,
         } => {
             let captured_at = acquisition_time(captured_at)?;
             let options = RefreshOptions {
@@ -319,10 +333,150 @@ fn execute(cli: Cli) -> Result<()> {
                 &options,
                 &reported_facts,
                 share_basis.as_deref(),
+                free_sec,
             )
         }
+        Command::DeriveSec {
+            snapshot,
+            captured_at,
+        } => derive_sec_snapshot(&cli.store, &snapshot, &captured_at),
         other => read_command(&cli.store, other),
     }
+}
+
+fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Result<()> {
+    model::validate_timestamp(captured_at)?;
+    let mut store = Store::open(root)?;
+    let mut snapshot = store.verify_manifest(parent_id)?;
+    if snapshot.financial_basis.is_some() {
+        return Err(Error::Invalid(
+            "source snapshot already declares a financial basis".into(),
+        ));
+    }
+    let parent_time = parse_rfc3339(&snapshot.captured_at)?;
+    let derived_time = parse_rfc3339(captured_at)?;
+    let latest_input_time = snapshot
+        .payloads
+        .iter()
+        .map(|payload| parse_rfc3339(&payload.retrieved_at))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max();
+    if derived_time < parent_time || latest_input_time.is_some_and(|time| derived_time < time) {
+        return Err(Error::Invalid(
+            "derived snapshot capture time cannot precede its parent inputs".into(),
+        ));
+    }
+    snapshot.financial_basis = Some(model::FinancialBasis::SecCompanyFacts);
+    snapshot.captured_at = captured_at.into();
+    let payloads = snapshot.payloads.clone();
+    let mut mapping_gaps = Vec::new();
+    for issuer in &mut snapshot.issuers {
+        issuer.sec_annuals.clear();
+        if issuer.annuals.is_empty() {
+            mapping_gaps.push(Gap {
+                subject: Some(issuer.id.clone()),
+                dataset: Dataset::Income,
+                code: "independent_feed_not_captured".into(),
+                detail: "SEC-derived values are not an independent feed-vs-SEC reconciliation"
+                    .into(),
+            });
+        }
+        let Some(cik) = issuer.cik.as_deref() else {
+            mapping_gaps.push(Gap {
+                subject: Some(issuer.id.clone()),
+                dataset: Dataset::SecCompanyFacts,
+                code: "sec_identity_missing".into(),
+                detail: "verified CIK required to map SEC Company Facts".into(),
+            });
+            continue;
+        };
+        let candidates: Vec<_> = payloads
+            .iter()
+            .filter(|payload| {
+                payload.dataset == Dataset::SecCompanyFacts
+                    && payload.subject.as_deref() == Some(issuer.id.as_str())
+            })
+            .collect();
+        if candidates.len() != 1 {
+            mapping_gaps.push(Gap {
+                subject: Some(issuer.id.clone()),
+                dataset: Dataset::SecCompanyFacts,
+                code: "sec_companyfacts_payload_ambiguous_or_missing".into(),
+                detail: format!(
+                    "expected exactly one captured Company Facts payload, found {}",
+                    candidates.len()
+                ),
+            });
+            continue;
+        }
+        let reference = candidates
+            .first()
+            .ok_or_else(|| Error::Integrity("Company Facts candidate disappeared".into()))?;
+        let bytes = store.payload_bytes(&reference.hash)?;
+        let payload = RawPayload::new(
+            &reference.source,
+            Dataset::SecCompanyFacts,
+            reference.subject.clone(),
+            &reference.retrieved_at,
+            bytes,
+        )?;
+        if payload.reference.hash != reference.hash {
+            return Err(Error::Integrity(
+                "re-read Company Facts payload changed hash".into(),
+            ));
+        }
+        let mapped =
+            match sources::map_companyfacts_annual(&payload, cik, &issuer.filings, &snapshot.as_of)
+            {
+                Ok(mapped) => mapped,
+                Err(Error::Integrity(reason)) => return Err(Error::Integrity(reason)),
+                Err(
+                    error @ (Error::Limit(_)
+                    | Error::Invalid(_)
+                    | Error::Source(_)
+                    | Error::Json(_)),
+                ) => {
+                    let detail = error
+                        .to_string()
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(500)
+                        .collect::<String>();
+                    mapping_gaps.push(Gap {
+                        subject: Some(issuer.id.clone()),
+                        dataset: Dataset::SecCompanyFacts,
+                        code: "sec_companyfacts_mapping_rejected".into(),
+                        detail,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+        issuer.sec_annuals = mapped.sec_annuals;
+        mapping_gaps.extend(mapped.gaps.into_iter().map(|gap| Gap {
+            subject: Some(issuer.id.clone()),
+            dataset: Dataset::SecCompanyFacts,
+            code: gap.code,
+            detail: format!("{} {}: {}", gap.period_end, gap.field, gap.reason),
+        }));
+    }
+    snapshot.gaps.extend(mapping_gaps);
+    snapshot.gaps.sort();
+    snapshot.gaps.dedup();
+    let id = store.publish_derived_from(parent_id, snapshot)?;
+    let indexed = store.sec_financial_fact_count(&id)?;
+    let observations = store.security_observation_count(&id)?;
+    let splits = store.security_split_count(&id)?;
+    let gaps = store.snapshot_gap_count(&id)?;
+    emit(&format!(
+        "SEC-derived snapshot {id} | parent {parent_id} | SEC per-security period/field rows {indexed} | security rows {observations} | split events {splits} | indexed gaps {gaps}\n"
+    ))
+}
+
+fn parse_rfc3339(value: &str) -> Result<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_err(|error| Error::Invalid(format!("invalid RFC 3339 timestamp: {error}")))
 }
 
 fn read_command(root: &Path, command: Command) -> Result<()> {
@@ -407,9 +561,15 @@ fn refresh(
     options: &RefreshOptions,
     supplements: &[PathBuf],
     share_basis: Option<&Path>,
+    free_sec: bool,
 ) -> Result<()> {
     model::validate_date(&options.as_of)?;
     model::validate_timestamp(&options.captured_at)?;
+    if free_sec && (!supplements.is_empty() || share_basis.is_some() || options.fixture.is_some()) {
+        return Err(Error::Invalid(
+            "--free-sec does not accept fixture, reported-facts, or share-basis inputs".into(),
+        ));
+    }
     let (policy, bytes) = policy::load(policy_path)?;
     if supplements.len() > model::MAX_ISSUERS {
         return Err(Error::Limit("too many reported fact files".into()));
@@ -425,10 +585,46 @@ fn refresh(
     let attempt = policy_attempt(&hash);
     let mut store = Store::open(root)?;
     let mut stage = store.begin_stage()?;
-    match sources::refresh_into_with_share_basis(options, &policy, &hash, &mut stage, share_basis) {
+    let acquired = if free_sec {
+        sources::free::refresh_free_sec_into(options, &policy, &hash, &mut stage)
+    } else {
+        sources::refresh_into_with_share_basis(options, &policy, &hash, &mut stage, share_basis)
+    };
+    match acquired {
         Ok(mut snapshot) => {
             for file in supplements {
-                supplement::apply(file, &mut snapshot, &mut stage)?;
+                if let Err(error) = supplement::apply(file, &mut snapshot, &mut stage) {
+                    let reason = format!("reported facts input rejected: {error}");
+                    snapshot.attempts.push(FetchAttempt {
+                        source: "local:reported-facts".into(),
+                        dataset: Dataset::Income,
+                        subject: None,
+                        state: AttemptState::Failed,
+                        payload_hash: None,
+                        detail: reason.clone(),
+                    });
+                    snapshot.gaps.push(Gap {
+                        subject: None,
+                        dataset: Dataset::Income,
+                        code: "reported_facts_rejected".into(),
+                        detail: reason.clone(),
+                    });
+                    stage.put_payload(&raw)?;
+                    snapshot.attempts.push(attempt);
+                    let evidence = FailedRefresh {
+                        as_of: options.as_of.clone(),
+                        captured_at: options.captured_at.clone(),
+                        policy_hash: hash.clone(),
+                        reason: reason.clone(),
+                        payloads: Vec::new(),
+                        attempts: snapshot.attempts,
+                        gaps: snapshot.gaps,
+                    };
+                    let id = store.record_staged_failure(evidence, &stage)?;
+                    return Err(Error::Source(format!(
+                        "{reason}; failed-refresh evidence archived as {id}; no snapshot published"
+                    )));
+                }
             }
             snapshot.payloads.push(stage.put_payload(&raw)?);
             snapshot.attempts.push(attempt);

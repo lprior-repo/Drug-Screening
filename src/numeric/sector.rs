@@ -20,6 +20,27 @@ pub(super) fn calculate(
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(NumericValue, bool)> {
+    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, false)
+}
+
+pub(super) fn calculate_current(
+    issuer: &Issuer,
+    latest: Option<&AnnualRecord>,
+    security: &Security,
+    snapshot: &Snapshot,
+    policy: &Policy,
+) -> Result<(NumericValue, bool)> {
+    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, true)
+}
+
+fn calculate_with_real_ffo(
+    issuer: &Issuer,
+    latest: Option<&AnnualRecord>,
+    security: &Security,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    real_ffo: bool,
+) -> Result<(NumericValue, bool)> {
     let Some(group) = policy.sector_group(&issuer.id, issuer.industry.as_deref()) else {
         return Ok((
             NumericValue::NotApplicable("standard operating lenses apply".into()),
@@ -54,7 +75,7 @@ pub(super) fn calculate(
     match group {
         "bank" => bank_value(issuer, latest, security, snapshot, policy),
         "insurer" => insurer_value(issuer, latest, security, snapshot, policy),
-        "equity_reit" => reit_value(issuer, latest, security, snapshot, policy),
+        "equity_reit" => reit_value(issuer, latest, security, snapshot, policy, real_ffo),
         "classification_required" => Ok((
             NumericValue::Missing("industry requires an explicit sector valuation group".into()),
             true,
@@ -167,7 +188,13 @@ fn sector_value(
             true,
         ));
     }
-    let Some(shares) = super::adjusted_shares(latest, security, &snapshot.as_of)? else {
+    let Some(shares) = super::adjusted_shares(
+        latest,
+        security,
+        &snapshot.as_of,
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
+    )?
+    else {
         return Ok((
             NumericValue::Missing("positive diluted shares unavailable".into()),
             true,
@@ -192,11 +219,15 @@ fn reit_value(
     security: &Security,
     snapshot: &Snapshot,
     policy: &Policy,
+    real_ffo: bool,
 ) -> Result<(NumericValue, bool)> {
     let normalized_ffo = mean_ffo(
         issuer,
         policy.data.minimum_annual_years,
         policy.data.target_annual_years,
+        snapshot,
+        policy,
+        real_ffo,
     )?;
     let Some(normalized_ffo) = normalized_ffo else {
         return Ok((
@@ -210,7 +241,13 @@ fn reit_value(
             true,
         ));
     }
-    let Some(shares) = super::adjusted_shares(latest, security, &snapshot.as_of)? else {
+    let Some(shares) = super::adjusted_shares(
+        latest,
+        security,
+        &snapshot.as_of,
+        snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
+    )?
+    else {
         return Ok((
             NumericValue::Missing("positive diluted shares unavailable".into()),
             true,
@@ -287,30 +324,66 @@ fn tangible_book(annual: &AnnualRecord) -> Result<Option<Decimal>> {
     )?))
 }
 
-fn mean_ffo(issuer: &Issuer, minimum_years: usize, target_years: usize) -> Result<Option<Decimal>> {
+fn mean_ffo(
+    issuer: &Issuer,
+    minimum_years: usize,
+    target_years: usize,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    real_ffo: bool,
+) -> Result<Option<Decimal>> {
     let mut values = Vec::new();
     values
         .try_reserve(target_years)
         .map_err(|_| Error::Limit("REIT FFO allocation".into()))?;
+    let current_cpi = if real_ffo {
+        super::latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
+    } else {
+        None
+    };
+    if real_ffo && current_cpi.is_none() {
+        return Ok(None);
+    }
     for annual in issuer.annuals.iter().rev().take(target_years).rev() {
-        if let Some(reported) = field(annual, "fundsFromOperations") {
-            values.push(reported);
-            continue;
-        }
-        let (Some(net_income), Some(real_estate_da), Some(property_gain), Some(property_loss)) = (
-            field(annual, "netIncome"),
-            field(annual, "realEstateDepreciationAndAmortization"),
-            field(annual, "gainOnSaleOfRealEstate"),
-            field(annual, "lossOnSaleOfRealEstate"),
-        ) else {
+        let nominal = if let Some(reported) = field(annual, "fundsFromOperations") {
+            Some(reported)
+        } else {
+            let (Some(net_income), Some(real_estate_da), Some(property_gain), Some(property_loss)) = (
+                field(annual, "netIncome"),
+                field(annual, "realEstateDepreciationAndAmortization"),
+                field(annual, "gainOnSaleOfRealEstate"),
+                field(annual, "lossOnSaleOfRealEstate"),
+            ) else {
+                continue;
+            };
+            let before_gain_loss =
+                add(net_income, real_estate_da, "REIT FFO before property sales")?;
+            Some(add(
+                sub(before_gain_loss, property_gain, "REIT FFO property gain")?,
+                property_loss,
+                "REIT FFO property loss",
+            )?)
+        };
+        let Some(nominal) = nominal else {
             continue;
         };
-        let before_gain_loss = add(net_income, real_estate_da, "REIT FFO before property sales")?;
-        values.push(add(
-            sub(before_gain_loss, property_gain, "REIT FFO property gain")?,
-            property_loss,
-            "REIT FFO property loss",
-        )?);
+        let value = if let Some(current_cpi) = current_cpi {
+            let Some((year, month)) = super::year_month(&annual.period_end) else {
+                return Ok(None);
+            };
+            let Some(period_cpi) = super::cpi_mean(snapshot, &policy.data.cpi_series, year, month)?
+            else {
+                return Ok(None);
+            };
+            mul(
+                nominal,
+                div(current_cpi, period_cpi, "REIT FFO CPI restatement")?,
+                "real REIT FFO",
+            )?
+        } else {
+            nominal
+        };
+        values.push(value);
     }
     if values.len() < minimum_years {
         return Ok(None);
@@ -356,7 +429,10 @@ mod tests {
     use std::{collections::BTreeMap, path::Path};
 
     use super::*;
-    use crate::model::{Observation, Provenance, SCHEMA_VERSION, SnapshotMode, Universe};
+    use crate::model::{
+        DatedObservation, MacroSeries, Observation, Provenance, SCHEMA_VERSION, SnapshotMode,
+        Universe,
+    };
 
     const AS_OF: &str = "2026-12-02";
 
@@ -408,6 +484,7 @@ mod tests {
             sector: Some("Financials".into()),
             industry: Some(industry.into()),
             annuals,
+            sec_annuals: Vec::new(),
             filings: Vec::new(),
             filing_history_complete: None,
         };
@@ -420,6 +497,7 @@ mod tests {
             },
             price_date: None,
             splits: Vec::new(),
+            split_history_coverage: None,
             share_basis: None,
             share_basis_override: None,
         };
@@ -430,12 +508,16 @@ mod tests {
             captured_at: "2026-12-02T12:00:00Z".into(),
             mode: SnapshotMode::Fixture,
             policy_hash: "a".repeat(64),
+            financial_basis: None,
+            derived_from_snapshot: None,
             universe: Universe {
                 source: "test".into(),
                 membership_complete: false,
                 cross_check: "test fixture".into(),
                 etf_only: Vec::new(),
                 feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
             },
             issuers: vec![issuer.clone()],
             securities: vec![security.clone()],
@@ -518,6 +600,55 @@ mod tests {
         )?;
         assert!(sector);
         assert_eq!(value, NumericValue::Amount(Decimal::new(85, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn current_reit_value_normalizes_historical_ffo_to_current_dollars() -> Result<()> {
+        let (issuer, security, mut snapshot) = input(
+            "REIT - Industrial",
+            history(&[
+                ("fundsFromOperations", 10),
+                ("weightedAverageShsOutDil", 10),
+            ]),
+        );
+        let mut observations = Vec::new();
+        for year in 2017..=2026 {
+            for month in 1..=12 {
+                observations.push(DatedObservation {
+                    date: format!("{year}-{month:02}-01"),
+                    value: observation(
+                        i64::from(year - 2016) * 100,
+                        &format!("{year}-{month:02}-01"),
+                    ),
+                });
+            }
+        }
+        snapshot.macro_series.push(MacroSeries {
+            series_id: "CPIAUCSL".into(),
+            observations,
+        });
+        let policy = policy()?;
+        let (legacy_value, _) = calculate(
+            &issuer,
+            issuer.annuals.last(),
+            &security,
+            &snapshot,
+            &policy,
+        )?;
+        let (current_value, _) = calculate_current(
+            &issuer,
+            issuer.annuals.last(),
+            &security,
+            &snapshot,
+            &policy,
+        )?;
+        assert_eq!(legacy_value, NumericValue::Amount(Decimal::new(85, 1)));
+        assert!(
+            current_value
+                .amount()
+                .is_some_and(|value| value > Decimal::new(85, 1))
+        );
         Ok(())
     }
 

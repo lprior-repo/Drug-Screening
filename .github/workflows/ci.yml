@@ -33,11 +33,6 @@ jobs:
       - name: Check user and network namespace support
         run: unshare -Urn true
 
-      - name: Install Python for CLI acceptance
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.11'
-
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install nightly-2026-12-02 \
@@ -55,13 +50,22 @@ jobs:
         run: cargo +nightly-2026-12-02 check --locked --all-targets
 
       - name: Run strict library and binary Clippy
-        run: cargo +nightly-2026-12-02 clippy --locked --lib --bin screener -- -D warnings
+        run: cargo +nightly-2026-12-02 clippy --locked --lib --bin screener --bin reference-worksheet-import -- -D warnings
 
       - name: Run Rust tests
         run: cargo +nightly-2026-12-02 test --locked --all-targets
 
       - name: Build release executable
-        run: cargo +nightly-2026-12-02 build --locked --release
+        run: cargo +nightly-2026-12-02 build --locked --release --bin screener
 
-      - name: Run synthetic CLI acceptance
-        run: python3 tests/acceptance_cli.py target/release/screener
+      - name: Verify acceptance test registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          listing="$(cargo +nightly-2026-12-02 test --locked --offline --test acceptance -- --list)"
+          grep -Fxq 'synthetic_cli_acceptance_full_workflow: test' <<<"$listing"
+
+      - name: Run Rust CLI acceptance against release executable
+        env:
+          SCREENER_ACCEPTANCE_BIN: ${{ github.workspace }}/target/release/screener
+        run: cargo +nightly-2026-12-02 test --locked --offline --test acceptance -- --exact synthetic_cli_acceptance_full_workflow --include-ignored

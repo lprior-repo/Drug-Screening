@@ -886,6 +886,66 @@ fn reconciliation_rejects_ambiguous_old_and_wrong_period_facts() -> TestResult {
         matches!(report.findings.iter().find(|finding| finding.field == "revenue").map(|finding| &finding.status), Some(ReconciliationStatus::Missing { reason }) if reason.contains("conflicting values"))
     );
 
+    // Conflicting duplicate rows for one concept and filed date must not be
+    // resolved by whichever row happens to appear first in companyfacts.
+    let concept = "RevenueFromContractWithCustomerExcludingAssessedTax";
+    let mut duplicate: Value = serde_json::from_slice(&facts.bytes)?;
+    {
+        let rows = duplicate["facts"]["us-gaap"][concept]["units"]["USD"]
+            .as_array_mut()
+            .ok_or("revenue fact rows absent")?;
+        let mut conflicting_row = rows[0].clone();
+        conflicting_row["val"] = Value::Number(serde_json::Number::from(149000000));
+        rows.push(conflicting_row);
+    }
+    for reverse in [false, true] {
+        if reverse {
+            duplicate["facts"]["us-gaap"][concept]["units"]["USD"]
+                .as_array_mut()
+                .ok_or("revenue fact rows absent")?
+                .reverse();
+        }
+        let report = reconcile_companyfacts(
+            issuer,
+            &serde_json::to_vec(&duplicate)?,
+            "2026-12-02",
+            Decimal::new(1, 2),
+        )?;
+        assert!(matches!(
+            report
+                .findings
+                .iter()
+                .find(|finding| finding.field == "revenue")
+                .map(|finding| &finding.status),
+            Some(ReconciliationStatus::Missing { .. })
+        ));
+    }
+
+    let mut malformed: Value = serde_json::from_slice(&facts.bytes)?;
+    let rows = malformed["facts"]["us-gaap"][concept]["units"]["USD"]
+        .as_array_mut()
+        .ok_or("revenue fact rows absent")?;
+    let mut missing_value = rows[0].clone();
+    missing_value
+        .as_object_mut()
+        .ok_or("revenue fact row is not an object")?
+        .remove("val");
+    rows.push(missing_value);
+    let report = reconcile_companyfacts(
+        issuer,
+        &serde_json::to_vec(&malformed)?,
+        "2026-12-02",
+        Decimal::new(1, 2),
+    )?;
+    assert!(matches!(
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.field == "revenue")
+            .map(|finding| &finding.status),
+        Some(ReconciliationStatus::Checked { .. }) | Some(ReconciliationStatus::Mismatch { .. })
+    ));
+
     let mut mismatch: Value = serde_json::from_slice(&facts.bytes)?;
     mismatch["facts"]["us-gaap"]["RevenueFromContractWithCustomerExcludingAssessedTax"]["units"]
         ["USD"][0]["val"] = serde_json::Number::from(160000000).into();

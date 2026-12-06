@@ -29,7 +29,9 @@ pub(super) enum Service {
     Fmp,
     Fred,
     Sec,
+    Sponsor,
     LocalEtf,
+    Alpaca,
 }
 
 pub(super) struct Request {
@@ -47,9 +49,17 @@ impl Request {
             Service::Fmp => "fmp:stable",
             Service::Fred => "fred",
             Service::Sec => "sec",
+            Service::Sponsor => "ssga",
             Service::LocalEtf => "local:etf",
+            Service::Alpaca if self.endpoint == "v2/stocks/bars" => "alpaca:historical_sip",
+            Service::Alpaca => "alpaca:corporate_actions",
         };
-        format!("{prefix}{provider}/{}", self.endpoint)
+        let endpoint = if self.service == Service::Alpaca {
+            "".to_owned()
+        } else {
+            format!("/{}", self.endpoint)
+        };
+        format!("{prefix}{provider}{endpoint}")
     }
 }
 
@@ -159,7 +169,11 @@ impl Provider {
     }
 
     pub fn live(policy: &Policy) -> Self {
-        Self::Live(Box::new(LiveProvider::new(policy)))
+        Self::Live(Box::new(LiveProvider::new(policy, true)))
+    }
+
+    pub fn live_free(policy: &Policy) -> Self {
+        Self::Live(Box::new(LiveProvider::new(policy, false)))
     }
 
     pub fn synthetic(&self) -> bool {
@@ -203,6 +217,8 @@ struct FixtureEntry {
     status: u16,
     #[serde(default)]
     endpoint: Option<String>,
+    #[serde(default)]
+    page_token: Option<String>,
 }
 
 pub(super) struct FixtureProvider {
@@ -240,6 +256,7 @@ impl FixtureProvider {
                 entry.dataset.clone(),
                 entry.subject.clone(),
                 entry.endpoint.clone(),
+                entry.page_token.clone(),
             )) {
                 return Err(Error::Invalid(
                     "duplicate fixture dataset/subject/endpoint".into(),
@@ -254,8 +271,14 @@ impl FixtureProvider {
 
     fn fetch(&self, request: &Request) -> Result<Delivery> {
         let entry = self.entries.iter().find(|entry| {
+            let request_page_token = request
+                .query
+                .iter()
+                .find(|(name, _)| *name == "page_token")
+                .map(|(_, token)| token);
             entry.dataset == request.dataset
                 && entry.subject == request.subject
+                && entry.page_token.as_ref() == request_page_token
                 && entry
                     .endpoint
                     .as_deref()
@@ -270,7 +293,9 @@ impl FixtureProvider {
             Service::Fmp => "fmp",
             Service::Fred => "fred",
             Service::Sec => "sec",
+            Service::Sponsor => "ssga",
             Service::LocalEtf => "local_etf",
+            Service::Alpaca => "alpaca",
         };
         if entry.source != expected {
             return Ok(Delivery::Failed {
@@ -292,7 +317,7 @@ impl FixtureProvider {
             &entry.retrieved_at,
             entry.status,
             Retry::Stop,
-            None,
+            &[],
             false,
         )
     }
@@ -309,7 +334,10 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
             "fixture paths must be relative normal components".into(),
         ));
     }
-    if !matches!(entry.source.as_str(), "fmp" | "fred" | "sec" | "local_etf") {
+    if !matches!(
+        entry.source.as_str(),
+        "fmp" | "fred" | "sec" | "local_etf" | "alpaca" | "ssga"
+    ) {
         return Err(Error::Invalid("unsupported fixture source".into()));
     }
     if !(100..=599).contains(&entry.status)
@@ -319,6 +347,9 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
             .is_some_and(|subject| subject.len() > 128)
         || entry.endpoint.as_ref().is_some_and(|endpoint| {
             endpoint.is_empty() || endpoint.len() > 512 || endpoint.chars().any(char::is_control)
+        })
+        || entry.page_token.as_ref().is_some_and(|token| {
+            token.is_empty() || token.len() > 512 || token.chars().any(char::is_control)
         })
     {
         return Err(Error::Invalid("invalid fixture status or subject".into()));
@@ -337,14 +368,22 @@ struct Credentials {
     fmp: Option<String>,
     fred: Option<String>,
     sec: Option<String>,
+    alpaca_key_id: Option<String>,
+    alpaca_secret: Option<String>,
 }
 
 impl Credentials {
-    fn from_env() -> Self {
+    fn from_env(include_fmp: bool) -> Self {
         Self {
-            fmp: env_value("FMP_API_KEY"),
+            fmp: if include_fmp {
+                env_value("FMP_API_KEY")
+            } else {
+                None
+            },
             fred: env_value("FRED_API_KEY"),
             sec: env_value("SEC_USER_AGENT"),
+            alpaca_key_id: env_value("APCA_API_KEY_ID"),
+            alpaca_secret: env_value("APCA_API_SECRET_KEY"),
         }
     }
 
@@ -353,7 +392,28 @@ impl Credentials {
             Service::Fmp => self.fmp.as_deref(),
             Service::Fred => self.fred.as_deref(),
             Service::Sec => self.sec.as_deref(),
-            Service::LocalEtf => None,
+            Service::Sponsor | Service::LocalEtf => None,
+            Service::Alpaca => self
+                .alpaca_key_id
+                .as_deref()
+                .filter(|_| self.alpaca_secret.is_some()),
+        }
+    }
+
+    fn alpaca_pair(&self) -> Option<(&str, &str)> {
+        Some((
+            self.alpaca_key_id.as_deref()?,
+            self.alpaca_secret.as_deref()?,
+        ))
+    }
+
+    fn values(&self, service: Service) -> Vec<&str> {
+        match service {
+            Service::Alpaca => self
+                .alpaca_pair()
+                .map(|(key, secret)| vec![key, secret])
+                .unwrap_or_default(),
+            _ => self.get(service).into_iter().collect(),
         }
     }
 }
@@ -376,13 +436,15 @@ pub(super) struct LiveProvider {
     credentials: Credentials,
     feed_spacing: Duration,
     sec_spacing: Duration,
+    alpaca_spacing: Duration,
     last_feed: Option<Instant>,
     last_sec: Option<Instant>,
+    last_alpaca: Option<Instant>,
     cooldowns: BTreeMap<Service, Option<Instant>>,
 }
 
 impl LiveProvider {
-    fn new(policy: &Policy) -> Self {
+    fn new(policy: &Policy, include_fmp: bool) -> Self {
         let config = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -397,11 +459,13 @@ impl LiveProvider {
             .build();
         Self {
             agent: config.into(),
-            credentials: Credentials::from_env(),
+            credentials: Credentials::from_env(include_fmp),
             feed_spacing: Duration::from_millis(policy.data.feed_spacing_ms),
             sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
+            alpaca_spacing: Duration::from_millis(300),
             last_feed: None,
             last_sec: None,
+            last_alpaca: None,
             cooldowns: BTreeMap::new(),
         }
     }
@@ -424,12 +488,14 @@ impl LiveProvider {
                 return Ok(Delivery::Throttled { detail });
             }
         }
-        if self.credentials.get(request.service).is_none() {
+        if request.service != Service::Sponsor && self.credentials.get(request.service).is_none() {
             let name = match request.service {
                 Service::Fmp => "FMP_API_KEY",
                 Service::Fred => "FRED_API_KEY",
                 Service::Sec => "SEC_USER_AGENT",
+                Service::Sponsor => "public sponsor source",
                 Service::LocalEtf => "local ETF path",
+                Service::Alpaca => "APCA_API_KEY_ID and APCA_API_SECRET_KEY",
             };
             return Ok(Delivery::NotConfigured {
                 detail: format!("{name} is missing or invalid; no request sent"),
@@ -448,10 +514,7 @@ impl LiveProvider {
                         .headers()
                         .get("retry-after")
                         .and_then(|value| value.to_str().ok());
-                    let cooldown =
-                        cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
-                    let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
-                    self.cooldowns.insert(request.service, until);
+                    let cooldown = self.register_cooldown(request.service, retry_after);
                     Some(cooldown)
                 } else {
                     None
@@ -462,7 +525,7 @@ impl LiveProvider {
                     &timestamp,
                     status,
                     Retry::Allowed,
-                    self.credentials.get(request.service),
+                    &self.credentials.values(request.service),
                     true,
                 )?;
                 if let (Some(cooldown), Delivery::Failed { detail, .. }) = (cooldown, &mut delivery)
@@ -488,6 +551,17 @@ impl LiveProvider {
         }
     }
 
+    fn register_cooldown(
+        &mut self,
+        service: Service,
+        retry_after: Option<&str>,
+    ) -> Option<Duration> {
+        let cooldown = cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
+        let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
+        self.cooldowns.insert(service, until);
+        cooldown
+    }
+
     fn call(
         &self,
         request: &Request,
@@ -509,22 +583,36 @@ impl LiveProvider {
                 format!("https://data.sec.gov/{}", request.endpoint)
             }
             Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
+            Service::Sponsor => format!("https://www.ssga.com/{}", request.endpoint),
             Service::LocalEtf => String::new(),
+            Service::Alpaca => format!("https://data.alpaca.markets/{}", request.endpoint),
         };
         let mut builder = self
             .agent
             .get(&url)
-            .header("Accept", "application/json, text/html, text/plain")
+            .header(
+                "Accept",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json, text/html, text/plain",
+            )
             .header("Accept-Encoding", "identity");
         if let Some(secret) = self.credentials.get(request.service) {
             builder = match request.service {
                 Service::Fmp => builder.query("apikey", secret),
                 Service::Fred => builder.query("api_key", secret),
                 Service::Sec => builder.header("User-Agent", secret),
-                Service::LocalEtf => builder,
+                Service::Sponsor | Service::LocalEtf => builder,
+                Service::Alpaca => {
+                    if let Some((key_id, api_secret)) = self.credentials.alpaca_pair() {
+                        builder
+                            .header("APCA-API-KEY-ID", key_id)
+                            .header("APCA-API-SECRET-KEY", api_secret)
+                    } else {
+                        builder
+                    }
+                }
             };
         }
-        for (key, value) in request.query.iter().take(8) {
+        for (key, value) in request.query.iter().take(16) {
             builder = builder.query(*key, value);
         }
         builder.call()
@@ -533,6 +621,11 @@ impl LiveProvider {
     fn throttle(&mut self, service: Service) {
         let (last, spacing) = if service == Service::Sec {
             (&mut self.last_sec, self.sec_spacing)
+        } else if service == Service::Alpaca {
+            (
+                &mut self.last_alpaca,
+                self.alpaca_spacing.max(self.feed_spacing),
+            )
         } else {
             (&mut self.last_feed, self.feed_spacing)
         };
@@ -550,7 +643,7 @@ fn classify_body(
     timestamp: &str,
     status: u16,
     retry: Retry,
-    credential: Option<&str>,
+    credentials: &[&str],
     suppress_provider_body: bool,
 ) -> Result<Delivery> {
     validate_timestamp(timestamp)?;
@@ -587,7 +680,7 @@ fn classify_body(
             },
         });
     }
-    let echoes_credential = credential.is_some_and(|secret| {
+    let echoes_credential = credentials.iter().any(|secret| {
         !secret.is_empty()
             && read
                 .bytes
@@ -670,9 +763,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DEFAULT_429_COOLDOWN, Delivery, ReadBody, ReadState, Retry, classify_body,
-        cooldown_from_retry_after,
+        Credentials, DEFAULT_429_COOLDOWN, Delivery, LiveProvider, ReadBody, ReadState, Request,
+        Retry, Service, classify_body, cooldown_from_retry_after,
     };
+    use crate::model::Dataset;
 
     const TIME: &str = "2026-12-03T00:00:00Z";
 
@@ -690,7 +784,7 @@ mod tests {
             TIME,
             401,
             Retry::Allowed,
-            Some("key"),
+            &["key"],
             true,
         )?;
         match delivery {
@@ -716,7 +810,7 @@ mod tests {
             TIME,
             429,
             Retry::Allowed,
-            Some("key"),
+            &["key"],
             true,
         )?;
         match delivery {
@@ -772,7 +866,7 @@ mod tests {
             TIME,
             403,
             Retry::Stop,
-            None,
+            &[],
             false,
         )?;
         match delivery {
@@ -796,7 +890,7 @@ mod tests {
             TIME,
             200,
             Retry::Allowed,
-            Some("secret-key"),
+            &["secret-key"],
             true,
         )?;
         match delivery {
@@ -804,6 +898,113 @@ mod tests {
                 body: None, code, ..
             } => assert_eq!(code, "credential_echo_suppressed"),
             _ => return Err("credential echo was not suppressed".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn free_credentials_skip_fmp_binding() {
+        let credentials = Credentials::from_env(false);
+        assert!(credentials.fmp.is_none());
+    }
+
+    #[test]
+    fn alpaca_echo_check_covers_key_id_and_secret() -> Result<(), Box<dyn std::error::Error>> {
+        for credential in ["synthetic-key-id", "synthetic-secret"] {
+            let delivery = classify_body(
+                body(format!("response contains {credential}").as_bytes()),
+                TIME,
+                200,
+                Retry::Allowed,
+                &["synthetic-key-id", "synthetic-secret"],
+                true,
+            )?;
+            match delivery {
+                Delivery::Failed {
+                    body: None, code, ..
+                } => assert_eq!(code, "credential_echo_suppressed"),
+                _ => return Err("Alpaca credential echo was not suppressed".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn offline_live_provider() -> LiveProvider {
+        let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .https_only(true)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build();
+        LiveProvider {
+            agent: config.into(),
+            credentials: Credentials {
+                fmp: None,
+                fred: None,
+                sec: None,
+                alpaca_key_id: None,
+                alpaca_secret: None,
+            },
+            feed_spacing: Duration::ZERO,
+            sec_spacing: Duration::ZERO,
+            alpaca_spacing: Duration::from_millis(300),
+            last_feed: None,
+            last_sec: None,
+            last_alpaca: None,
+            cooldowns: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn missing_alpaca_credentials_skip_both_request_families_without_network()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider = offline_live_provider();
+        for (dataset, endpoint) in [
+            (Dataset::Prices, "v2/stocks/bars"),
+            (Dataset::Splits, "v1/corporate-actions"),
+        ] {
+            let response = provider.fetch(&Request {
+                dataset,
+                subject: None,
+                service: Service::Alpaca,
+                endpoint: endpoint.into(),
+                query: Vec::new(),
+            })?;
+            match response {
+                Delivery::NotConfigured { detail } => {
+                    assert!(detail.contains("APCA_API_KEY_ID"));
+                    assert!(detail.contains("APCA_API_SECRET_KEY"));
+                }
+                _ => return Err("missing Alpaca credentials did not bypass HTTP".into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alpaca_cooldown_blocks_bars_and_actions_through_one_service()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider = offline_live_provider();
+        assert_eq!(
+            provider.register_cooldown(Service::Alpaca, Some("90")),
+            Some(Duration::from_secs(90))
+        );
+        for (dataset, endpoint) in [
+            (Dataset::Prices, "v2/stocks/bars"),
+            (Dataset::Splits, "v1/corporate-actions"),
+        ] {
+            let response = provider.fetch(&Request {
+                dataset,
+                subject: None,
+                service: Service::Alpaca,
+                endpoint: endpoint.into(),
+                query: Vec::new(),
+            })?;
+            assert!(matches!(response, Delivery::Throttled { .. }));
         }
         Ok(())
     }
