@@ -654,36 +654,56 @@ impl LiveProvider {
             match response {
                 Ok(mut response) => {
                     let status = response.status().as_u16();
-                    let cooldown = if status == 429 {
-                        let retry_after = response
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|value| value.to_str().ok());
-                        let cooldown = self.register_cooldown(request.service, retry_after);
+                    let retry_after = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let mut cooldown = if status == 429 {
+                        let cooldown =
+                            self.register_cooldown(request.service, retry_after.as_deref());
                         if let (Some(provider), Some(control)) =
                             (reserved_provider, durable_control.as_deref_mut())
                         {
-                            let until = match cooldown {
-                                Some(duration) => Some(format_utc_after(duration)?),
-                                None => None,
-                            };
-                            control.register_cooldown(provider, until.as_deref())?;
+                            persist_market_cooldown(control, provider, cooldown)?;
                         }
                         Some(cooldown)
                     } else {
                         None
                     };
                     let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
-                    let mut delivery = classify_body(
-                        read,
-                        &timestamp,
-                        status,
-                        Retry::Allowed,
-                        &self.credentials.values(request.service),
-                        true,
-                    )?;
+                    let api_rate_limited = status == 200
+                        && market_provider(request.service).is_some()
+                        && provider_body_is_rate_limited(request.service, &read.bytes);
+                    if api_rate_limited && cooldown.is_none() {
+                        let retry_after = retry_after.as_deref();
+                        let duration = self.register_cooldown(request.service, retry_after);
+                        if let (Some(provider), Some(control)) =
+                            (reserved_provider, durable_control.as_deref_mut())
+                        {
+                            persist_market_cooldown(control, provider, duration)?;
+                        }
+                        cooldown = Some(duration);
+                    }
+                    let mut delivery = if api_rate_limited {
+                        Delivery::Failed {
+                            body: None,
+                            code: "rate_limited",
+                            detail: "provider returned a rate-limit error in an HTTP 200 response; body discarded and cooldown recorded".into(),
+                            retry: Retry::Stop,
+                        }
+                    } else {
+                        classify_body(
+                            read,
+                            &timestamp,
+                            status,
+                            Retry::Allowed,
+                            &self.credentials.values(request.service),
+                            true,
+                        )?
+                    };
                     if demo_credential
-                        && matches!(status, 401 | 402 | 403)
+                        && matches!(status, 401..=403)
                         && let Delivery::Failed { code, detail, .. } = &mut delivery
                     {
                         *code = "demo_credential_restricted";
@@ -719,8 +739,7 @@ impl LiveProvider {
                 }),
             }
         })();
-        if let (Some(provider), Some(control)) = (reserved_provider, durable_control.as_deref_mut())
-        {
+        if let (Some(provider), Some(control)) = (reserved_provider, durable_control) {
             control.finish_request(provider)?;
         }
         result
@@ -833,6 +852,41 @@ fn demo_request_allowed(request: &Request) -> bool {
             Service::Eodhd => matches!(request.endpoint.as_str(), "eod/AAPL.US" | "splits/AAPL.US"),
             _ => false,
         }
+}
+
+fn provider_body_is_rate_limited(service: Service, body: &[u8]) -> bool {
+    if !matches!(service, Service::Fmp | Service::TwelveData | Service::Eodhd) {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let status_error = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|status| status.eq_ignore_ascii_case("error"));
+    let code_is_429 = value.get("code").and_then(|code| {
+        code.as_u64()
+            .or_else(|| code.as_str().and_then(|text| text.parse().ok()))
+    }) == Some(429);
+    let message_rate_limited = status_error
+        && value
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|message| {
+                let message = message.to_ascii_lowercase();
+                message.contains("rate limit") || message.contains("too many requests")
+            });
+    code_is_429 || message_rate_limited
+}
+
+fn persist_market_cooldown(
+    control: &mut dyn DurableRequestControl,
+    provider: MarketProvider,
+    cooldown: Option<Duration>,
+) -> Result<()> {
+    let until = cooldown.map(format_utc_after).transpose()?;
+    control.register_cooldown(provider, until.as_deref())
 }
 
 fn market_provider(service: Service) -> Option<MarketProvider> {
@@ -991,6 +1045,7 @@ mod tests {
     use super::{
         Credentials, DEFAULT_429_COOLDOWN, Delivery, LiveProvider, ReadBody, ReadState, Request,
         Retry, Service, classify_body, cooldown_from_retry_after, demo_request_allowed,
+        persist_market_cooldown, provider_body_is_rate_limited,
     };
     use crate::model::Dataset;
     use crate::sources::{DurableRequestControl, MarketProvider};
@@ -1083,6 +1138,61 @@ mod tests {
             cooldown_from_retry_after(Some("Thu, 3 Dec 2026 00:01:30 GMT"), now),
             Some(Duration::from_secs(90))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn api_body_rate_limit_is_detected_and_persisted() -> Result<(), Box<dyn std::error::Error>> {
+        let body = br#"{"code":429,"message":"API credits exhausted","status":"error"}"#;
+        assert!(provider_body_is_rate_limited(Service::TwelveData, body));
+        assert!(provider_body_is_rate_limited(
+            Service::Eodhd,
+            br#"{"status":"error","message":"Too many requests"}"#
+        ));
+        assert!(!provider_body_is_rate_limited(
+            Service::TwelveData,
+            br#"{"code":403,"message":"Demo endpoint unavailable","status":"error"}"#
+        ));
+        assert!(!provider_body_is_rate_limited(
+            Service::TwelveData,
+            br#"{"status":"ok","message":"429 historical observations"}"#
+        ));
+
+        #[derive(Default)]
+        struct CooldownControl {
+            deadline: Option<String>,
+            held: bool,
+        }
+        impl DurableRequestControl for CooldownControl {
+            fn reserve_request(
+                &mut self,
+                _: MarketProvider,
+                _: &str,
+            ) -> crate::error::Result<bool> {
+                Ok(!self.held)
+            }
+
+            fn register_cooldown(
+                &mut self,
+                _: MarketProvider,
+                until: Option<&str>,
+            ) -> crate::error::Result<()> {
+                self.deadline = until.map(str::to_owned);
+                self.held = true;
+                Ok(())
+            }
+        }
+        let mut control = CooldownControl::default();
+        persist_market_cooldown(
+            &mut control,
+            MarketProvider::TwelveData,
+            Some(Duration::from_secs(60)),
+        )?;
+        assert!(control.deadline.is_some());
+        assert!(!control.reserve_request(MarketProvider::TwelveData, TIME)?);
+        persist_market_cooldown(&mut control, MarketProvider::Eodhd, None)?;
+        assert_eq!(control.deadline, None);
+        assert!(!control.reserve_request(MarketProvider::Eodhd, TIME)?);
         Ok(())
     }
 

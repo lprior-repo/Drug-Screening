@@ -51,6 +51,7 @@ pub enum MarketRequestStatus {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // Keeps the public tagged JSON shape flat for receipt consumers.
 pub enum MarketPriceStatus {
     Observed {
         date: String,
@@ -490,7 +491,7 @@ impl MarketCapture {
             symbol: self.symbol,
             from_date: self.from_date,
             as_of: self.as_of,
-            captured_at: captured_at.into(),
+            captured_at,
             providers,
         })
     }
@@ -499,6 +500,7 @@ impl MarketCapture {
 /// Capture one US equity against the explicitly selected providers. Default
 /// CLI selection is all three providers. Each provider gets at most one price
 /// and one split request, with a durable rate-limit reservation before send.
+#[allow(clippy::too_many_arguments)] // The parameters are the explicit CLI request and durable control.
 pub fn acquire_market_evidence(
     policy: &Policy,
     selection: &[MarketProvider],
@@ -1232,10 +1234,10 @@ fn provider_detail(outcome: &MarketProviderOutcome) -> Option<String> {
     if let MarketPriceStatus::Unavailable { reason } = &outcome.price {
         details.push(format!("price: {reason}"));
     }
-    if let Some(reason) = &outcome.split_status.detail {
-        if outcome.split_status.state != MarketSplitState::EventsObserved {
-            details.push(format!("splits: {reason}"));
-        }
+    if let Some(reason) = &outcome.split_status.detail
+        && outcome.split_status.state != MarketSplitState::EventsObserved
+    {
+        details.push(format!("splits: {reason}"));
     }
     for status in [&outcome.price_request, &outcome.split_request] {
         match status {
