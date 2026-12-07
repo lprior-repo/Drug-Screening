@@ -17,7 +17,7 @@ Use this after `screener weekly` (or `screener f4`) has written a weekly directo
      - `resolved`: the evidence answers the question.
      - `concern`: the evidence points against the company on this question.
      - `unsure`: you could not settle it. This is the right answer whenever the evidence is thin, conflicting or older than a year. Unsure answers are the point of this pass: they tell the owner where to look.
-   - Set `confidence` to `high`, `medium` or `low`, and list `sources` (URLs or accession numbers, at most 10).
+   - Set `confidence` to `high`, `medium` or `low`, and list `sources` (URLs or accession numbers, at most 10). Every `resolved` or `concern` answer needs at least one source; only `unsure` may have none.
 3. Write `review-answers.json` next to the report:
 
 ```json

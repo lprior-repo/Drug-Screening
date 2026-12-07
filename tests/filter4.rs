@@ -511,3 +511,135 @@ fn weak_earnings_yield_is_flagged_not_blocking() -> Result<()> {
     );
     Ok(())
 }
+
+fn run_snapshot(snapshot: &Snapshot, owner: &OwnerInputs) -> Result<filter4::F4Run> {
+    filter4::evaluate(snapshot, "snap", &policy()?, "hash", owner)
+}
+
+#[test]
+fn missing_ig_yield_never_lets_a_company_pass() -> Result<()> {
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    snap.macro_series
+        .retain(|series| series.series_id != "BAMLC0A0CMEY");
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert!(matches!(chp.fcf_gate, Gate::Missing(_)));
+    assert_eq!(chp.status, F4Status::DataIncomplete);
+    Ok(())
+}
+
+#[test]
+fn an_uncomputable_value_trap_gate_is_not_a_pass() -> Result<()> {
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    for issuer in &mut snap.issuers {
+        if issuer.id == "test:CHP" {
+            for annual in &mut issuer.annuals {
+                annual.fields.remove("totalAssets");
+            }
+        }
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.status, F4Status::DataIncomplete, "{:?}", chp.reasons);
+    assert!(
+        chp.reasons
+            .iter()
+            .any(|r| r.contains("value-trap gate not computable"))
+    );
+    Ok(())
+}
+
+#[test]
+fn lower_price_is_never_worse_in_a_normal_market_with_a_high_pe() -> Result<()> {
+    // Owner CAPE 20 and a 1% 10-year keep the market non-defensive, so the
+    // P/E quality-exception path is reachable. Net income 40 puts P/E at
+    // 22.5 at $9 and 17.5 at $7.
+    let owner = OwnerInputs {
+        cape: Some(Decimal::from(20)),
+        cape_source: Some("test".into()),
+    };
+    let mut previous: Option<F4Status> = None;
+    for price in [12_i64, 9, 8, 7, 6] {
+        let mut company = quality(Decimal::from(price));
+        company.profile.net_income = 40;
+        let mut snap = snapshot(&universe(company));
+        for series in &mut snap.macro_series {
+            if series.series_id == "DGS10" {
+                for observation in &mut series.observations {
+                    observation.value = value(Decimal::ONE, "percent");
+                }
+            }
+        }
+        let result = run_snapshot(&snap, &owner)?;
+        assert_eq!(result.market.defensive, Some(false));
+        let status = find(&result, "CHP")?.status;
+        if let Some(before) = previous {
+            assert!(status <= before, "{before:?} -> {status:?} at {price}");
+        }
+        previous = Some(status);
+    }
+    Ok(())
+}
+
+#[test]
+fn split_between_year_end_and_filing_is_not_applied_twice() -> Result<()> {
+    use screener::model::{FinancialBasis, SecAnnualRecord, SecFactState, SecFactValue, Split};
+    // The 10-K for FY2025 (period end 2025-12-31, filed 2026-02-20) already
+    // reports 300 post-split shares for a 3-for-1 split on 2026-01-15.
+    let mut company = quality(Decimal::from(3));
+    company.profile.shares = vec![300; 10];
+    let mut snap = snapshot(&universe(company));
+    snap.financial_basis = Some(FinancialBasis::SecCompanyFacts);
+    for issuer in &mut snap.issuers {
+        issuer.sec_annuals = issuer
+            .annuals
+            .iter()
+            .map(|annual| SecAnnualRecord {
+                fiscal_year: Some(annual.fiscal_year),
+                period_end: annual.period_end.clone(),
+                currency: "USD".into(),
+                accession: format!("0000000000-{}-000001", annual.fiscal_year),
+                form: "10-K".into(),
+                filing_date: format!("{}-02-20", annual.fiscal_year.saturating_add(1)),
+                report_date: annual.period_end.clone(),
+                payload_hash: "0".repeat(64),
+                source: "synthetic:sec".into(),
+                retrieved_at: "2026-12-04T00:00:00Z".into(),
+                fields: annual
+                    .fields
+                    .iter()
+                    .map(|(name, observation)| {
+                        (
+                            name.clone(),
+                            SecFactValue {
+                                state: SecFactState::Value,
+                                amount: observation.amount(),
+                                unit: "USD".into(),
+                                concepts: Vec::new(),
+                                locations: Vec::new(),
+                                start_date: None,
+                                reason: None,
+                                transformations: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                same_accession_share_periods: Vec::new(),
+            })
+            .collect();
+    }
+    for security in &mut snap.securities {
+        if security.ticker == "CHP" {
+            security.splits = vec![Split {
+                date: "2026-01-15".into(),
+                numerator: value(Decimal::from(3), "shares"),
+                denominator: value(Decimal::ONE, "shares"),
+            }];
+        }
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.shares, Some(Decimal::from(300)));
+    assert_eq!(chp.market_cap, Some(Decimal::from(900)));
+    Ok(())
+}

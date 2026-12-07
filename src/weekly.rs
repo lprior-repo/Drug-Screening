@@ -94,6 +94,12 @@ pub fn validate_answers(run: &F4Run, f4_sha256: &str, answers: &ReviewAnswers) -
                 answer.id
             )));
         }
+        if answer.verdict != Verdict::Unsure && answer.sources.is_empty() {
+            return Err(Error::Invalid(format!(
+                "answer {} needs at least one source unless its verdict is unsure",
+                answer.id
+            )));
+        }
         if answer.sources.len() > 10 || answer.sources.iter().any(|s| s.len() > 500) {
             return Err(Error::Limit(format!("sources for {}", answer.id)));
         }
@@ -124,7 +130,7 @@ fn dated(value: Option<Decimal>, date: Option<&str>) -> String {
 }
 
 fn cell(text: &str) -> String {
-    text.replace('|', "/").replace('\n', " ")
+    text.replace('|', "/").replace(['\n', '\r'], " ")
 }
 
 /// Distance above trigger as a fraction (0.10 = price is 10% above trigger).

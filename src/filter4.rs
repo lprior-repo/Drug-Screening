@@ -313,6 +313,10 @@ fn fmt(value: Option<Decimal>) -> String {
 struct Year {
     fiscal_year: i32,
     period_end: String,
+    /// Splits on or before this date are already reflected in the reported
+    /// share count: the filing date for SEC records (a 10-K restates shares
+    /// for splits between year-end and filing), the period end otherwise.
+    share_basis_date: String,
     revenue: Option<Decimal>,
     operating_income: Option<Decimal>,
     net_income: Option<Decimal>,
@@ -376,17 +380,27 @@ fn magnitude(value: Option<Decimal>) -> Option<Decimal> {
 }
 
 fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
-    let records: Vec<_> = if basis == Some(&FinancialBasis::SecCompanyFacts) {
-        issuer
-            .sec_annuals
-            .iter()
-            .filter_map(crate::model::SecAnnualRecord::as_annual_record)
-            .collect()
-    } else {
-        issuer.annuals.clone()
-    };
+    let records: Vec<(crate::model::AnnualRecord, Option<String>)> =
+        if basis == Some(&FinancialBasis::SecCompanyFacts) {
+            issuer
+                .sec_annuals
+                .iter()
+                .filter_map(|record| {
+                    record
+                        .as_annual_record()
+                        .map(|annual| (annual, Some(record.filing_date.clone())))
+                })
+                .collect()
+        } else {
+            issuer
+                .annuals
+                .iter()
+                .cloned()
+                .map(|annual| (annual, None))
+                .collect()
+        };
     let mut by_year = BTreeMap::new();
-    for record in records {
+    for (record, filed) in records {
         if record.currency != "USD" {
             continue;
         }
@@ -394,6 +408,9 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
         let year = Year {
             fiscal_year: record.fiscal_year,
             period_end: record.period_end.clone(),
+            share_basis_date: filed
+                .filter(|date| date.as_str() >= record.period_end.as_str())
+                .unwrap_or_else(|| record.period_end.clone()),
             revenue: field(fields, &["revenue"]),
             operating_income: field(fields, &["operatingIncome"]),
             net_income: field(fields, &["netIncome"]),
@@ -476,9 +493,15 @@ fn month_index(month: &str) -> Option<i32> {
     year.checked_mul(12)?.checked_add(month.checked_sub(1)?)
 }
 
-fn twelve_month_return(security: &Security) -> Option<Decimal> {
-    let history = security.price_history.as_ref()?;
+/// 12-month split-adjusted price change. Only a complete history whose last
+/// bar is in the month of the price date counts.
+fn twelve_month_return(security: &Security, as_of: &str) -> Option<Decimal> {
+    let history = security.price_history.as_ref().filter(|h| h.complete)?;
     let latest = history.split_adjusted_monthly.last()?;
+    let current = security.price_date.as_deref().unwrap_or(as_of).get(..7)?;
+    if latest.month != current {
+        return None;
+    }
     let target = month_index(&latest.month)?.checked_sub(12)?;
     let prior = history
         .split_adjusted_monthly
@@ -668,7 +691,7 @@ pub fn evaluate(
         finish(item, snapshot, policy, &market, hurdle, &mut review_items);
     }
     peer_ev_ebit(&mut work);
-    trend_ranks(&mut work, policy);
+    trend_ranks(&mut work, policy, &snapshot.as_of);
     let passers: Vec<Decimal> = work
         .iter()
         .filter(|item| item.result.status == F4Status::Pass)
@@ -699,6 +722,14 @@ pub fn evaluate(
         Some(
             "No company could be evaluated this week: required data is missing (see Coverage). This is not a signal to buy or to hold cash."
                 .into(),
+        )
+    } else if passers.is_empty()
+        && work
+            .iter()
+            .any(|item| item.result.status == F4Status::WatchTrend)
+    {
+        Some(
+            "No company is actionable this week, but some pass Filter 4 on price and wait only on the 12-month trend (a timing aid, not a veto). See the watchlist; recheck monthly.".into(),
         )
     } else if passers.is_empty() {
         Some(format!(
@@ -809,7 +840,8 @@ fn measure<'a>(
                 .into(),
         );
     }
-    let factor = split_factor(security, &latest.period_end, &snapshot.as_of);
+    let price_date = security.price_date.as_deref().unwrap_or(&snapshot.as_of);
+    let factor = split_factor(security, &latest.share_basis_date, price_date);
     let shares = latest.shares.zip(factor).and_then(|(s, f)| mul(s, f));
     work.result.shares = shares;
     if shares.is_none() {
@@ -849,16 +881,35 @@ fn measure<'a>(
         None
     };
     let cpi = policy.data.cpi_series.as_str();
-    let real = |year: &Year, value: Decimal| -> Decimal {
-        cpi_factor(snapshot, cpi, &year.period_end)
-            .and_then(|factor| mul(value, factor))
-            .unwrap_or(value)
-    };
-    let earnings: Vec<Decimal> = work
-        .years
-        .iter()
-        .filter_map(|year| year.net_income.map(|value| real(year, value)))
-        .collect();
+    let mut nominal_years: usize = 0;
+    let mut earnings: Vec<Decimal> = Vec::new();
+    for year in &work.years {
+        let Some(value) = year.net_income else {
+            continue;
+        };
+        match cpi_factor(snapshot, cpi, &year.period_end).and_then(|f| mul(value, f)) {
+            Some(real) => earnings.push(real),
+            None => {
+                nominal_years = nominal_years.saturating_add(1);
+                earnings.push(value);
+            }
+        }
+    }
+    if nominal_years > 0 {
+        work.result.caveats.push(format!(
+            "CPI unavailable for {nominal_years} year(s): those years enter normalized earnings and earnings power value in nominal dollars"
+        ));
+    }
+    if latest.interest.is_none() {
+        work.result.caveats.push(
+            "interest expense not reported; counted as zero in cash profitability and earnings power value".into(),
+        );
+    }
+    if latest.short_investments.is_none() {
+        work.result.caveats.push(
+            "short-term investments not reported; counted as zero in enterprise value".into(),
+        );
+    }
     let real_earnings_avg = if earnings.len() >= p.earnings_min_years {
         mean(&earnings)
     } else {
@@ -1099,18 +1150,33 @@ fn percentiles(work: &[Work<'_>], values: &[(usize, Decimal)]) -> Vec<(usize, De
         })
     });
     let span = sorted.len().saturating_sub(1);
-    sorted
-        .into_iter()
-        .enumerate()
-        .map(|(position, (index, _))| {
-            let value = if span == 0 {
-                Decimal::ONE
-            } else {
-                div(Decimal::from(position), Decimal::from(span)).unwrap_or(Decimal::ZERO)
-            };
-            (index, value)
-        })
-        .collect()
+    // Equal values share the mean of their positions, so ties are not
+    // broken by ticker order.
+    let mut result = Vec::with_capacity(sorted.len());
+    let mut start = 0_usize;
+    while start < sorted.len() {
+        let value = sorted.get(start).map(|item| item.1);
+        let mut end = start;
+        while sorted.get(end.saturating_add(1)).map(|item| item.1) == value
+            && end.saturating_add(1) < sorted.len()
+        {
+            end = end.saturating_add(1);
+        }
+        let mean_position =
+            div(Decimal::from(start.saturating_add(end)), Decimal::TWO).unwrap_or(Decimal::ZERO);
+        let percentile = if span == 0 {
+            Decimal::ONE
+        } else {
+            div(mean_position, Decimal::from(span)).unwrap_or(Decimal::ZERO)
+        };
+        for position in start..=end {
+            if let Some((index, _)) = sorted.get(position) {
+                result.push((*index, percentile));
+            }
+        }
+        start = end.saturating_add(1);
+    }
+    result
 }
 
 fn roic(year: &Year, tax_rate: Decimal) -> Option<Decimal> {
@@ -1167,7 +1233,7 @@ fn asset_growth_gate(item: &Work<'_>, rank: Option<(usize, usize)>, policy: &Pol
     let acquisitions = latest.and_then(|year| year.acquisitions);
     let acquired_share = match (acquisitions, increase) {
         (Some(spent), Some(up)) if up > Decimal::ZERO => div(spent, up),
-        (None, Some(_)) => Some(Decimal::ZERO),
+        // Untagged acquisition spending is unknown, not zero: send to review.
         _ => None,
     };
     let return_on_capital = latest.and_then(|year| roic(year, policy.normalization.tax_rate));
@@ -1218,7 +1284,11 @@ fn dilution_gate(item: &Work<'_>, policy: &Policy) -> Gate {
     let (Some(now), Some(then)) = (latest.shares, base.shares) else {
         return Gate::Missing("diluted share count missing".into());
     };
-    let Some(factor) = split_factor(item.security, &base.period_end, &latest.period_end) else {
+    let Some(factor) = split_factor(
+        item.security,
+        &base.share_basis_date,
+        &latest.share_basis_date,
+    ) else {
         return Gate::Missing("split ratio unreadable".into());
     };
     let Some(then_adjusted) = mul(then, factor).filter(|value| *value > Decimal::ZERO) else {
@@ -1618,7 +1688,10 @@ fn finish(
         .iter()
         .filter_map(|year| {
             let close = raw_close_for(item.security, &year.period_end)?;
-            let cap = mul(close, year.shares?)?;
+            // The raw close is from the period-end month; undo any split the
+            // filing applied to shares after that month.
+            let restated = split_factor(item.security, &year.period_end, &year.share_basis_date)?;
+            let cap = mul(close, div(year.shares?, restated)?)?;
             let ev = add(cap, year.net_claims()?)?;
             let ebit = year.operating_income.filter(|o| *o > Decimal::ZERO)?;
             div(ev, ebit)
@@ -1698,6 +1771,13 @@ fn finish(
         r.status = F4Status::DataIncomplete;
         return;
     }
+    if let Gate::Missing(detail) = &r.fcf_gate {
+        // Never fall back to the bare 6% floor: the hurdle needs the IG yield.
+        r.status = F4Status::DataIncomplete;
+        r.reasons
+            .push(format!("FCF-yield hurdle cannot be applied: {detail}"));
+        return;
+    }
     if !in_cheapest {
         r.status = F4Status::ScreenedOut;
         r.reasons.push(format!(
@@ -1734,25 +1814,29 @@ fn finish(
             .push(format!("value-trap gate failed: {}", failed.join(", ")));
         return;
     }
-    let mut blocked = false;
-    for (name, gate) in gates {
-        if let Gate::Review(detail) = gate {
-            blocked = true;
-            review(
-                &format!("gate_{}", name.replace(' ', "_")),
-                true,
-                format!(
-                    "{}: {detail}. Does the exception in Filter 4 apply?",
-                    r.name
-                ),
-                vec![("gate", name.into())],
-            );
-        }
-        if let Gate::Missing(detail) = gate {
-            r.caveats
-                .push(format!("{name} gate not computable: {detail}"));
-        }
+    let missing: Vec<String> = gates
+        .iter()
+        .filter_map(|(name, gate)| match gate {
+            Gate::Missing(detail) => Some(format!("{name} ({detail})")),
+            _ => None,
+        })
+        .collect();
+    if !missing.is_empty() {
+        // A gate that cannot be computed is not a passed gate.
+        r.status = F4Status::DataIncomplete;
+        r.reasons.push(format!(
+            "value-trap gate not computable: {}",
+            missing.join("; ")
+        ));
+        return;
     }
+    let gate_reviews: Vec<(String, String)> = gates
+        .iter()
+        .filter_map(|(name, gate)| match gate {
+            Gate::Review(detail) => Some(((*name).to_owned(), detail.clone())),
+            _ => None,
+        })
+        .collect();
     if r.valuation.intrinsic_value_per_share.is_none() {
         r.status = F4Status::ScreenedOut;
         r.reasons.push(
@@ -1777,12 +1861,31 @@ fn finish(
         ));
         return;
     }
+    // Blocking gate questions are raised only for companies still in contention.
+    let blocked = !gate_reviews.is_empty();
+    for (name, detail) in gate_reviews {
+        review(
+            &format!("gate_{}", name.replace(' ', "_")),
+            true,
+            format!(
+                "{}: {detail}. Does the exception in Filter 4 apply?",
+                r.name
+            ),
+            vec![("gate", name)],
+        );
+    }
     if r.anchors.pe_passes == Some(false) {
+        // Anchors are not rigid screens (only FCF yield is), so the P/E
+        // question informs the owner without holding the status.
+        r.caveats.push(format!(
+            "normalized P/E {} is above the {}x anchor",
+            fmt(r.anchors.normalized_pe),
+            p.pe_max
+        ));
         if quality_exception_possible {
-            blocked = true;
             review(
                 "pe_quality_exception",
-                true,
+                false,
                 format!(
                     "{} trades at {}x normalized earnings (limit {}x, up to {}x only if Filters 1 and 2 are rated strong). Are both strong?",
                     r.name,
@@ -1792,17 +1895,10 @@ fn finish(
                 ),
                 vec![("normalized_fcf_yield", fmt(fcf_yield))],
             );
-        } else {
-            r.caveats.push(format!(
-                "normalized P/E {} is above the {}x anchor{}",
-                fmt(r.anchors.normalized_pe),
-                p.pe_max,
-                if defensive {
-                    " and the market is defensive, so no quality exception applies"
-                } else {
-                    ""
-                }
-            ));
+        } else if defensive {
+            r.caveats.push(
+                "the market is defensive (or its stance is unknown), so no P/E quality exception applies".into(),
+            );
         }
     }
     if r.valuation
@@ -1916,12 +2012,13 @@ fn peer_ev_ebit(work: &mut [Work<'_>]) {
     }
 }
 
-fn trend_ranks(work: &mut [Work<'_>], policy: &Policy) {
+fn trend_ranks(work: &mut [Work<'_>], policy: &Policy, as_of: &str) {
     let p = &policy.filter4;
     let mut returns: Vec<(String, Decimal)> = work
         .iter()
         .filter_map(|item| {
-            twelve_month_return(item.security).map(|value| (item.result.ticker.clone(), value))
+            twelve_month_return(item.security, as_of)
+                .map(|value| (item.result.ticker.clone(), value))
         })
         .collect();
     returns.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
@@ -1933,7 +2030,7 @@ fn trend_ranks(work: &mut [Work<'_>], policy: &Policy) {
         .map(|(position, (ticker, _))| (ticker.clone(), position))
         .collect();
     for item in work.iter_mut() {
-        let value = twelve_month_return(item.security);
+        let value = twelve_month_return(item.security, as_of);
         item.result.trend.twelve_month_return = value;
         item.result.trend.bottom_fifth = if count < p.min_universe_for_ranking {
             None

@@ -1501,6 +1501,11 @@ fn run_filter4(
     review_bytes.push(b'\n');
     let report = screener::weekly::render(&run, previous, None)?;
     std::fs::create_dir_all(output_dir)?;
+    // Answers are bound to one f4.json; a new run makes them stale.
+    let stale = output_dir.join(ANSWERS_FILE);
+    if stale.is_file() {
+        std::fs::remove_file(&stale)?;
+    }
     write_file(&output_dir.join(F4_FILE), &f4_bytes)?;
     write_file(&output_dir.join(REVIEW_FILE), &review_bytes)?;
     write_file(&output_dir.join(REPORT_FILE), report.as_bytes())?;
@@ -1531,6 +1536,8 @@ fn attach_answers(root: &Path, dir: &Path, answers_path: &Path) -> Result<()> {
     let answers: screener::weekly::ReviewAnswers =
         serde_json::from_slice(&read_bounded(answers_path)?)?;
     screener::weekly::validate_answers(&run, &model::sha256(&f4_bytes), &answers)?;
+    let dir = std::fs::canonicalize(dir)?;
+    let dir = dir.as_path();
     let weekly_root = dir.parent().unwrap_or(root);
     let previous = previous_week(weekly_root, &run.as_of)?;
     let report = screener::weekly::render(&run, previous.as_ref(), Some(&answers))?;
