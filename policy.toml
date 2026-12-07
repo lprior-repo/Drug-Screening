@@ -89,7 +89,7 @@ pe_quality_max = "20"                 # only if F1 and F2 are strong and FCF yie
 quality_min_fcf_yield = "0.05"
 heavy_buyback_yield = "0.03"          # P/E x P/B not applied above this buyback yield
 intangible_heavy_fraction = "0.4"     # ... or when goodwill + intangibles >= 40% of assets
-earnings_yield_anchor_blocks = true   # framework marks this anchor "required"
+earnings_yield_anchor_blocks = false  # owner choice: flag in the report, do not block
 trend_bottom_fraction = "0.2"         # entry timing: weakest fifth on 12-month trend waits
 depressed_earnings_fraction = "0.7"
 min_universe_for_ranking = 30

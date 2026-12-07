@@ -17,10 +17,10 @@ Build once: `cargo build --locked --release --bin screener`.
 ## The weekly command
 
 ```sh
-screener --store data/free weekly --as-of 2026-12-11
+screener --store data/free weekly            # or add --as-of 2026-12-11
 ```
 
-`--as-of` is the date of the SPY holdings file and the price date; use the last trading day. The command:
+`--as-of` is the date of the SPY holdings file and the price date. It defaults to the last trading day before today. The command:
 
 1. Captures the State Street SPY holdings, SEC Company Facts and filing index and text, Alpaca daily and monthly closes, and FRED's IG yield, CPI, 10-year Treasury and 3-month T-bill. It publishes one immutable snapshot.
 2. Runs Filter 4 and writes `data/free/weekly/2026-12-11/`:
@@ -47,15 +47,26 @@ screener --store data/free f4-answers --dir data/free/weekly/2026-12-11 --answer
 
 The command checks every answer against the exact `f4.json` it was written for (SHA-256), rejects unknown or duplicate items and over-long answers, and re-renders `report.md` with the notes under each question. **Statuses never change from an AI answer.** Blocking questions stay blocking until you decide. Use `screener decision` in the existing research workflow for anything you act on.
 
-## Scheduling
+## Scheduling on your computer (cron)
 
-A cron line on a machine that is on during the weekend (Saturday 07:00 local):
+1. Create `.env.screener` in the repo root (the repository ignores `.env` and `.env.*`):
 
-```cron
-0 7 * * 6  cd /path/to/Stock-Screenings && . ./.env.screener && ./target/release/screener --store data/free weekly --as-of "$(date -d 'last friday' +\%F)" >> data/free/weekly.log 2>&1
-```
+   ```sh
+   export SEC_USER_AGENT="Your Name you@example.com"
+   export APCA_API_KEY_ID="..."
+   export APCA_API_SECRET_KEY="..."
+   export FRED_API_KEY="..."
+   ```
 
-Keep the three keys and the SEC contact in `.env.screener` (the repository ignores `.env` and `.env.*`).
+2. `crontab -e` and add (Saturday 07:00 local; the machine must be on):
+
+   ```cron
+   0 7 * * 6  cd /path/to/Stock-Screenings && . ./.env.screener && ./target/release/screener --store data/free weekly >> data/free/weekly.log 2>&1
+   ```
+
+Without `--as-of`, `weekly` uses the last trading session before today from the bundled NYSE calendar, which is Friday for a Saturday run and skips holidays. That is also the date of the SPY holdings file State Street publishes. The full refresh with filing text takes a while (SEC allows 5 requests a second across about 500 companies), so leave it an hour.
+
+On Sunday, open Claude in the repo and say "run the weekly-review skill on data/free/weekly/<date>".
 
 ## What the report contains
 

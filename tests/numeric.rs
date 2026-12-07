@@ -392,7 +392,7 @@ fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
     assert_eq!(
         sha256(&serde_json::to_vec(&version_022)?),
         // Fixture snapshot embeds the policy.toml hash; updated when [filter4] was added.
-        "992b45ddb16d6ed97812dab2c57abe0c7f8af199f76f4f4850e6ff0ae7a1105e"
+        "413a57ea0ec892e8a3088eeab806bfa5b0da8dcb73239be75f9f5db26301dd2a"
     );
     let version_022_full = version_022
         .iter()

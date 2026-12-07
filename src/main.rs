@@ -193,8 +193,9 @@ enum Command {
     /// The weekly job: free refresh (SEC, Alpaca, FRED), then Filter 4 and the
     /// report under <store>/weekly/<as-of>/.
     Weekly {
+        /// Price and holdings date; defaults to the last trading session before today.
         #[arg(long)]
-        as_of: String,
+        as_of: Option<String>,
         #[arg(long)]
         captured_at: Option<String>,
         #[arg(long, default_value = "policy.toml")]
@@ -483,6 +484,19 @@ fn execute(cli: Cli) -> Result<()> {
             cape_source,
         } => {
             let owner = owner_inputs(cape.as_deref(), cape_source)?;
+            let as_of = match as_of {
+                Some(date) => date,
+                None => {
+                    let format =
+                        time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+                            .map_err(|error| Error::Invalid(error.to_string()))?;
+                    let today = time::OffsetDateTime::now_utc()
+                        .date()
+                        .format(&format)
+                        .map_err(|error| Error::Invalid(error.to_string()))?;
+                    screener::calendar::last_session_before(&today)?
+                }
+            };
             let options = RefreshOptions {
                 as_of: as_of.clone(),
                 captured_at: acquisition_time(captured_at)?,

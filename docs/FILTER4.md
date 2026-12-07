@@ -56,7 +56,7 @@ Trigger = 0.66 × value (`margin.provisional_cap`). The certainty tiers from the
 | Anchor | Rule | Effect |
 | --- | --- | --- |
 | Normalized FCF yield | ≥ max(6%, IG + 1.5) | blocks (pre-check) |
-| Earnings yield vs IG | normalized earnings yield − IG ≥ `valuation.required_ig_spread` | blocks (`anchor_failed`; `earnings_yield_anchor_blocks`) |
+| Earnings yield vs IG | normalized earnings yield − IG ≥ `valuation.required_ig_spread` | caveat (owner choice); set `earnings_yield_anchor_blocks = true` to make it `anchor_failed` |
 | Normalized P/E | ≤ 15; 15–20 goes to a blocking review only if FCF yield ≥ 5% and the market is not defensive (are F1 and F2 strong?) | caveat or review |
 | EV/EBIT | current vs median of the company's own fiscal-year-end values (raw month-end close × that year's shares) and vs the industry median | reported |
 | Net payout yield | > 0 | reported |

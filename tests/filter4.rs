@@ -494,3 +494,20 @@ fn flat_revenue_gets_no_growth_credit() -> Result<()> {
     assert!(chp.valuation.lens.starts_with("earnings power value"));
     Ok(())
 }
+
+#[test]
+fn weak_earnings_yield_is_flagged_not_blocking() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    // Earnings yield 20 / 900 ≈ 2.2%, below the 5% IG yield; cash flow still strong.
+    company.profile.net_income = 20;
+    let result = run(&universe(company), &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.anchors.earnings_yield_passes, Some(false));
+    assert_eq!(chp.status, F4Status::Pass, "{:?}", chp.reasons);
+    assert!(
+        chp.caveats
+            .iter()
+            .any(|caveat| caveat.starts_with("earnings yield anchor not met"))
+    );
+    Ok(())
+}

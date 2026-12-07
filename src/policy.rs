@@ -108,7 +108,7 @@ impl Default for Filter4Policy {
             quality_min_fcf_yield: Decimal::new(5, 2),
             heavy_buyback_yield: Decimal::new(3, 2),
             intangible_heavy_fraction: Decimal::new(4, 1),
-            earnings_yield_anchor_blocks: true,
+            earnings_yield_anchor_blocks: false,
             trend_bottom_fraction: Decimal::new(2, 1),
             depressed_earnings_fraction: Decimal::new(7, 1),
             min_universe_for_ranking: 30,

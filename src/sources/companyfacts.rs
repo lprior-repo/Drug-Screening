@@ -4,8 +4,11 @@
 //! exact fiscal period. It does not use comparative facts from later filings,
 //! infer zero, convert currency, or reconcile the result against feed data.
 //! Revenue is limited to `Revenues`; contract revenue and net sales are not
-//! interchangeable with total revenue. Net income is limited to
-//! `NetIncomeLoss`; `ProfitLoss` includes noncontrolling interests. Interest
+//! interchangeable with total revenue. Net income is `NetIncomeLoss`. Only
+//! when that is absent is it derived as `ProfitLoss` minus
+//! `NetIncomeLossAttributableToNoncontrollingInterest`, both from the same
+//! accession and period, with a named gap; `ProfitLoss` alone (which includes
+//! noncontrolling interests) is never used as net income. Interest
 //! expense uses the standalone `InterestExpense` concept (SEC definition:
 //! “Amount of the cost of borrowed funds accounted for as interest expense”);
 //! operating-only, non-operating-only, debt-only and combined interest/debt
@@ -478,6 +481,40 @@ pub fn map_companyfacts_annual(
             } else {
                 Err(FieldFailure::Missing)
             };
+            let mut derived_net_income = false;
+            let mapped = match (mapped, gaap) {
+                (
+                    Err(failure @ (FieldFailure::Missing | FieldFailure::Unsupported(_))),
+                    Some(taxonomy),
+                ) if spec.name == "netIncome"
+                    && !fiscal_year.ambiguous
+                    && duration_starts.len() <= 1 =>
+                {
+                    match net_income_from_profit_loss(
+                        taxonomy,
+                        filing,
+                        &period_end,
+                        currency.as_deref(),
+                        as_of,
+                        &duration_starts,
+                    ) {
+                        Some(value) => {
+                            derived_net_income = true;
+                            Ok(value)
+                        }
+                        None => Err(failure),
+                    }
+                }
+                (other, _) => other,
+            };
+            if derived_net_income {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: period_end.clone(),
+                    field: spec.name.into(),
+                    code: "sec_companyfacts_net_income_derived".into(),
+                    reason: "NetIncomeLoss is not reported; net income derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest from the same accession and period".into(),
+                });
+            }
             let mapped = match mapped {
                 Ok(value)
                     if SUPPLEMENTAL_FIELDS.contains(&spec.name)
@@ -858,6 +895,71 @@ fn infer_currency(
     } else {
         None
     }
+}
+
+const PROFIT_LOSS_SPEC: FieldSpec = FieldSpec {
+    name: "profitLoss",
+    concepts: &["ProfitLoss"],
+    unit: UnitKind::Currency,
+    period: PeriodKind::Duration,
+    combine: Combine::AgreeingAliases,
+    unsupported: None,
+};
+
+const NONCONTROLLING_SPEC: FieldSpec = FieldSpec {
+    name: "noncontrollingInterestIncome",
+    concepts: &["NetIncomeLossAttributableToNoncontrollingInterest"],
+    unit: UnitKind::Currency,
+    period: PeriodKind::Duration,
+    combine: Combine::AgreeingAliases,
+    unsupported: None,
+};
+
+/// Net income attributable to the parent when `NetIncomeLoss` is absent:
+/// `ProfitLoss` − `NetIncomeLossAttributableToNoncontrollingInterest`. Both
+/// must be present for the exact accession and period and share the anchor
+/// period start; otherwise nothing is derived.
+fn net_income_from_profit_loss(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    currency: Option<&str>,
+    as_of: &str,
+    anchor_starts: &BTreeSet<String>,
+) -> Option<FieldValue> {
+    let profit = map_field(gaap, &PROFIT_LOSS_SPEC, filing, period_end, currency, as_of).ok()?;
+    let minority = map_field(
+        gaap,
+        &NONCONTROLLING_SPEC,
+        filing,
+        period_end,
+        currency,
+        as_of,
+    )
+    .ok()?;
+    if profit.unit != minority.unit
+        || !supplemental_start_matches(&profit, anchor_starts)
+        || !supplemental_start_matches(&minority, anchor_starts)
+    {
+        return None;
+    }
+    let starts: BTreeSet<&str> = profit
+        .values
+        .iter()
+        .chain(minority.values.iter())
+        .filter_map(|fact| fact.start.as_deref())
+        .collect();
+    if starts.len() > 1 {
+        return None;
+    }
+    let amount = profit.amount.checked_sub(minority.amount)?;
+    let mut values = profit.values;
+    values.extend(minority.values);
+    Some(FieldValue {
+        amount,
+        unit: profit.unit,
+        values,
+    })
 }
 
 /// A supplemental duration field must use the single anchor start when one is
@@ -1324,6 +1426,12 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
     if spec.combine == Combine::SumComponents {
         transformations.push(
             "sum listed concepts once each; same accession, currency, report date, and period"
+                .into(),
+        );
+    }
+    if spec.name == "netIncome" && concepts.iter().any(|concept| concept == "ProfitLoss") {
+        transformations.push(
+            "NetIncomeLoss not reported: derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest"
                 .into(),
         );
     }
@@ -2208,6 +2316,47 @@ mod tests {
             mapped.gaps.iter().any(|gap| gap.field == "netIncome"
                 && gap.code == "sec_companyfacts_mapping_unsupported")
         );
+    }
+
+    #[test]
+    fn net_income_is_derived_only_from_profit_less_noncontrolling_interest() {
+        // Caterpillar FY2025 (accession 0000018230-26-000008) reports no
+        // NetIncomeLoss: ProfitLoss 8,882 − noncontrolling −2 = 8,884, equal to
+        // its NetIncomeLossAvailableToCommonStockholdersBasic.
+        let duration = |amount| {
+            fact(
+                json!(amount),
+                ACCESSION,
+                "10-K",
+                FILED,
+                PERIOD,
+                2024,
+                Some(START),
+            )
+        };
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let payload = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(60_000)]),
+                ("ProfitLoss", "USD", vec![duration(8_882)]),
+                (
+                    "NetIncomeLossAttributableToNoncontrollingInterest",
+                    "USD",
+                    vec![duration(-2)],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&payload, &filings, "2025-03-02") else {
+            return;
+        };
+        let net = value(&mapped, PERIOD, "netIncome").unwrap();
+        assert_eq!(net.state, SecFactState::Value);
+        assert_eq!(net.amount, Some(Decimal::from(8_884)));
+        assert!(net.concepts.contains(&"ProfitLoss".to_owned()));
+        assert!(mapped.gaps.iter().any(
+            |gap| gap.field == "netIncome" && gap.code == "sec_companyfacts_net_income_derived"
+        ));
     }
 
     #[test]

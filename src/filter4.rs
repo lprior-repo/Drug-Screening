@@ -1761,6 +1761,13 @@ fn finish(
         );
         return;
     }
+    if !p.earnings_yield_anchor_blocks && r.anchors.earnings_yield_passes == Some(false) {
+        r.caveats.push(format!(
+            "earnings yield anchor not met: normalized earnings yield exceeds the IG yield by {}, below the {} the framework calls required",
+            fmt(r.anchors.earnings_yield_spread),
+            policy.valuation.required_ig_spread
+        ));
+    }
     if p.earnings_yield_anchor_blocks && r.anchors.earnings_yield_passes == Some(false) {
         r.status = F4Status::AnchorFailed;
         r.reasons.push(format!(
