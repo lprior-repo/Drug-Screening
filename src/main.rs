@@ -4,8 +4,9 @@
 #![allow(clippy::large_unopt_stack_frames)]
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -17,6 +18,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use screener::{
     ENGINE_VERSION,
     error::{Error, Result},
+    market_evidence_store::{
+        MarketEvidenceStore, ProviderState, RawEvidence, RosterDefinition, RosterMemberInput,
+        RosterRowState,
+    },
     model::{self, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, RawPayload},
     policy, report,
     sources::{self, RefreshOptions, SecTextMode},
@@ -68,6 +73,58 @@ enum Command {
         snapshot: String,
         #[arg(long)]
         captured_at: String,
+    },
+    /// Capture exact-date closes and dated split evidence from the configured providers.
+    /// The receipt is separate from screen snapshots and never feeds a run automatically.
+    MarketEvidence {
+        #[arg(
+            long,
+            conflicts_with = "roster_csv",
+            required_unless_present = "roster_csv"
+        )]
+        symbol: Option<String>,
+        /// Strict dated CSV with ticker,name,asset_type,as_of columns.
+        #[arg(long, conflicts_with = "symbol", required_unless_present = "symbol")]
+        roster_csv: Option<PathBuf>,
+        #[arg(long = "from")]
+        split_from: String,
+        #[arg(long)]
+        as_of: String,
+        #[arg(long)]
+        captured_at: Option<String>,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        /// Limit network requests to selected providers; omitted means all three.
+        #[arg(long, value_enum, action = clap::ArgAction::Append)]
+        provider: Vec<MarketProviderArg>,
+        /// Permit documented demo credentials only for provider-approved symbols.
+        #[arg(long)]
+        demo: bool,
+        /// Hard cap for provider requests in roster mode; must cover the bounded price/split calls.
+        #[arg(long, requires = "roster_csv")]
+        request_budget: Option<usize>,
+    },
+    /// Verify and export a previously archived market-evidence receipt without network access.
+    MarketEvidenceReplay {
+        #[arg(long)]
+        receipt: String,
+        /// Treat --receipt as a roster-run ID and verify all member/receipt links.
+        #[arg(long)]
+        roster: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare two immutable market-evidence receipts for value and coverage drift.
+    MarketEvidenceCompare {
+        #[arg(long)]
+        left: String,
+        #[arg(long)]
+        right: String,
+    },
+    /// Deliberately clear a persisted provider hold after reviewing its 429 response.
+    MarketEvidenceClearCooldown {
+        #[arg(long, value_enum)]
+        provider: MarketProviderArg,
     },
     /// Show universe, financial data and questionnaire coverage.
     Coverage {
@@ -284,6 +341,14 @@ enum ExportFormat {
     Csv,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MarketProviderArg {
+    Fmp,
+    #[value(name = "twelve-data")]
+    TwelveData,
+    Eodhd,
+}
+
 fn main() -> ExitCode {
     match execute(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -341,8 +406,572 @@ fn execute(cli: Cli) -> Result<()> {
             snapshot,
             captured_at,
         } => derive_sec_snapshot(&cli.store, &snapshot, &captured_at),
+        Command::MarketEvidence {
+            symbol,
+            roster_csv,
+            split_from,
+            as_of,
+            captured_at,
+            policy,
+            provider,
+            demo,
+            request_budget,
+        } => market_evidence_capture(MarketEvidenceRequest {
+            root: &cli.store,
+            symbol: symbol.as_deref(),
+            roster_path: roster_csv.as_deref(),
+            split_from: &split_from,
+            as_of: &as_of,
+            captured_at,
+            policy_path: &policy,
+            provider_args: &provider,
+            demo,
+            request_budget,
+        }),
+        Command::MarketEvidenceReplay {
+            receipt,
+            roster,
+            output,
+        } => market_evidence_replay(&cli.store, &receipt, roster, output.as_deref()),
+        Command::MarketEvidenceCompare { left, right } => {
+            market_evidence_compare(&cli.store, &left, &right)
+        }
+        Command::MarketEvidenceClearCooldown { provider } => {
+            clear_market_cooldown(&cli.store, provider)
+        }
         other => read_command(&cli.store, other),
     }
+}
+
+struct MarketEvidenceRequest<'a> {
+    root: &'a Path,
+    symbol: Option<&'a str>,
+    roster_path: Option<&'a Path>,
+    split_from: &'a str,
+    as_of: &'a str,
+    captured_at: Option<String>,
+    policy_path: &'a Path,
+    provider_args: &'a [MarketProviderArg],
+    demo: bool,
+    request_budget: Option<usize>,
+}
+
+fn market_evidence_capture(request: MarketEvidenceRequest<'_>) -> Result<()> {
+    let MarketEvidenceRequest {
+        root,
+        symbol,
+        roster_path,
+        split_from,
+        as_of,
+        captured_at,
+        policy_path,
+        provider_args,
+        demo,
+        request_budget,
+    } = request;
+    model::validate_date(as_of)?;
+    model::validate_date(split_from)?;
+    if split_from > as_of {
+        return Err(Error::Invalid("--from must be on or before --as-of".into()));
+    }
+    let captured_at = match (roster_path, captured_at) {
+        (Some(_), Some(value)) => {
+            validate_market_capture_time(&value)?;
+            value
+        }
+        (Some(_), None) => {
+            return Err(Error::Invalid(
+                "--captured-at is required for resumable roster capture".into(),
+            ));
+        }
+        (None, Some(value)) => {
+            validate_market_capture_time(&value)?;
+            value
+        }
+        (None, None) => acquisition_time(None)?,
+    };
+    if roster_path.is_some() && demo {
+        return Err(Error::Invalid(
+            "--demo is restricted to explicit single-symbol controls".into(),
+        ));
+    }
+    let providers = selected_market_providers(provider_args)?;
+    let (policy, _) = policy::load(policy_path)?;
+    let mut archive = MarketEvidenceStore::open(root)?;
+    if let Some(symbol) = symbol {
+        if roster_path.is_some() || request_budget.is_some() {
+            return Err(Error::Invalid(
+                "single-symbol capture cannot use roster-only options".into(),
+            ));
+        }
+        let capture = sources::acquire_market_evidence(
+            &policy,
+            &providers,
+            symbol,
+            split_from,
+            as_of,
+            &captured_at,
+            demo,
+            &mut archive,
+        )?;
+        let stored = capture.into_stored_capture(&captured_at)?;
+        let id = archive.archive_capture(&stored)?;
+        let report = archive.verify(&id)?;
+        emit(&format!(
+            "Market evidence receipt: {id}\nVerified: {} provider(s), {} raw payload(s), {} close row(s), {} split event(s).\n",
+            report.provider_count,
+            report.payload_count,
+            report.price_row_count,
+            report.split_row_count
+        ))
+    } else if let Some(roster_path) = roster_path {
+        let request_budget = request_budget
+            .ok_or_else(|| Error::Invalid("--request-budget is required in roster mode".into()))?;
+        capture_market_roster(MarketRosterCaptureRequest {
+            roster_path,
+            split_from,
+            as_of,
+            captured_at: &captured_at,
+            policy: &policy,
+            providers: &providers,
+            request_budget,
+            archive: &mut archive,
+        })
+    } else {
+        Err(Error::Invalid(
+            "provide exactly one of --symbol or --roster-csv".into(),
+        ))
+    }
+}
+
+fn validate_market_capture_time(value: &str) -> Result<()> {
+    model::validate_timestamp(value)?;
+    let parsed = parse_rfc3339(value)?;
+    if parsed > time::OffsetDateTime::now_utc() {
+        return Err(Error::Invalid(
+            "--captured-at cannot be in the future for a live market capture".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn selected_market_providers(
+    requested: &[MarketProviderArg],
+) -> Result<Vec<sources::MarketProvider>> {
+    let mut selected = BTreeSet::new();
+    if requested.is_empty() {
+        selected.extend([
+            sources::MarketProvider::Fmp,
+            sources::MarketProvider::TwelveData,
+            sources::MarketProvider::Eodhd,
+        ]);
+    } else {
+        for provider in requested {
+            let provider = match provider {
+                MarketProviderArg::Fmp => sources::MarketProvider::Fmp,
+                MarketProviderArg::TwelveData => sources::MarketProvider::TwelveData,
+                MarketProviderArg::Eodhd => sources::MarketProvider::Eodhd,
+            };
+            if !selected.insert(provider) {
+                return Err(Error::Invalid(
+                    "the same --provider cannot be selected twice".into(),
+                ));
+            }
+        }
+    }
+    Ok(selected.into_iter().collect())
+}
+
+#[derive(Clone, Debug)]
+struct ParsedRosterRow {
+    member: RosterMemberInput,
+    equity: bool,
+    reason: Option<String>,
+}
+
+struct MarketRosterCaptureRequest<'a> {
+    roster_path: &'a Path,
+    split_from: &'a str,
+    as_of: &'a str,
+    captured_at: &'a str,
+    policy: &'a policy::Policy,
+    providers: &'a [sources::MarketProvider],
+    request_budget: usize,
+    archive: &'a mut MarketEvidenceStore,
+}
+
+fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> {
+    let MarketRosterCaptureRequest {
+        roster_path,
+        split_from,
+        as_of,
+        captured_at,
+        policy,
+        providers,
+        request_budget,
+        archive,
+    } = request;
+    let (roster_bytes, parsed_rows) = read_market_roster(roster_path, as_of)?;
+    let unique_equities = parsed_rows
+        .iter()
+        .filter(|row| row.equity)
+        .map(|row| row.member.symbol.clone())
+        .collect::<BTreeSet<_>>();
+    let maximum_requests = unique_equities
+        .len()
+        .checked_mul(providers.len())
+        .and_then(|count| count.checked_mul(2))
+        .ok_or_else(|| Error::Limit("market roster request estimate overflow".into()))?;
+    if request_budget < maximum_requests || request_budget == 0 {
+        return Err(Error::Invalid(format!(
+            "--request-budget must cover at least {maximum_requests} possible provider requests for this roster"
+        )));
+    }
+    let members = parsed_rows
+        .iter()
+        .map(|row| row.member.clone())
+        .collect::<Vec<_>>();
+    let provider_ids = providers
+        .iter()
+        .map(|provider| provider.id().to_owned())
+        .collect::<Vec<_>>();
+    let definition = RosterDefinition {
+        from_date: split_from.into(),
+        as_of: as_of.into(),
+        captured_at: captured_at.into(),
+        providers: provider_ids,
+        source: RawEvidence {
+            source: "local:market-evidence-roster.csv".into(),
+            retrieved_at: captured_at.into(),
+            bytes: roster_bytes,
+        },
+        members,
+    };
+    let roster_id = archive.begin_roster(&definition)?;
+    let mut stored = archive.roster(&roster_id)?;
+    let mut receipt_by_symbol = BTreeMap::<String, (RosterRowState, String, Option<String>)>::new();
+    for row in &stored.rows {
+        if row.state == RosterRowState::Captured
+            && let Some(receipt) = row.receipt_id.as_ref()
+        {
+            receipt_by_symbol.insert(
+                row.symbol.clone(),
+                (RosterRowState::Captured, receipt.clone(), None),
+            );
+        }
+    }
+    let mut attempted_symbols = receipt_by_symbol.keys().cloned().collect::<BTreeSet<_>>();
+    for (ordinal, parsed) in parsed_rows.iter().enumerate() {
+        let row_state = stored
+            .rows
+            .get(ordinal)
+            .ok_or_else(|| Error::Integrity("market roster row index missing".into()))?
+            .state;
+        if matches!(
+            row_state,
+            RosterRowState::Captured | RosterRowState::Excluded
+        ) {
+            continue;
+        }
+        let ordinal =
+            u32::try_from(ordinal).map_err(|_| Error::Limit("market roster ordinal".into()))?;
+        if !parsed.equity {
+            let state = if parsed
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("unsupported"))
+            {
+                RosterRowState::Blocked
+            } else {
+                RosterRowState::Excluded
+            };
+            archive.record_roster_row(
+                &roster_id,
+                ordinal,
+                state,
+                None,
+                parsed.reason.as_deref(),
+                captured_at,
+            )?;
+            continue;
+        }
+        if let Some((state, existing, reason)) = receipt_by_symbol.get(&parsed.member.symbol) {
+            archive.record_roster_row(
+                &roster_id,
+                ordinal,
+                *state,
+                Some(existing),
+                reason.as_deref(),
+                captured_at,
+            )?;
+            continue;
+        }
+        if !attempted_symbols.insert(parsed.member.symbol.clone()) {
+            archive.record_roster_row(
+                &roster_id,
+                ordinal,
+                RosterRowState::Blocked,
+                None,
+                Some("duplicate ticker already attempted; provider requests were not repeated"),
+                captured_at,
+            )?;
+            continue;
+        }
+        let result = sources::acquire_market_evidence(
+            policy,
+            providers,
+            &parsed.member.symbol,
+            split_from,
+            as_of,
+            captured_at,
+            false,
+            archive,
+        );
+        match result {
+            Ok(capture) => {
+                let stored_capture = capture.into_stored_capture(captured_at)?;
+                let receipt = archive.archive_capture(&stored_capture)?;
+                let has_successful_provider = stored_capture
+                    .providers
+                    .iter()
+                    .any(|provider| provider.state == ProviderState::Success);
+                let (state, reason) = if has_successful_provider {
+                    (RosterRowState::Captured, None)
+                } else {
+                    (
+                        RosterRowState::Blocked,
+                        Some(blocked_market_receipt_reason(&stored_capture)),
+                    )
+                };
+                archive.record_roster_row(
+                    &roster_id,
+                    ordinal,
+                    state,
+                    Some(&receipt),
+                    reason.as_deref(),
+                    captured_at,
+                )?;
+                receipt_by_symbol.insert(parsed.member.symbol.clone(), (state, receipt, reason));
+            }
+            Err(error) => {
+                let detail = sanitize_market_error(&error.to_string());
+                archive.record_roster_row(
+                    &roster_id,
+                    ordinal,
+                    RosterRowState::Failed,
+                    None,
+                    Some(&detail),
+                    captured_at,
+                )?;
+            }
+        }
+        stored = archive.roster(&roster_id)?;
+    }
+    let status = archive.finalize_roster(&roster_id)?;
+    let report = archive.verify_roster(&roster_id)?;
+    emit(&format!(
+        "Roster evidence ID: {roster_id}\nStatus: {status:?}\nRows: {} expected, {} processed, {} captured, {} excluded, {} failed, {} blocked, {} pending.\n",
+        report.expected,
+        report.processed,
+        report.captured,
+        report.excluded,
+        report.failed,
+        report.blocked,
+        report.pending
+    ))
+}
+
+fn read_market_roster(path: &Path, as_of: &str) -> Result<(Vec<u8>, Vec<ParsedRosterRow>)> {
+    const MAX_ROSTER_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_ROSTER_ROWS: usize = 5_000;
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > MAX_ROSTER_BYTES {
+        return Err(Error::Limit("market roster exceeds byte limit".into()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_ROSTER_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).map_err(|_| Error::Limit("roster length".into()))?
+        > MAX_ROSTER_BYTES
+    {
+        return Err(Error::Limit("market roster exceeds byte limit".into()));
+    }
+    let mut csv = csv::ReaderBuilder::new()
+        .flexible(false)
+        .trim(csv::Trim::All)
+        .from_reader(bytes.as_slice());
+    let headers = csv.headers()?.clone();
+    let expected = ["ticker", "name", "asset_type", "as_of"];
+    if headers.len() != expected.len()
+        || expected
+            .iter()
+            .enumerate()
+            .any(|(index, expected)| headers.get(index) != Some(*expected))
+    {
+        return Err(Error::Invalid(
+            "roster CSV requires ordered headers ticker,name,asset_type,as_of".into(),
+        ));
+    }
+    let mut rows = Vec::new();
+    for (index, result) in csv.records().enumerate() {
+        if index >= MAX_ROSTER_ROWS {
+            return Err(Error::Limit("market roster row limit".into()));
+        }
+        let record = result?;
+        let ticker = checked_roster_field(record.get(0), "ticker", true)?;
+        let name = checked_roster_field(record.get(1), "name", false)?;
+        let kind = checked_roster_field(record.get(2), "asset_type", false)?.to_ascii_lowercase();
+        let row_date = checked_roster_field(record.get(3), "as_of", true)?;
+        model::validate_date(&row_date)?;
+        if row_date != as_of {
+            return Err(Error::Invalid(format!(
+                "roster row {} date differs from --as-of",
+                index.saturating_add(2)
+            )));
+        }
+        let ticker = ticker.to_ascii_uppercase();
+        let equity_symbol = ticker.len() <= 24
+            && ticker.bytes().all(|byte| {
+                byte.is_ascii_uppercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'-' | b'/')
+            });
+        let (equity, reason) = match kind.as_str() {
+            "equity" if equity_symbol => (true, None),
+            "equity" => (false, Some("unsupported equity ticker syntax".into())),
+            "cash" | "contra" | "non_equity" => (
+                false,
+                Some(format!("roster classifies this member as {kind}")),
+            ),
+            "" | "unknown" => (false, Some("unsupported or unknown asset type".into())),
+            _ => (false, Some(format!("unsupported asset type: {kind}"))),
+        };
+        rows.try_reserve(1)
+            .map_err(|_| Error::Limit("market roster row allocation".into()))?;
+        rows.push(ParsedRosterRow {
+            member: RosterMemberInput {
+                symbol: ticker,
+                name: (!name.is_empty()).then_some(name),
+                classification: (!kind.is_empty()).then_some(kind),
+            },
+            equity,
+            reason,
+        });
+    }
+    if rows.is_empty() {
+        return Err(Error::Invalid("market roster contains no rows".into()));
+    }
+    Ok((bytes, rows))
+}
+
+fn checked_roster_field(value: Option<&str>, name: &str, required: bool) -> Result<String> {
+    let value = value.unwrap_or_default().trim();
+    if value.len() > 256 || value.chars().any(char::is_control) || (required && value.is_empty()) {
+        return Err(Error::Invalid(format!("invalid market roster {name}")));
+    }
+    Ok(value.into())
+}
+
+fn sanitize_market_error(value: &str) -> String {
+    let value = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(240)
+        .collect::<String>();
+    if value.is_empty() {
+        "market capture failed; details suppressed".into()
+    } else {
+        value
+    }
+}
+
+fn blocked_market_receipt_reason(
+    capture: &screener::market_evidence_store::MarketCapture,
+) -> String {
+    let summary = capture
+        .providers
+        .iter()
+        .map(|provider| {
+            let detail = provider
+                .detail
+                .as_deref()
+                .unwrap_or("provider returned no successful response");
+            format!("{} {:?}: {detail}", provider.provider, provider.state)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    sanitize_market_error(&format!("no successful provider response; {summary}"))
+}
+
+fn market_evidence_replay(
+    root: &Path,
+    id: &str,
+    roster: bool,
+    output: Option<&Path>,
+) -> Result<()> {
+    let archive = MarketEvidenceStore::open_read_only(root)?;
+    if roster {
+        let report = archive.verify_roster(id)?;
+        let stored = archive.roster(id)?;
+        let output_value = serde_json::json!({
+            "id": id,
+            "status": report.status,
+            "expected": report.expected,
+            "processed": report.processed,
+            "captured": report.captured,
+            "excluded": report.excluded,
+            "failed": report.failed,
+            "blocked": report.blocked,
+            "pending": report.pending,
+            "source_hash": stored.source_hash,
+            "rows": stored.rows,
+            "network_requests": false,
+        });
+        let bytes = serde_json::to_vec_pretty(&output_value)?;
+        if let Some(path) = output {
+            write_export(path, &bytes)?;
+        } else {
+            emit(
+                std::str::from_utf8(&bytes)
+                    .map_err(|_| Error::Invalid("roster replay UTF-8".into()))?,
+            )?;
+        }
+    } else {
+        let report = archive.verify(id)?;
+        if let Some(path) = output {
+            archive.export_by_id(id, path)?;
+        } else {
+            emit(&format!(
+                "Verified market receipt {id}: {} providers, {} payloads, {} close observations, {} provider split observations; no network request.\n",
+                report.provider_count,
+                report.payload_count,
+                report.price_row_count,
+                report.split_row_count
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn market_evidence_compare(root: &Path, left: &str, right: &str) -> Result<()> {
+    let archive = MarketEvidenceStore::open_read_only(root)?;
+    let comparison = archive.compare(left, right)?;
+    emit(&format!("{}\n", serde_json::to_string_pretty(&comparison)?))
+}
+
+fn clear_market_cooldown(root: &Path, selected: MarketProviderArg) -> Result<()> {
+    let provider = match selected {
+        MarketProviderArg::Fmp => sources::MarketProvider::Fmp,
+        MarketProviderArg::TwelveData => sources::MarketProvider::TwelveData,
+        MarketProviderArg::Eodhd => sources::MarketProvider::Eodhd,
+    };
+    let mut archive = MarketEvidenceStore::open(root)?;
+    archive.clear_cooldown(provider)?;
+    emit(&format!(
+        "Cleared persistent {} request cooldown in the local market-evidence store.\n",
+        provider.id()
+    ))
 }
 
 fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Result<()> {
@@ -680,4 +1309,58 @@ fn write_export(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod market_evidence_cli_tests {
+    use super::*;
+
+    #[test]
+    fn market_capture_time_rejects_future_but_allows_fixed_past_timestamp() {
+        assert!(validate_market_capture_time("2999-01-01T00:00:00Z").is_err());
+        assert!(validate_market_capture_time("2000-01-01T00:00:00Z").is_ok());
+    }
+
+    #[test]
+    fn dated_roster_marks_cash_and_contra_without_quote_requests() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("members.csv");
+        std::fs::write(
+            &path,
+            "ticker,name,asset_type,as_of\nAAPL,Apple Inc,equity,2026-12-07\n-,US Dollar,cash,2026-12-07\n2602335D,Example Contra,contra,2026-12-07\n",
+        )
+        .expect("write roster");
+        let (raw, rows) = read_market_roster(&path, "2026-12-07").expect("read dated roster");
+        assert!(!raw.is_empty());
+        assert_eq!(rows.len(), 3);
+        assert!(rows.first().is_some_and(|row| row.equity));
+        assert!(rows.get(1).is_some_and(|row| {
+            !row.equity
+                && row
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("cash"))
+        }));
+        assert!(rows.get(2).is_some_and(|row| {
+            !row.equity
+                && row
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("contra"))
+        }));
+    }
+
+    #[test]
+    fn roster_rejects_mixed_dates_and_bad_headers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("members.csv");
+        std::fs::write(
+            &path,
+            "ticker,name,asset_type,as_of\nAAPL,Apple Inc,equity,2026-12-06\n",
+        )
+        .expect("write roster");
+        assert!(read_market_roster(&path, "2026-12-07").is_err());
+        std::fs::write(&path, "ticker,name\nAAPL,Apple Inc\n").expect("write bad roster");
+        assert!(read_market_roster(&path, "2026-12-07").is_err());
+    }
 }

@@ -1627,8 +1627,17 @@ impl DurableRequestControl for MarketEvidenceStore {
                 if let Some(next_allowed) = next_allowed.as_deref().map(parse_utc).transpose()?
                     && next_allowed > now
                 {
-                    let delay = std::time::Duration::try_from(next_allowed - now)
-                        .map_err(|_| Error::Invalid("provider spacing delay is invalid".into()))?;
+                    let delay_nanos = next_allowed
+                        .unix_timestamp_nanos()
+                        .checked_sub(now.unix_timestamp_nanos())
+                        .filter(|nanos| *nanos > 0)
+                        .ok_or_else(|| {
+                            Error::Invalid("provider spacing delay is invalid".into())
+                        })?;
+                    let delay =
+                        std::time::Duration::from_nanos(u64::try_from(delay_nanos).map_err(
+                            |_| Error::Invalid("provider spacing delay is too large".into()),
+                        )?);
                     transaction.commit()?;
                     std::thread::sleep(delay);
                     continue;
@@ -1815,6 +1824,7 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
         provider.prices.sort_by(|a, b| a.date.cmp(&b.date));
         provider.splits.sort_by(|a, b| a.date.cmp(&b.date));
         provider.gaps.sort();
+        provider.gaps.dedup();
         provider.conflicts.sort();
         match &provider.close_date_validation {
             CloseDateValidation::Matched {
@@ -2298,6 +2308,23 @@ mod tests {
         store.verify(&id)?;
         let replay = store.replay(&id)?;
         assert_eq!(replay.capture.providers[0].gaps, capture.providers[0].gaps);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_provider_gaps_are_deduplicated_before_indexing() -> Result<()> {
+        let temp = tempdir()?;
+        let mut capture = sample_capture("2026-12-07T12:00:00Z");
+        let gap = EvidenceGap {
+            code: "provider_not_configured".into(),
+            detail: "credential unavailable".into(),
+        };
+        capture.providers[0].gaps = vec![gap.clone(), gap];
+        let mut store = MarketEvidenceStore::open(temp.path())?;
+        let id = store.archive_capture(&capture)?;
+        store.verify(&id)?;
+        let replay = store.replay(&id)?;
+        assert_eq!(replay.capture.providers[0].gaps.len(), 1);
         Ok(())
     }
 

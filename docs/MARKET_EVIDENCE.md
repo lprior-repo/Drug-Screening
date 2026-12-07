@@ -6,7 +6,7 @@ The command's `--store` argument remains the parent store root. Market-evidence 
 
 ## Capture one security or a dated roster
 
-Set `--as-of` to the exact daily-bar date to capture and `--from` to the start of the split-event request. Use an explicit provider set and capture timestamp when you need repeatable request inputs. The date is not a promise that each provider can return that date: if a provider has no exact-date close, the receipt records it as unavailable instead of substituting an older bar.
+Set `--as-of` to the exact daily-bar date to capture and `--from` to the start of the split-event request. Use an explicit provider set and capture timestamp when you need repeatable request inputs. When `--captured-at` is omitted for a single-symbol request, the CLI records its current UTC time. A supplied timestamp may be fixed in the past but cannot be in the future; roster runs use a fixed timestamp so resumed rows share one capture identity. The date is not a promise that each provider can return that date: if a provider has no exact-date close, the receipt records it as unavailable instead of substituting an older bar.
 
 ```sh
 STORE=data/free
@@ -25,7 +25,7 @@ screener --store "$STORE" market-evidence \
   --provider eodhd
 ```
 
-For roster mode, supply a dated CSV with the exact ordered header `ticker,name,asset_type,as_of`. Each row's date must equal `--as-of`; the file is limited to 2 MiB and 5,000 rows. Keep the roster and its source with the receipt. The CSV is an operator-supplied list; it does not prove index membership. `--captured-at` is required for resumable roster capture. `--request-budget` must be at least `2 × distinct equity tickers × selected providers` before any request is made. The collector makes at most two calls per provider and ticker (price and splits), without pagination or retries; too-small budgets are rejected before network access.
+For roster mode, supply a dated CSV with the exact ordered header `ticker,name,asset_type,as_of`. Each row's date must equal `--as-of`; the file is limited to 2 MiB and 5,000 rows. Keep the roster and its source with the receipt. The CSV is an operator-supplied list; it does not prove index membership. `--captured-at` is required for resumable roster capture. `--request-budget` is a hard cap and must be at least `2 × distinct equity tickers × selected providers` before any request is made. The bounded market-evidence path makes at most one close request and one split request per selected provider and distinct ticker, without pagination or retries; a failed response is retained as a gap. A 429 stops the affected provider immediately and persists its hold; too-small budgets are rejected before network access.
 
 ```sh
 read -r -p 'Dated roster CSV path: ' ROSTER_CSV
@@ -43,13 +43,13 @@ screener --store "$STORE" market-evidence \
 
 Set credentials through the process environment: `FMP_API_KEY`, `TWELVE_DATA_API_KEY`, and `EODHD_API_KEY`. The provider option restricts which services are selected; without it the command selects all three. A missing key is recorded as `NotConfigured` without sending a request. `FMP_API_KEY` may require a paid plan for the requested history. The optional `--demo` mode is limited to provider-approved AAPL examples from Twelve Data and EODHD; it is not available for roster captures. Do not put key values in command arguments, CSVs, or checked-in files.
 
-The HTTP collector applies a provider cooldown after 429 responses. It uses `Retry-After` up to 900 seconds, or a 60-second default when that header is absent or invalid. A delay that cannot be represented within this bound creates a persisted indefinite provider hold; the actual wait is unknown. Inspect the response and provider limits before deliberately clearing it:
+The HTTP collector applies a provider cooldown after 429 responses. It uses `Retry-After` up to 900 seconds, or a 60-second default when that header is absent or invalid. Ordinary per-provider spacing is waited out automatically and is not treated as a provider 429. A delay that cannot be represented within this bound creates a persisted indefinite provider hold; the actual wait is unknown. Inspect the response and provider limits before deliberately clearing it:
 
 ```sh
 screener --store "$STORE" market-evidence-clear-cooldown --provider twelve-data
 ```
 
-A provider cooldown can leave a receipt with explicit gaps. The request budget is a preflight bound, not a request to stop partway through capture.
+A provider cooldown can leave a receipt with explicit gaps. The request cap is checked before network access; an insufficient cap rejects the roster before partial capture begins.
 
 ## Replay, compare, and refetch later
 
@@ -80,7 +80,9 @@ Use explicit providers and date bounds for both captures. The manifest is determ
 
 ## What a price or split observation means
 
-The parser accepts only a close dated exactly `--as-of`. It preserves the raw decimal, provider symbol metadata when returned, request symbol when the response does not echo one, currency evidence, adjustment basis, response hash, retrieval timestamp, and JSON pointer. Twelve Data must be queried with `interval=1day` and `adjust=none`; its response does not echo the adjustment request, so the raw basis is request-backed. EODHD uses `close`, not `adjusted_close`; its `.US` market suffix is retained as request-derived currency context when the response omits currency.
+The parser accepts only a close dated exactly `--as-of`. It preserves the raw decimal, provider symbol metadata when returned, request symbol when the response does not echo one, currency evidence, adjustment basis, response hash, retrieval timestamp, and JSON pointer. Twelve Data is queried with `interval=1day`, `adjust=none`, and an exclusive end date of the calendar day after `--as-of`; both quote and split parsers still reject rows dated after the requested as-of date. Its response does not echo the adjustment request, so the raw basis is request-backed. EODHD uses `close`, not `adjusted_close`; its `.US` market suffix is retained as request-derived currency context when the response omits currency.
+
+FMP's non-split-adjusted endpoint returns its documented `adjClose` field. The receipt preserves that source-field basis, but FMP does not report currency on this route; the amount is therefore not marked usable as a raw USD close until currency is independently established.
 
 Split ratios are stored as new shares over old shares. Twelve Data's `from_factor/to_factor` supplies that share multiplier; its separate `ratio` is the inverse price-adjustment ratio and is checked for consistency. EODHD's `split` field is parsed as `new_shares/old_shares`.
 

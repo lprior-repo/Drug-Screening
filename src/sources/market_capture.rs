@@ -526,7 +526,10 @@ pub fn acquire_market_evidence(
     }
 
     let mut provider = Provider::live_market_evidence(policy, selection, allow_demo);
-    let mut collector = Collector::new(policy.data.max_attempts, None);
+    // The roster request budget counts each provider's price and split
+    // request. Do not retry this isolated evidence path: a failed attempt is
+    // retained as a gap, which keeps the per-symbol bound exact.
+    let mut collector = Collector::new(1, None);
     let mut outcomes = Vec::new();
     outcomes
         .try_reserve(selection.len())
@@ -1130,10 +1133,10 @@ fn market_adjustment_basis(basis: AdjustmentBasis) -> MarketAdjustmentBasis {
 fn market_price_basis(basis: MarketAdjustmentBasis) -> PriceBasis {
     match basis {
         MarketAdjustmentBasis::RawRequested => PriceBasis::Raw,
-        // The FMP route is non-split-adjusted, but its documented value field
-        // is `adjClose`; retain the observed close with unresolved effective
-        // basis rather than silently claiming the field is raw.
-        MarketAdjustmentBasis::RawProviderField => PriceBasis::Unknown,
+        // These provider routes document their selected fields as
+        // non-split-adjusted closes. Currency remains a separate check for
+        // raw USD usability, especially for FMP which does not report it.
+        MarketAdjustmentBasis::RawProviderField => PriceBasis::Raw,
         MarketAdjustmentBasis::AdjustedRequested | MarketAdjustmentBasis::Unknown => {
             PriceBasis::Unknown
         }
@@ -1337,10 +1340,14 @@ fn fmp_split_rows(
 #[cfg(test)]
 mod tests {
     use super::{
-        MarketAdjustmentBasis, compare_split_ratios, market_price_basis, request_for,
-        stored_adjustment_request, stored_market_gap, validate_market_symbol,
+        MarketAdjustmentBasis, MarketPriceStatus, compare_split_ratios, fmp_price_row,
+        market_price_basis, request_for, stored_adjustment_request, stored_market_gap,
+        validate_market_symbol,
     };
-    use crate::{model::Dataset, sources::transport::Service};
+    use crate::{
+        model::{Dataset, Observation, Provenance, RawPayload},
+        sources::transport::Service,
+    };
     use rust_decimal::Decimal;
 
     #[test]
@@ -1474,15 +1481,52 @@ mod tests {
     }
 
     #[test]
-    fn fmp_provider_field_keeps_unknown_effective_price_basis() {
+    fn non_split_adjusted_provider_field_keeps_price_basis_separate_from_currency() {
         assert_eq!(
             market_price_basis(MarketAdjustmentBasis::RawProviderField),
-            crate::market_evidence_store::PriceBasis::Unknown
+            crate::market_evidence_store::PriceBasis::Raw
         );
         assert_eq!(
             stored_adjustment_request(MarketAdjustmentBasis::RawProviderField),
             crate::market_evidence_store::AdjustmentRequest::RawProviderField
         );
+    }
+
+    #[test]
+    fn fmp_non_split_adjusted_close_is_not_usd_eligible_without_currency()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let payload = RawPayload::new(
+            "fmp/historical-price-eod/non-split-adjusted",
+            Dataset::Prices,
+            Some("AAPL".into()),
+            "2026-12-07T18:00:00Z",
+            b"[]".to_vec(),
+        )?;
+        let observation = Observation::Value {
+            amount: Decimal::new(49924, 2),
+            provenance: Provenance {
+                payload_hash: payload.reference.hash.clone(),
+                source: payload.reference.source.clone(),
+                location: "/0/adjClose".into(),
+                fiscal_period: None,
+                unit: "provider_reported".into(),
+                retrieved_at: payload.reference.retrieved_at.clone(),
+                transformations: vec![],
+            },
+        };
+        let MarketPriceStatus::Observed {
+            currency,
+            raw_usd_close_usable,
+            adjustment_basis,
+            ..
+        } = fmp_price_row(&observation, Some("2020-08-28".into()), &payload, "AAPL")
+        else {
+            return Err(crate::error::Error::Invalid("FMP fixture was not observed".into()).into());
+        };
+        assert_eq!(currency, None);
+        assert!(!raw_usd_close_usable);
+        assert_eq!(adjustment_basis, MarketAdjustmentBasis::RawProviderField);
+        Ok(())
     }
 
     #[test]
