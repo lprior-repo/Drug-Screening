@@ -6,15 +6,18 @@ mod collect;
 mod companyfacts;
 mod enrich;
 mod entities;
+mod eodhd;
 mod fmp;
 mod fred;
 pub mod free;
+mod market_evidence;
 mod parse;
 mod reconcile;
 mod sec;
 mod share_basis;
 mod sponsor;
 mod transport;
+mod twelve_data;
 mod universe;
 
 use std::path::PathBuf;
