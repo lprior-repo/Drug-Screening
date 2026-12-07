@@ -137,9 +137,12 @@ pub(super) fn ratio_is_consistent(
         return false;
     };
     let tolerance = Decimal::new(1, 4);
+    let Some(negative_tolerance) = Decimal::ZERO.checked_sub(tolerance) else {
+        return false;
+    };
     product
         .checked_sub(Decimal::ONE)
-        .is_some_and(|difference| difference >= -tolerance && difference <= tolerance)
+        .is_some_and(|difference| difference >= negative_tolerance && difference <= tolerance)
 }
 
 pub(super) fn matching_symbol(requested: &str, returned: &str) -> bool {
@@ -147,8 +150,7 @@ pub(super) fn matching_symbol(requested: &str, returned: &str) -> bool {
         value
             .strip_suffix(".US")
             .unwrap_or(value)
-            .replace('/', ".")
-            .replace(' ', ".")
+            .replace(['/', ' '], ".")
     };
     normalized(requested) == normalized(returned)
 }
@@ -188,6 +190,7 @@ pub(super) fn raw_price(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Parsers also support adjusted-response validation in offline audits.
 pub(super) enum RequestedAdjustment {
     Raw,
     Adjusted,

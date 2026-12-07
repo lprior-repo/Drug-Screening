@@ -56,8 +56,6 @@ pub(super) fn parse_market_data(
         } else {
             UnavailableReason::MissingProviderMetadata
         })
-    } else if meta.is_none() {
-        PriceEvidence::Unavailable(UnavailableReason::MissingProviderMetadata)
     } else if meta.and_then(|meta| maybe_text(meta.get("type"))).is_none() {
         PriceEvidence::Unavailable(UnavailableReason::MissingProviderMetadata)
     } else if meta
