@@ -603,12 +603,26 @@ fn acquire_one_provider(
             .get(first_gap..)
             .ok_or_else(|| Error::Integrity("market provider gap range absent".into()))?
             .iter()
-            .map(|gap| EvidenceGap {
-                code: gap.code.clone(),
-                detail: gap.detail.clone(),
-            })
+            .map(stored_market_gap)
             .collect(),
     })
+}
+
+fn stored_market_gap(gap: &Gap) -> EvidenceGap {
+    EvidenceGap {
+        code: gap.code.clone(),
+        // The evidence-gap index key is `(provider, code, detail)`. Preserve
+        // dataset identity so equal price/split failures both survive.
+        detail: format!("[{}] {}", market_dataset_name(&gap.dataset), gap.detail),
+    }
+}
+
+fn market_dataset_name(dataset: &Dataset) -> &'static str {
+    match dataset {
+        Dataset::Prices => "prices",
+        Dataset::Splits => "splits",
+        _ => "market",
+    }
 }
 
 struct FetchResult {
@@ -1310,7 +1324,7 @@ fn fmp_split_rows(
 mod tests {
     use super::{
         MarketAdjustmentBasis, compare_split_ratios, market_price_basis, request_for,
-        stored_adjustment_request, validate_market_symbol,
+        stored_adjustment_request, stored_market_gap, validate_market_symbol,
     };
     use crate::{model::Dataset, sources::transport::Service};
     use rust_decimal::Decimal;
@@ -1379,6 +1393,26 @@ mod tests {
                 .any(|(key, value)| *key == "from" && value == "2026-12-07")
         );
         Ok(())
+    }
+
+    #[test]
+    fn same_credential_failure_remains_dataset_qualified() {
+        let price = stored_market_gap(&crate::model::Gap {
+            subject: Some("O".into()),
+            dataset: Dataset::Prices,
+            code: "missing_credential".into(),
+            detail: "EODHD_API_KEY is missing; no request sent".into(),
+        });
+        let splits = stored_market_gap(&crate::model::Gap {
+            subject: Some("O".into()),
+            dataset: Dataset::Splits,
+            code: "missing_credential".into(),
+            detail: "EODHD_API_KEY is missing; no request sent".into(),
+        });
+        assert_eq!(price.code, splits.code);
+        assert_ne!(price.detail, splits.detail);
+        assert!(price.detail.starts_with("[prices]"));
+        assert!(splits.detail.starts_with("[splits]"));
     }
 
     #[test]

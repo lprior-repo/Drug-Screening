@@ -491,23 +491,24 @@ impl MarketEvidenceStore {
         if !database.is_file() {
             return Err(Error::NotFound("market evidence archive".into()));
         }
-        // A live WAL database must be opened normally so SQLite sees committed
-        // WAL frames. A cold, checkpointed backup can instead use immutable=1,
-        // which never creates -shm/-wal sidecars in a read-only directory.
+        // Writable managed stores use normal SQLite readonly mode so a reader
+        // opened before a writer still sees committed WAL frames. Immutable
+        // mode is reserved for explicitly read-only cold backup directories.
         let wal = sidecar_path(&database, "-wal");
         let shm = sidecar_path(&database, "-shm");
-        let connection = if wal.exists() || shm.exists() {
-            Connection::open_with_flags(
-                &database,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?
-        } else {
+        let cold_backup = fs::metadata(&root)?.permissions().readonly();
+        let connection = if cold_backup && !wal.exists() && !shm.exists() {
             let uri = format!("file:{}?immutable=1", sqlite_uri_path(&database)?);
             Connection::open_with_flags(
                 uri,
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_URI
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        } else {
+            Connection::open_with_flags(
+                &database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?
         };
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -2241,6 +2242,28 @@ mod tests {
     }
 
     #[test]
+    fn dataset_qualified_same_code_gaps_are_both_indexed() -> Result<()> {
+        let temp = tempdir()?;
+        let mut capture = sample_capture("2026-12-07T12:00:00Z");
+        capture.providers[0].gaps = vec![
+            EvidenceGap {
+                code: "missing_credential".into(),
+                detail: "[prices] EODHD_API_KEY is missing; no request sent".into(),
+            },
+            EvidenceGap {
+                code: "missing_credential".into(),
+                detail: "[splits] EODHD_API_KEY is missing; no request sent".into(),
+            },
+        ];
+        let mut store = MarketEvidenceStore::open(temp.path())?;
+        let id = store.archive_capture(&capture)?;
+        store.verify(&id)?;
+        let replay = store.replay(&id)?;
+        assert_eq!(replay.capture.providers[0].gaps, capture.providers[0].gaps);
+        Ok(())
+    }
+
+    #[test]
     fn cooldown_is_durable_and_no_events_are_not_complete_coverage() -> Result<()> {
         let temp = tempdir()?;
         let now = "2026-12-07T12:00:00Z";
@@ -2544,6 +2567,17 @@ mod tests {
         fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
         assert!(result.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_reader_in_writable_archive_sees_later_wal_commit() -> Result<()> {
+        let temp = tempdir()?;
+        let mut writer = MarketEvidenceStore::open(temp.path())?;
+        writer.archive_capture(&sample_capture("2026-12-07T12:00:00Z"))?;
+        let reader = MarketEvidenceStore::open_read_only(temp.path())?;
+        let second = writer.archive_capture(&sample_capture("2026-12-07T12:01:00Z"))?;
+        assert!(reader.verify(&second).is_ok());
         Ok(())
     }
 
