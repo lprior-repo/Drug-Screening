@@ -714,10 +714,11 @@ fn request_for(
                 ("symbol", symbol.to_owned()),
                 ("interval", "1day".into()),
                 ("start_date", as_of.to_owned()),
-                ("end_date", as_of.to_owned()),
+                // Twelve Data treats the upper daily-series bound as
+                // exclusive in this response shape. The parser still selects
+                // only the requested as-of date from the returned rows.
+                ("end_date", next_calendar_day(as_of)?),
                 ("adjust", "none".into()),
-                ("outputsize", "5".into()),
-                ("order", "asc".into()),
             ],
         ),
         (Service::TwelveData, Dataset::Splits) => (
@@ -758,6 +759,17 @@ fn request_for(
         endpoint,
         query,
     })
+}
+
+fn next_calendar_day(date: &str) -> Result<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("market date format".into()))?;
+    time::Date::parse(date, &format)
+        .map_err(|_| Error::Invalid("market date".into()))?
+        .next_day()
+        .ok_or_else(|| Error::Invalid("market date upper bound overflow".into()))?
+        .format(&format)
+        .map_err(|_| Error::Invalid("market date formatting".into()))
 }
 
 fn parse_price_for_provider(
@@ -1346,12 +1358,43 @@ mod tests {
         assert!(
             td.query
                 .iter()
-                .any(|(key, value)| *key == "outputsize" && value == "5")
+                .any(|(key, value)| *key == "start_date" && value == "2026-12-07")
         );
         assert!(
             td.query
                 .iter()
-                .any(|(key, value)| *key == "start_date" && value == "2026-12-07")
+                .any(|(key, value)| *key == "end_date" && value == "2026-12-08")
+        );
+        assert!(
+            !td.query
+                .iter()
+                .any(|(key, _)| matches!(*key, "outputsize" | "order"))
+        );
+        let td_month_boundary = request_for(
+            Service::TwelveData,
+            Dataset::Prices,
+            "AAPL",
+            "2020-08-31",
+            "2020-08-31",
+        )?;
+        assert!(
+            td_month_boundary
+                .query
+                .iter()
+                .any(|(key, value)| *key == "end_date" && value == "2020-09-01")
+        );
+        let td_year_boundary = request_for(
+            Service::TwelveData,
+            Dataset::Prices,
+            "AAPL",
+            "2026-12-31",
+            "2026-12-31",
+        )?;
+        assert!(
+            td_year_boundary
+                .query
+                .iter()
+                .any(|(key, value)| *key == "end_date" && value == "2027-01-01")
         );
         let td_splits = request_for(
             Service::TwelveData,
