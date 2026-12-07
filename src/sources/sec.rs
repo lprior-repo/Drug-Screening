@@ -123,6 +123,30 @@ pub(super) struct HistoryFile {
     to: String,
 }
 
+/// The issuer's SEC Standard Industrial Classification as `SIC dddd Name`,
+/// read from the submissions document. Used only when no provider industry
+/// exists; the `SIC` prefix keeps it distinct from provider industry names.
+pub(super) fn sic_industry(payload: &RawPayload) -> Option<String> {
+    let body: Value = serde_json::from_slice(&payload.bytes).ok()?;
+    let code = match body.get("sic")? {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    if code.len() != 4 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let name: String = body
+        .get("sicDescription")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(80)
+        .collect();
+    Some(format!("SIC {code} {}", name.trim()).trim().to_owned())
+}
+
 pub(super) fn validate_companyfacts(payload: &RawPayload, cik: &str) -> Result<()> {
     let value = parse::json(payload)?;
     if parse::cik(value.get("cik")).as_deref() != Some(cik) {

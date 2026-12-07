@@ -1860,8 +1860,10 @@ impl ObservationContext<'_> {
                 payload.dataset == Dataset::Splits && payload.subject.as_deref() == Some(*ticker)
             }
             Self::Macro { series, .. } => {
-                matches!(payload.dataset, Dataset::IgYield | Dataset::Cpi)
-                    && payload.subject.as_deref() == Some(*series)
+                matches!(
+                    payload.dataset,
+                    Dataset::IgYield | Dataset::Cpi | Dataset::TreasuryYield
+                ) && payload.subject.as_deref() == Some(*series)
             }
         }
     }
@@ -2732,6 +2734,7 @@ fn dataset_label(dataset: &Dataset) -> &'static str {
         Dataset::Splits => "splits",
         Dataset::IgYield => "ig_yield",
         Dataset::Cpi => "cpi",
+        Dataset::TreasuryYield => "treasury_yield",
         Dataset::SecSubmissions => "sec_submissions",
         Dataset::SecTickerMap => "sec_ticker_map",
         Dataset::SecCompanyFacts => "sec_company_facts",

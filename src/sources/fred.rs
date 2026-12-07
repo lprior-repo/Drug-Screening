@@ -41,7 +41,7 @@ pub(super) fn series(
         }
     }
     let unit = match series_id {
-        "BAMLC0A0CMEY" => "percent",
+        "BAMLC0A0CMEY" | "DGS10" | "DTB3" => "percent",
         "CPIAUCSL" => "index_1982_1984_100",
         _ => return Err(Error::Invalid("unsupported FRED series".into())),
     };

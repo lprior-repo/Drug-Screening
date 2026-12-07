@@ -60,6 +60,40 @@ high_capex_years = 6
 stressed_interest_coverage = "2"
 stressed_income_fraction = "0.60"
 
+# Revised Filter 4 (value pre-check, Greenwald value, cash-yield anchors).
+# Fractions are of the ranked S&P 500 universe; yields are decimals (0.06 = 6%).
+[filter4]
+precheck_fraction = "0.333333"        # Step 0: cheapest third reaches full F4 work
+fcf_weight = "2"                      # normalized FCF yield counts double in the composite
+min_metrics = 3                       # of the five cash-based cheapness metrics
+min_fcf_yield = "0.06"                # FCF yield hurdle: at least 6% ...
+fcf_spread_over_ig = "0.015"          # ... and at least IG yield + 1.5 points
+normalized_fcf_years = 5
+earnings_min_years = 5                # normalized earnings use 5-10 years
+epv_min_years = 7                     # earnings power value uses 7-10 years
+epv_max_years = 10
+cash_profitability_keep_fraction = "0.5"   # top half on cash operating profit / assets
+fcf_to_net_income_min = "0.8"
+fcf_ni_years = 3
+accruals_worst_fraction = "0.333333"  # worst third on accruals fails
+share_growth_max = "0.02"             # diluted shares up at most 2% a year ...
+share_growth_years = 3                # ... over 3 years
+suspected_split_ratio = "1.8"         # bigger jumps go to review as a possible split
+material_acquisition_share = "0.1"    # acquisitions >= 10% of assets: accretion review
+asset_growth_worst_fraction = "0.2"   # top fifth on asset growth fails ...
+organic_acquisition_share_max = "0.25" # ... unless organic with ROIC above cost of capital
+growth_cap = "0.04"                   # Greenwald growth credit cap (real)
+defensive_cape = "30"
+pe_max = "15"
+pe_quality_max = "20"                 # only if F1 and F2 are strong and FCF yield >= 5%
+quality_min_fcf_yield = "0.05"
+heavy_buyback_yield = "0.03"          # P/E x P/B not applied above this buyback yield
+intangible_heavy_fraction = "0.4"     # ... or when goodwill + intangibles >= 40% of assets
+earnings_yield_anchor_blocks = true   # framework marks this anchor "required"
+trend_bottom_fraction = "0.2"         # entry timing: weakest fifth on 12-month trend waits
+depressed_earnings_fraction = "0.7"
+min_universe_for_ranking = 30
+
 [sector_groups]
 "Banks - Diversified" = "bank"
 "Banks - Regional" = "bank"

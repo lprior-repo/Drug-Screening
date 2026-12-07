@@ -122,6 +122,7 @@ fn draft() -> Result<SnapshotDraft> {
             split_history_coverage: None,
             share_basis: Some("reported".into()),
             share_basis_override: None,
+            price_history: None,
         },
         Security {
             ticker: "AAA.B".into(),
@@ -133,6 +134,7 @@ fn draft() -> Result<SnapshotDraft> {
             split_history_coverage: None,
             share_basis: Some("reported".into()),
             share_basis_override: None,
+            price_history: None,
         },
     ];
     let macro_series = vec![
@@ -896,6 +898,7 @@ fn every_unordered_collection_has_the_same_identity_after_reordering() -> Result
         split_history_coverage: None,
         share_basis: None,
         share_basis_override: None,
+        price_history: None,
     });
     let mut reversed = original.clone();
     reverse_collections(&mut reversed);

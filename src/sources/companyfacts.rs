@@ -57,7 +57,21 @@ enum UnitKind {
 enum Combine {
     AgreeingAliases,
     SumComponents,
+    /// Use the first listed concept that has a value for the exact filing and
+    /// period. Later concepts are narrower fallbacks, never summed or mixed.
+    FirstPresent,
 }
+
+/// Cash-flow and balance fields added for the Filter 4 cash-yield checks.
+/// They never participate in the fiscal-period anchor, so adding them cannot
+/// change how the original fields map; each must still match that anchor.
+const SUPPLEMENTAL_FIELDS: &[&str] = &[
+    "operatingCashFlow",
+    "totalAssets",
+    "dividendPayments",
+    "shareRepurchasePayments",
+    "shareIssuanceProceeds",
+];
 
 #[derive(Clone, Copy)]
 struct FieldSpec {
@@ -276,6 +290,52 @@ const FIELD_SPECS: &[FieldSpec] = &[
         combine: Combine::AgreeingAliases,
         unsupported: None,
     },
+    FieldSpec {
+        name: "operatingCashFlow",
+        concepts: &[
+            "NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+        ],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalAssets",
+        concepts: &["Assets"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "dividendPayments",
+        concepts: &["PaymentsOfDividendsCommonStock", "PaymentsOfDividends"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "shareRepurchasePayments",
+        concepts: &["PaymentsForRepurchaseOfCommonStock"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "shareIssuanceProceeds",
+        concepts: &[
+            "ProceedsFromIssuanceOfCommonStock",
+            "ProceedsFromStockOptionsExercised",
+        ],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
 ];
 
 pub fn map_companyfacts_annual(
@@ -417,6 +477,23 @@ pub fn map_companyfacts_annual(
                 )
             } else {
                 Err(FieldFailure::Missing)
+            };
+            let mapped = match mapped {
+                Ok(value)
+                    if SUPPLEMENTAL_FIELDS.contains(&spec.name)
+                        && spec.period == PeriodKind::Duration
+                        && !supplemental_start_matches(&value, &duration_starts) =>
+                {
+                    Err(FieldFailure::Ambiguous(
+                        "cash-flow fact does not share the annual period start of the anchor fields",
+                        value
+                            .values
+                            .iter()
+                            .map(|fact| fact.pointer.clone())
+                            .collect(),
+                    ))
+                }
+                other => other,
             };
             let observation = match mapped {
                 Ok(value) => sec_value(spec, value),
@@ -783,6 +860,19 @@ fn infer_currency(
     }
 }
 
+/// A supplemental duration field must use the single anchor start when one is
+/// known. With no anchor start there is nothing to contradict.
+fn supplemental_start_matches(value: &FieldValue, anchor_starts: &BTreeSet<String>) -> bool {
+    match anchor_starts.iter().next() {
+        None => true,
+        Some(anchor) if anchor_starts.len() == 1 => value
+            .values
+            .iter()
+            .all(|fact| fact.start.as_deref().is_none_or(|start| start == anchor)),
+        Some(_) => false,
+    }
+}
+
 fn period_duration_starts(
     gaap: &Map<String, Value>,
     filing: &FilingChoice,
@@ -797,6 +887,7 @@ fn period_duration_starts(
     for spec in FIELD_SPECS
         .iter()
         .filter(|spec| spec.period == PeriodKind::Duration)
+        .filter(|spec| !SUPPLEMENTAL_FIELDS.contains(&spec.name))
     {
         let units: &[&str] = if spec.unit == UnitKind::Shares {
             &["shares"]
@@ -851,7 +942,13 @@ fn map_field(
     let mut has_absent_tag = false;
     for concept in spec.concepts {
         match concept_value(gaap, concept, unit, spec.period, filing, period_end, as_of)? {
-            Some(mut values) => fact_values.append(&mut values),
+            Some(mut values) => {
+                let found = !values.is_empty();
+                fact_values.append(&mut values);
+                if spec.combine == Combine::FirstPresent && found {
+                    break;
+                }
+            }
             None => has_absent_tag = true,
         }
     }
@@ -866,7 +963,10 @@ fn map_field(
         }
         return Err(FieldFailure::Missing);
     }
-    if spec.combine == Combine::AgreeingAliases {
+    if matches!(
+        spec.combine,
+        Combine::AgreeingAliases | Combine::FirstPresent
+    ) {
         let first = fact_values.first().ok_or(FieldFailure::Missing)?.amount;
         if fact_values.iter().any(|fact| fact.amount != first) {
             return Err(FieldFailure::Ambiguous(
@@ -1227,6 +1327,12 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
                 .into(),
         );
     }
+    if spec.combine == Combine::FirstPresent {
+        transformations.push(
+            "first listed concept with a value for this accession and period; later concepts are fallbacks only"
+                .into(),
+        );
+    }
     if concepts.len() > 1 && spec.combine == Combine::AgreeingAliases {
         transformations.push(
             "equivalent concepts agreed exactly; retained all concept and row locations".into(),
@@ -1410,15 +1516,99 @@ mod tests {
     }
 
     #[test]
-    fn matrix_covers_all_twenty_statement_fields_with_explicit_unsupported_rows() {
+    fn matrix_covers_all_statement_fields_with_explicit_unsupported_rows() {
         let names: BTreeSet<&str> = FIELD_SPECS.iter().map(|spec| spec.name).collect();
-        assert_eq!(FIELD_SPECS.len(), 20);
-        assert_eq!(names.len(), 20);
+        // Twenty original statement fields plus the five Filter 4 cash fields.
+        assert_eq!(FIELD_SPECS.len(), 25);
+        assert_eq!(names.len(), 25);
+        assert!(
+            super::SUPPLEMENTAL_FIELDS
+                .iter()
+                .all(|name| names.contains(name))
+        );
         assert!(
             FIELD_SPECS
                 .iter()
                 .all(|spec| { !spec.concepts.is_empty() || spec.unsupported.is_some() })
         );
+    }
+
+    #[test]
+    fn operating_cash_flow_prefers_the_total_and_falls_back_to_continuing() {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let both = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "NetCashProvidedByUsedInOperatingActivities",
+                    "USD",
+                    vec![duration(json!(40))],
+                ),
+                (
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+                    "USD",
+                    vec![duration(json!(38))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&both, &filings, "2025-03-02") else {
+            return;
+        };
+        let ocf = value(&mapped, PERIOD, "operatingCashFlow").unwrap();
+        assert_eq!(ocf.state, SecFactState::Value);
+        assert_eq!(ocf.amount, Some(Decimal::from(40)));
+
+        let fallback = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+                    "USD",
+                    vec![duration(json!(38))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&fallback, &filings, "2025-03-02") else {
+            return;
+        };
+        let ocf = value(&mapped, PERIOD, "operatingCashFlow").unwrap();
+        assert_eq!(ocf.amount, Some(Decimal::from(38)));
+    }
+
+    #[test]
+    fn cash_field_with_a_different_period_start_is_ambiguous_not_mapped() {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let shifted = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "PaymentsOfDividendsCommonStock",
+                    "USD",
+                    vec![fact(
+                        json!(9),
+                        ACCESSION,
+                        "10-K",
+                        FILED,
+                        PERIOD,
+                        2024,
+                        Some("2024-03-15"),
+                    )],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&shifted, &filings, "2025-03-02") else {
+            return;
+        };
+        let dividends = value(&mapped, PERIOD, "dividendPayments").unwrap();
+        assert_ne!(dividends.state, SecFactState::Value);
+        // The anchor fields are unaffected by the supplemental field.
+        let revenue = value(&mapped, PERIOD, "revenue").unwrap();
+        assert_eq!(revenue.amount, Some(Decimal::from(100)));
     }
 
     #[test]

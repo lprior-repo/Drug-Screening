@@ -22,6 +22,148 @@ pub struct Policy {
     #[serde(default)]
     pub issuer_sector_groups: BTreeMap<String, String>,
     pub circle_of_competence: Vec<Exclusion>,
+    /// Revised Filter 4 thresholds. Older policy files omit the section and
+    /// get the defaults below.
+    #[serde(default)]
+    pub filter4: Filter4Policy,
+}
+
+/// Every threshold of the revised Filter 4, with the framework defaults.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Filter4Policy {
+    /// Step 0: fraction of the ranked universe that reaches full F4 work.
+    pub precheck_fraction: Decimal,
+    /// Weight of normalized FCF yield in the value composite.
+    pub fcf_weight: Decimal,
+    /// Fewest of the five cheapness metrics needed for a composite.
+    pub min_metrics: usize,
+    pub min_fcf_yield: Decimal,
+    pub fcf_spread_over_ig: Decimal,
+    pub normalized_fcf_years: usize,
+    pub earnings_min_years: usize,
+    pub epv_min_years: usize,
+    pub epv_max_years: usize,
+    pub cash_profitability_keep_fraction: Decimal,
+    pub fcf_to_net_income_min: Decimal,
+    pub fcf_ni_years: usize,
+    pub accruals_worst_fraction: Decimal,
+    pub share_growth_max: Decimal,
+    pub share_growth_years: usize,
+    /// A share-count ratio at or above this over the window is treated as a
+    /// possible unrecorded split and sent for review instead of failing.
+    pub suspected_split_ratio: Decimal,
+    /// Acquisitions in the window at or above this share of total assets make
+    /// the dilution exception worth reviewing.
+    pub material_acquisition_share: Decimal,
+    pub asset_growth_worst_fraction: Decimal,
+    /// Asset growth counts as organic when acquisitions are at most this share
+    /// of the increase in total assets.
+    pub organic_acquisition_share_max: Decimal,
+    /// Cap on real revenue growth credited in the Greenwald growth value.
+    pub growth_cap: Decimal,
+    pub defensive_cape: Decimal,
+    pub pe_max: Decimal,
+    pub pe_quality_max: Decimal,
+    pub quality_min_fcf_yield: Decimal,
+    /// Buybacks at or above this share of market cap make P/E × P/B inapplicable.
+    pub heavy_buyback_yield: Decimal,
+    /// Goodwill plus intangibles at or above this share of assets make P/E × P/B inapplicable.
+    pub intangible_heavy_fraction: Decimal,
+    pub earnings_yield_anchor_blocks: bool,
+    pub trend_bottom_fraction: Decimal,
+    /// Latest earnings below this fraction of the cycle average signal a
+    /// temporary earnings depression.
+    pub depressed_earnings_fraction: Decimal,
+    /// Fewest companies needed before a universe rank is meaningful.
+    pub min_universe_for_ranking: usize,
+}
+
+impl Default for Filter4Policy {
+    fn default() -> Self {
+        Self {
+            precheck_fraction: Decimal::new(333_333, 6),
+            fcf_weight: Decimal::TWO,
+            min_metrics: 3,
+            min_fcf_yield: Decimal::new(6, 2),
+            fcf_spread_over_ig: Decimal::new(15, 3),
+            normalized_fcf_years: 5,
+            earnings_min_years: 5,
+            epv_min_years: 7,
+            epv_max_years: 10,
+            cash_profitability_keep_fraction: Decimal::new(5, 1),
+            fcf_to_net_income_min: Decimal::new(8, 1),
+            fcf_ni_years: 3,
+            accruals_worst_fraction: Decimal::new(333_333, 6),
+            share_growth_max: Decimal::new(2, 2),
+            share_growth_years: 3,
+            suspected_split_ratio: Decimal::new(18, 1),
+            material_acquisition_share: Decimal::new(1, 1),
+            asset_growth_worst_fraction: Decimal::new(2, 1),
+            organic_acquisition_share_max: Decimal::new(25, 2),
+            growth_cap: Decimal::new(4, 2),
+            defensive_cape: Decimal::from(30),
+            pe_max: Decimal::from(15),
+            pe_quality_max: Decimal::from(20),
+            quality_min_fcf_yield: Decimal::new(5, 2),
+            heavy_buyback_yield: Decimal::new(3, 2),
+            intangible_heavy_fraction: Decimal::new(4, 1),
+            earnings_yield_anchor_blocks: true,
+            trend_bottom_fraction: Decimal::new(2, 1),
+            depressed_earnings_fraction: Decimal::new(7, 1),
+            min_universe_for_ranking: 30,
+        }
+    }
+}
+
+impl Filter4Policy {
+    pub fn validate(&self) -> Result<()> {
+        let unit = |value: Decimal| value > Decimal::ZERO && value <= Decimal::ONE;
+        let fractions = [
+            self.precheck_fraction,
+            self.cash_profitability_keep_fraction,
+            self.accruals_worst_fraction,
+            self.asset_growth_worst_fraction,
+            self.trend_bottom_fraction,
+            self.depressed_earnings_fraction,
+            self.organic_acquisition_share_max,
+            self.fcf_to_net_income_min,
+            self.intangible_heavy_fraction,
+            self.material_acquisition_share,
+        ];
+        let rates = [
+            self.min_fcf_yield,
+            self.fcf_spread_over_ig,
+            self.share_growth_max,
+            self.growth_cap,
+            self.quality_min_fcf_yield,
+            self.heavy_buyback_yield,
+        ];
+        if !fractions.into_iter().all(unit)
+            || !rates
+                .into_iter()
+                .all(|rate| rate >= Decimal::ZERO && rate < Decimal::ONE)
+            || self.fcf_weight <= Decimal::ZERO
+            || !(1..=5).contains(&self.min_metrics)
+            || !(1..=10).contains(&self.normalized_fcf_years)
+            || !(1..=10).contains(&self.earnings_min_years)
+            || !(1..=10).contains(&self.fcf_ni_years)
+            || !(1..=10).contains(&self.share_growth_years)
+            || self.epv_min_years == 0
+            || self.epv_min_years > self.epv_max_years
+            || self.epv_max_years > 10
+            || self.pe_max <= Decimal::ZERO
+            || self.pe_quality_max < self.pe_max
+            || self.defensive_cape <= Decimal::ZERO
+            || self.suspected_split_ratio <= Decimal::ONE
+            || !(2..=2_000).contains(&self.min_universe_for_ranking)
+        {
+            return Err(Error::Invalid(
+                "filter4 policy value outside its supported range".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

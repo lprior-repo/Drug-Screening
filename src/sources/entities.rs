@@ -153,6 +153,7 @@ pub(super) fn collect(
                 split_history_coverage: None,
                 share_basis: Some("FMP non-split-adjusted endpoint adjClose; annual diluted shares as reported; no split adjustment or class allocation applied".into()),
                 share_basis_override: None,
+                price_history: None,
             }, currency,
         });
     }
@@ -245,6 +246,7 @@ pub(super) fn collect_free(members: Vec<Member>, collector: &mut Collector) -> R
                         .into(),
                 ),
                 share_basis_override: None,
+                price_history: None,
             },
             currency: None,
         });

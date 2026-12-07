@@ -500,6 +500,7 @@ mod tests {
             split_history_coverage: None,
             share_basis: None,
             share_basis_override: None,
+            price_history: None,
         };
         let snapshot = Snapshot {
             schema_version: SCHEMA_VERSION,
