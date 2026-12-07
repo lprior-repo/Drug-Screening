@@ -14,7 +14,7 @@ Annual statements come from SEC Company Facts on the free route (`weekly` or `re
 | Buybacks | `PaymentsForRepurchaseOfCommonStock` |
 | Share issuance | `ProceedsFromIssuanceOfCommonStock`, then `ProceedsFromStockOptionsExercised` |
 
-These five are kept out of the existing fiscal-period anchor check, so they cannot change how the original twenty fields map. Each must still carry the same period start as the anchor fields, or it is recorded as ambiguous. Market cap = latest Alpaca close × latest diluted weighted shares × any split ratio dated after that annual report's **filing date** and on or before the price date. A 10-K already restates shares for a split between year-end and filing, so those splits are not applied again. Alpaca does not certify its split history as complete; that remains a caveat on every free-route result, and a share-basis question for names near the trigger. Enterprise value = market cap + debt + finance leases + minority interest − cash − short-term investments. A missing lease or minority line counts as zero and is named as a caveat.
+These five are kept out of the existing fiscal-period anchor check, so they cannot change how the original twenty fields map. Each must still carry the same period start as the anchor fields, or it is recorded as ambiguous. Market cap = latest Alpaca close × latest diluted weighted shares × any split ratio dated after that annual report's **filing date** and on or before the price date. A 10-K already restates shares for a split between year-end and filing, so those splits are not applied again. Alpaca does not certify its split history as complete, so the recorded split events are cross-checked against Alpaca's raw ÷ split-adjusted monthly closes for the month of the filing date. A disagreement over 2% makes the company `data_incomplete`. Only when that cross-check is impossible (no complete monthly history) does the result carry a caveat and, near the trigger, a share-basis question. Enterprise value = market cap + debt + finance leases + minority interest − cash − short-term investments. A missing lease or minority line counts as zero and is named as a caveat.
 
 ## Step 0: value pre-check
 
@@ -75,7 +75,8 @@ Missing never counts as passing:
 - No IG yield means the FCF hurdle cannot be applied, so the company is `data_incomplete`. The tool does not fall back to the bare 6%.
 - A value-trap gate that cannot be computed makes the company `data_incomplete`, naming the gate.
 - Untagged acquisition spending is unknown, not zero, so top-fifth asset growth with unknown acquisitions goes to review.
-- Years without CPI, and unreported interest expense or short-term investments, are used as nominal or zero, with a named caveat on the company.
+- A fiscal year without a CPI reading makes the company `data_incomplete` (real cycle averages are impossible without it).
+- Unreported interest expense or short-term investments are used as zero, with a named caveat on the company.
 
 ## Statuses, best first
 

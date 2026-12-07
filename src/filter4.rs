@@ -475,6 +475,56 @@ fn sic_group(industry: Option<&str>) -> Option<&'static str> {
     }
 }
 
+enum SplitCheck {
+    Agrees,
+    Disagrees(String),
+    Unavailable,
+}
+
+/// Cross-check the split events against Alpaca's raw and split-adjusted
+/// monthly closes. For the month of the share-basis date, raw ÷ adjusted is
+/// the product of splits after that month; it must match the recorded split
+/// events after that month within 2% (adjusted closes are rounded).
+fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) -> SplitCheck {
+    let Some(history) = security.price_history.as_ref().filter(|h| h.complete) else {
+        return SplitCheck::Unavailable;
+    };
+    let Some(month) = basis_date.get(..7) else {
+        return SplitCheck::Unavailable;
+    };
+    let close = |bars: &[crate::model::MonthlyClose]| {
+        bars.iter()
+            .find(|bar| bar.month == month)
+            .map(|bar| bar.close)
+    };
+    let (Some(raw), Some(adjusted)) = (
+        close(&history.raw_monthly),
+        close(&history.split_adjusted_monthly),
+    ) else {
+        return SplitCheck::Unavailable;
+    };
+    let Some(implied) = div(raw, adjusted) else {
+        return SplitCheck::Unavailable;
+    };
+    // Splits after the last day of the basis month ("-31" sorts after every day).
+    let Some(recorded) = split_factor(security, &format!("{month}-31"), price_date) else {
+        return SplitCheck::Disagrees("a recorded split ratio is unreadable".into());
+    };
+    let tolerance = Decimal::new(2, 2);
+    let close_enough = div(implied, recorded)
+        .and_then(|ratio| sub(ratio, Decimal::ONE))
+        .is_some_and(|gap| gap.abs() <= tolerance);
+    if close_enough {
+        SplitCheck::Agrees
+    } else {
+        SplitCheck::Disagrees(format!(
+            "split records disagree: split-adjusted prices imply {}x since {month}, recorded split events give {}x",
+            implied.round_dp(4),
+            recorded.round_dp(4)
+        ))
+    }
+}
+
 fn usd_price(security: &Security) -> Option<Decimal> {
     match &security.price {
         Observation::Value { amount, provenance }
@@ -574,6 +624,8 @@ struct Work<'a> {
     asset_growth: Option<Decimal>,
     real_net_income_avg: Option<Decimal>,
     latest_net_income: Option<Decimal>,
+    /// Inputs whose absence or disagreement makes any verdict unreliable.
+    blocking_data: Vec<String>,
 }
 
 /// Run the full Filter 4 computation over one snapshot.
@@ -817,6 +869,7 @@ fn measure<'a>(
         asset_growth: None,
         real_net_income_avg: None,
         latest_net_income: None,
+        blocking_data: Vec::new(),
     };
     let Some(latest) = work.years.last().cloned() else {
         work.result
@@ -830,18 +883,21 @@ fn measure<'a>(
             .reasons
             .push("no current USD close price (Alpaca keys missing or no bar)".into());
     }
-    if security
-        .split_history_coverage
-        .as_ref()
-        .is_some_and(|coverage| !coverage.complete)
-    {
-        work.result.caveats.push(
-            "split history is not certified complete; share count uses known split events only"
-                .into(),
-        );
-    }
     let price_date = security.price_date.as_deref().unwrap_or(&snapshot.as_of);
     let factor = split_factor(security, &latest.share_basis_date, price_date);
+    let coverage_unverified = security
+        .split_history_coverage
+        .as_ref()
+        .is_some_and(|coverage| !coverage.complete);
+    match split_cross_check(security, &latest.share_basis_date, price_date) {
+        SplitCheck::Agrees => {}
+        SplitCheck::Disagrees(detail) => work.blocking_data.push(detail),
+        SplitCheck::Unavailable if coverage_unverified => work.result.caveats.push(
+            "split history is not certified complete and could not be cross-checked against split-adjusted prices; share count uses known split events only"
+                .into(),
+        ),
+        SplitCheck::Unavailable => {}
+    }
     let shares = latest.shares.zip(factor).and_then(|(s, f)| mul(s, f));
     work.result.shares = shares;
     if shares.is_none() {
@@ -896,8 +952,8 @@ fn measure<'a>(
         }
     }
     if nominal_years > 0 {
-        work.result.caveats.push(format!(
-            "CPI unavailable for {nominal_years} year(s): those years enter normalized earnings and earnings power value in nominal dollars"
+        work.blocking_data.push(format!(
+            "CPI unavailable for {nominal_years} fiscal year(s), so cycle-average earnings cannot be put in current dollars (set FRED_API_KEY)"
         ));
     }
     if latest.interest.is_none() {
@@ -1722,6 +1778,11 @@ fn finish(
     let r = &mut item.result;
     if r.price.is_none() || r.shares.is_none() || r.annual_years == 0 {
         r.status = F4Status::DataIncomplete;
+        return;
+    }
+    if !item.blocking_data.is_empty() {
+        r.status = F4Status::DataIncomplete;
+        r.reasons.extend(item.blocking_data.iter().cloned());
         return;
     }
     if item.group != "standard" {

@@ -473,7 +473,7 @@ fn execute(cli: Cli) -> Result<()> {
                 &owner,
             )
         }
-        Command::F4Answers { dir, answers } => attach_answers(&cli.store, &dir, &answers),
+        Command::F4Answers { dir, answers } => attach_answers(&dir, &answers),
         Command::Weekly {
             as_of,
             captured_at,
@@ -1401,6 +1401,9 @@ const F4_FILE: &str = "f4.json";
 const REVIEW_FILE: &str = "review-items.json";
 const REPORT_FILE: &str = "report.md";
 const ANSWERS_FILE: &str = "review-answers.json";
+/// Copy of the f4.json this run was compared with, so re-rendering the report
+/// with answers shows the same "changes since" section.
+const PREVIOUS_FILE: &str = "previous-f4.json";
 const MAX_F4_BYTES: u64 = 64 * 1024 * 1024;
 
 fn owner_inputs(
@@ -1502,9 +1505,16 @@ fn run_filter4(
     let report = screener::weekly::render(&run, previous, None)?;
     std::fs::create_dir_all(output_dir)?;
     // Answers are bound to one f4.json; a new run makes them stale.
-    let stale = output_dir.join(ANSWERS_FILE);
-    if stale.is_file() {
-        std::fs::remove_file(&stale)?;
+    for stale in [ANSWERS_FILE, PREVIOUS_FILE] {
+        let path = output_dir.join(stale);
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    if let Some(previous) = previous {
+        let mut previous_bytes = serde_json::to_vec_pretty(previous)?;
+        previous_bytes.push(b'\n');
+        write_file(&output_dir.join(PREVIOUS_FILE), &previous_bytes)?;
     }
     write_file(&output_dir.join(F4_FILE), &f4_bytes)?;
     write_file(&output_dir.join(REVIEW_FILE), &review_bytes)?;
@@ -1530,7 +1540,7 @@ fn run_filter4(
     emit(&summary)
 }
 
-fn attach_answers(root: &Path, dir: &Path, answers_path: &Path) -> Result<()> {
+fn attach_answers(dir: &Path, answers_path: &Path) -> Result<()> {
     let f4_bytes = read_bounded(&dir.join(F4_FILE))?;
     let run: screener::filter4::F4Run = serde_json::from_slice(&f4_bytes)?;
     let answers: screener::weekly::ReviewAnswers =
@@ -1538,8 +1548,12 @@ fn attach_answers(root: &Path, dir: &Path, answers_path: &Path) -> Result<()> {
     screener::weekly::validate_answers(&run, &model::sha256(&f4_bytes), &answers)?;
     let dir = std::fs::canonicalize(dir)?;
     let dir = dir.as_path();
-    let weekly_root = dir.parent().unwrap_or(root);
-    let previous = previous_week(weekly_root, &run.as_of)?;
+    let previous_path = dir.join(PREVIOUS_FILE);
+    let previous = if previous_path.is_file() {
+        Some(read_f4(&previous_path)?)
+    } else {
+        None
+    };
     let report = screener::weekly::render(&run, previous.as_ref(), Some(&answers))?;
     let mut answer_bytes = serde_json::to_vec_pretty(&answers)?;
     answer_bytes.push(b'\n');

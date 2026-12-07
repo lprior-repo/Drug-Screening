@@ -45,7 +45,7 @@ Open a Claude session in the repo and ask it to run the `weekly-review` skill on
 screener --store data/free f4-answers --dir data/free/weekly/2026-12-11 --answers review-answers.json
 ```
 
-The command checks every answer against the exact `f4.json` it was written for (SHA-256), rejects unknown or duplicate items and over-long answers, and re-renders `report.md` with the notes under each question. **Statuses never change from an AI answer.** Blocking questions stay blocking until you decide. Use `screener decision` in the existing research workflow for anything you act on.
+The command reuses the same previous week as the original run (saved as `previous-f4.json`). It checks every answer against the exact `f4.json` it was written for (SHA-256), rejects unknown or duplicate items and over-long answers, and re-renders `report.md` with the notes under each question. **Statuses never change from an AI answer.** Blocking questions stay blocking until you decide. Use `screener decision` in the existing research workflow for anything you act on.
 
 ## Scheduling on your computer (cron)
 

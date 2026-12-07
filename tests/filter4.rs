@@ -179,6 +179,14 @@ fn snapshot(companies: &[Company]) -> Snapshot {
             value: value(Decimal::from(5), "percent"),
         }],
     };
+    // One CPI reading before every fiscal year: real and nominal are equal.
+    let cpi = MacroSeries {
+        series_id: "CPIAUCSL".into(),
+        observations: vec![DatedObservation {
+            date: "2015-01-01".into(),
+            value: value(Decimal::from(300), "index_1982_1984_100"),
+        }],
+    };
     let treasury = MacroSeries {
         series_id: "DGS10".into(),
         observations: vec![DatedObservation {
@@ -206,7 +214,7 @@ fn snapshot(companies: &[Company]) -> Snapshot {
         },
         issuers,
         securities,
-        macro_series: vec![ig, treasury],
+        macro_series: vec![ig, cpi, treasury],
         payloads: Vec::new(),
         attempts: Vec::new(),
         gaps: Vec::new(),
@@ -641,5 +649,84 @@ fn split_between_year_end_and_filing_is_not_applied_twice() -> Result<()> {
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.shares, Some(Decimal::from(300)));
     assert_eq!(chp.market_cap, Some(Decimal::from(900)));
+    Ok(())
+}
+
+#[test]
+fn missing_cpi_is_data_incomplete_not_nominal() -> Result<()> {
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    snap.macro_series
+        .retain(|series| series.series_id != "CPIAUCSL");
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.status, F4Status::DataIncomplete);
+    assert!(
+        chp.reasons
+            .iter()
+            .any(|reason| reason.starts_with("CPI unavailable"))
+    );
+    Ok(())
+}
+
+fn with_split_history(snap: &mut Snapshot, raw_dec_2025: i64, adjusted_dec_2025: i64, split: bool) {
+    use screener::model::Split;
+    for security in &mut snap.securities {
+        if security.ticker != "CHP" {
+            continue;
+        }
+        if let Some(history) = security.price_history.as_mut() {
+            history.raw_monthly = vec![MonthlyClose {
+                month: "2025-12".into(),
+                close: Decimal::from(raw_dec_2025),
+            }];
+            history.split_adjusted_monthly.insert(
+                0,
+                MonthlyClose {
+                    month: "2025-12".into(),
+                    close: Decimal::from(adjusted_dec_2025),
+                },
+            );
+            history
+                .split_adjusted_monthly
+                .dedup_by(|a, b| a.month == b.month);
+        }
+        security.splits = if split {
+            vec![Split {
+                date: "2026-06-15".into(),
+                numerator: value(Decimal::TWO, "shares"),
+                denominator: value(Decimal::ONE, "shares"),
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+}
+
+#[test]
+fn split_records_that_disagree_with_adjusted_prices_block_the_result() -> Result<()> {
+    // Adjusted prices show a 2-for-1 split after December 2025 (raw 20,
+    // adjusted 10) but no split event was recorded.
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    with_split_history(&mut snap, 20, 10, false);
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.status, F4Status::DataIncomplete);
+    assert!(
+        chp.reasons
+            .iter()
+            .any(|reason| reason.starts_with("split records disagree"))
+    );
+
+    // With the 2-for-1 event recorded, the two sources agree.
+    let mut snap = snapshot(&universe(quality(Decimal::new(45, 1))));
+    with_split_history(&mut snap, 20, 10, true);
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert!(
+        !chp.reasons
+            .iter()
+            .any(|reason| reason.starts_with("split records disagree"))
+    );
+    assert_eq!(chp.shares, Some(Decimal::from(200)));
     Ok(())
 }
