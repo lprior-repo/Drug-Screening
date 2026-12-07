@@ -491,10 +491,25 @@ impl MarketEvidenceStore {
         if !database.is_file() {
             return Err(Error::NotFound("market evidence archive".into()));
         }
-        let connection = Connection::open_with_flags(
-            database,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        // A live WAL database must be opened normally so SQLite sees committed
+        // WAL frames. A cold, checkpointed backup can instead use immutable=1,
+        // which never creates -shm/-wal sidecars in a read-only directory.
+        let wal = sidecar_path(&database, "-wal");
+        let shm = sidecar_path(&database, "-shm");
+        let connection = if wal.exists() || shm.exists() {
+            Connection::open_with_flags(
+                &database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        } else {
+            let uri = format!("file:{}?immutable=1", sqlite_uri_path(&database)?);
+            Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        };
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         connection.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
         Ok(Self {
@@ -1992,6 +2007,36 @@ fn secure_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
+    let mut name = database.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn sqlite_uri_path(path: &Path) -> Result<String> {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    let bytes = path.as_os_str().as_bytes();
+    #[cfg(not(unix))]
+    let bytes = path
+        .to_str()
+        .ok_or_else(|| Error::Invalid("database path is not valid UTF-8".into()))?
+        .as_bytes();
+
+    let mut encoded = String::with_capacity(bytes.len());
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"/-_.:".contains(byte) {
+            encoded.push(char::from(*byte));
+        } else {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "%{byte:02X}")
+                .map_err(|_| Error::Invalid("could not encode database URI".into()))?;
+        }
+    }
+    Ok(encoded)
+}
+
 fn sync_dir(path: &Path) -> Result<()> {
     fs::File::open(path)?.sync_all()?;
     Ok(())
@@ -2476,6 +2521,29 @@ mod tests {
             Err(Error::NotFound(_))
         ));
         assert!(!root.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_checkpointed_archive_opens_read_only_without_sidecars() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir()?;
+        let mut store = MarketEvidenceStore::open(temp.path())?;
+        let id = store.archive_capture(&sample_capture("2026-12-07T12:00:00Z"))?;
+        drop(store);
+
+        let archive = temp.path().join("market-evidence");
+        let database = archive.join("index.sqlite3");
+        assert!(!sidecar_path(&database, "-wal").exists());
+        assert!(!sidecar_path(&database, "-shm").exists());
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o400))?;
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o500))?;
+        let result = MarketEvidenceStore::open_read_only(temp.path())?.verify(&id);
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
+        assert!(result.is_ok());
         Ok(())
     }
 
