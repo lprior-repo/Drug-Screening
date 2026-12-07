@@ -835,9 +835,9 @@ impl MarketEvidenceStore {
                 "Captured roster row needs receipt ID".into(),
             ));
         }
-        if state != RosterRowState::Captured && receipt_id.is_some() {
+        if state == RosterRowState::Excluded && receipt_id.is_some() {
             return Err(Error::Invalid(
-                "only Captured roster rows can reference a receipt".into(),
+                "excluded roster rows cannot reference a receipt".into(),
             ));
         }
         if matches!(
@@ -886,13 +886,18 @@ impl MarketEvidenceStore {
                     "roster receipt symbol/window/time/provider policy does not match row".into(),
                 ));
             }
-            if !child
+            let has_success = child
                 .providers
                 .iter()
-                .any(|provider| provider.state == ProviderState::Success)
-            {
+                .any(|provider| provider.state == ProviderState::Success);
+            if state == RosterRowState::Captured && !has_success {
                 return Err(Error::Integrity(
                     "captured roster row has no successful provider response".into(),
+                ));
+            }
+            if matches!(state, RosterRowState::Failed | RosterRowState::Blocked) && has_success {
+                return Err(Error::Integrity(
+                    "failed/blocked roster row has a successful provider response".into(),
                 ));
             }
             self.verify(receipt_id)?;
@@ -1036,10 +1041,19 @@ impl MarketEvidenceStore {
             {
                 return Err(Error::Integrity("roster gap row lacks reason".into()));
             }
-            if state_enum == RosterRowState::Captured {
-                let child = receipt
-                    .as_deref()
-                    .ok_or_else(|| Error::Integrity("captured row has no receipt".into()))?;
+            if state_enum != RosterRowState::Pending && updated.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(Error::Integrity(
+                    "completed roster row lacks timestamp".into(),
+                ));
+            }
+            if state_enum == RosterRowState::Captured && receipt.is_none() {
+                return Err(Error::Integrity("captured row has no receipt".into()));
+            }
+            if state_enum == RosterRowState::Excluded && receipt.is_some() {
+                return Err(Error::Integrity("excluded row has a receipt".into()));
+            }
+            if let Some(child) = receipt.as_deref() {
                 let child_manifest = self.read_manifest(child)?;
                 let child_providers: Vec<String> = child_manifest
                     .providers
@@ -1056,21 +1070,26 @@ impl MarketEvidenceStore {
                         < parse_utc(&child_manifest.captured_at)?
                 {
                     return Err(Error::Integrity(
-                        "captured row receipt identity/window/time/provider policy mismatch".into(),
+                        "roster row receipt identity/window/time/provider policy mismatch".into(),
                     ));
                 }
-                if !child_manifest
+                let has_success = child_manifest
                     .providers
                     .iter()
-                    .any(|provider| provider.state == ProviderState::Success)
-                {
+                    .any(|provider| provider.state == ProviderState::Success);
+                if state_enum == RosterRowState::Captured && !has_success {
                     return Err(Error::Integrity(
                         "captured row has no successful provider response".into(),
                     ));
                 }
+                if matches!(state_enum, RosterRowState::Failed | RosterRowState::Blocked)
+                    && has_success
+                {
+                    return Err(Error::Integrity(
+                        "failed/blocked row has a successful provider response".into(),
+                    ));
+                }
                 self.verify(child)?;
-            } else if receipt.is_some() {
-                return Err(Error::Integrity("non-captured row has receipt".into()));
             }
             if let Some(updated) = updated {
                 parse_utc(updated)?;
@@ -2462,6 +2481,137 @@ mod tests {
         drop(store);
         let read = MarketEvidenceStore::open_read_only(temp.path())?;
         assert_eq!(read.verify_roster(&id)?.status, RosterStatus::Complete);
+        Ok(())
+    }
+
+    #[test]
+    fn roster_accounts_for_negative_receipts_duplicate_symbols_and_exclusions() -> Result<()> {
+        let temp = tempdir()?;
+        let mut store = MarketEvidenceStore::open(temp.path())?;
+        let captured_at = "2026-12-07T12:00:00Z";
+        let roster = RosterDefinition {
+            from_date: "2020-08-28".into(),
+            as_of: "2020-08-31".into(),
+            captured_at: captured_at.into(),
+            providers: vec!["sample".into()],
+            source: RawEvidence {
+                source: "local:roster.csv".into(),
+                retrieved_at: "2026-12-07T11:59:00Z".into(),
+                bytes: b"ticker,name,class\nO,Realty Income,common\nO,Realty Income duplicate,common\nSPY,ETF,excluded\nAAPL,Apple,common\n".to_vec(),
+            },
+            members: vec![
+                RosterMemberInput {
+                    symbol: "O".into(),
+                    name: Some("Realty Income".into()),
+                    classification: Some("common".into()),
+                },
+                RosterMemberInput {
+                    symbol: "O".into(),
+                    name: Some("Realty Income duplicate".into()),
+                    classification: Some("common".into()),
+                },
+                RosterMemberInput {
+                    symbol: "SPY".into(),
+                    name: Some("ETF".into()),
+                    classification: Some("excluded".into()),
+                },
+                RosterMemberInput {
+                    symbol: "AAPL".into(),
+                    name: Some("Apple".into()),
+                    classification: Some("common".into()),
+                },
+            ],
+        };
+        let roster_id = store.begin_roster(&roster)?;
+
+        let mut missing_credentials = sample_capture(captured_at);
+        missing_credentials.symbol = "O".into();
+        let provider = &mut missing_credentials.providers[0];
+        provider.state = ProviderState::NotConfigured;
+        provider.detail = Some("required provider credentials are absent".into());
+        provider.close_date_validation = CloseDateValidation::Unavailable {
+            requested_date: roster.as_of.clone(),
+            reason: "provider credentials are not configured".into(),
+        };
+        provider.payloads.clear();
+        provider.prices.clear();
+        provider.splits.clear();
+        provider.gaps = vec![
+            EvidenceGap {
+                code: "missing_credential".into(),
+                detail: "[prices] provider credentials are not configured".into(),
+            },
+            EvidenceGap {
+                code: "missing_credential".into(),
+                detail: "[splits] provider credentials are not configured".into(),
+            },
+        ];
+        let missing_id = store.archive_capture(&missing_credentials)?;
+        store.record_roster_row(
+            &roster_id,
+            0,
+            RosterRowState::Blocked,
+            Some(&missing_id),
+            Some("provider credentials are not configured"),
+            captured_at,
+        )?;
+        let success_id = store.archive_capture(&sample_capture(captured_at))?;
+        assert!(matches!(
+            store.record_roster_row(
+                &roster_id,
+                1,
+                RosterRowState::Blocked,
+                Some(&success_id),
+                Some("blocked row must not have a successful provider"),
+                captured_at,
+            ),
+            Err(Error::Integrity(_))
+        ));
+        store.record_roster_row(
+            &roster_id,
+            1,
+            RosterRowState::Blocked,
+            Some(&missing_id),
+            Some("duplicate roster row; same receipt reused"),
+            captured_at,
+        )?;
+        store.record_roster_row(
+            &roster_id,
+            2,
+            RosterRowState::Excluded,
+            None,
+            Some("non-equity roster row"),
+            captured_at,
+        )?;
+        store.record_roster_row(
+            &roster_id,
+            3,
+            RosterRowState::Captured,
+            Some(&success_id),
+            None,
+            captured_at,
+        )?;
+
+        assert_eq!(
+            store.finalize_roster(&roster_id)?,
+            RosterStatus::CompleteWithGaps
+        );
+        let report = store.verify_roster(&roster_id)?;
+        assert_eq!((report.expected, report.processed), (4, 4));
+        assert_eq!(
+            (report.blocked, report.excluded, report.captured),
+            (2, 1, 1)
+        );
+        let replay = store.roster(&roster_id)?;
+        assert_eq!(
+            replay.rows[0].receipt_id.as_deref(),
+            Some(missing_id.as_str())
+        );
+        assert_eq!(
+            replay.rows[1].receipt_id.as_deref(),
+            Some(missing_id.as_str())
+        );
+        assert_eq!(replay.rows[2].receipt_id, None);
         Ok(())
     }
 
