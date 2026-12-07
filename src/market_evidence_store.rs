@@ -1573,59 +1573,78 @@ impl MarketEvidenceStore {
 
 impl DurableRequestControl for MarketEvidenceStore {
     fn reserve_request(&mut self, provider: MarketProvider, now_utc: &str) -> Result<bool> {
-        let now = parse_utc(now_utc)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let state: Option<RequestState> = transaction.query_row(
-            "SELECT cooldown_until,cooldown_indefinite,reservation_until,next_allowed_at FROM request_control WHERE provider=?1",
-            [provider.id()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
-        if let Some((cooldown, indefinite, reservation, next_allowed)) = state
-            && (indefinite != 0
-                || cooldown
+        let start = parse_utc(now_utc)?;
+        let started = std::time::Instant::now();
+        loop {
+            let elapsed = Duration::try_from(started.elapsed())
+                .map_err(|_| Error::Invalid("request spacing elapsed time overflow".into()))?;
+            let now = start
+                .checked_add(elapsed)
+                .ok_or_else(|| Error::Invalid("request timestamp overflow".into()))?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let state: Option<RequestState> = transaction.query_row(
+                "SELECT cooldown_until,cooldown_indefinite,reservation_until,next_allowed_at FROM request_control WHERE provider=?1",
+                [provider.id()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?;
+            if let Some((cooldown, indefinite, reservation, next_allowed)) = state {
+                let cooldown_active = indefinite != 0
+                    || cooldown
+                        .as_deref()
+                        .map(parse_utc)
+                        .transpose()?
+                        .is_some_and(|deadline| deadline > now);
+                let reservation_active = reservation
                     .as_deref()
                     .map(parse_utc)
                     .transpose()?
-                    .is_some_and(|t| t > now)
-                || reservation
-                    .as_deref()
-                    .map(parse_utc)
-                    .transpose()?
-                    .is_some_and(|t| t > now)
-                || next_allowed
-                    .as_deref()
-                    .map(parse_utc)
-                    .transpose()?
-                    .is_some_and(|t| t > now))
-        {
+                    .is_some_and(|deadline| deadline > now);
+                if cooldown_active || reservation_active {
+                    transaction.commit()?;
+                    return Ok(false);
+                }
+                if let Some(next_allowed) = next_allowed.as_deref().map(parse_utc).transpose()?
+                    && next_allowed > now
+                {
+                    let delay = std::time::Duration::try_from(next_allowed - now)
+                        .map_err(|_| Error::Invalid("provider spacing delay is invalid".into()))?;
+                    transaction.commit()?;
+                    std::thread::sleep(delay);
+                    continue;
+                }
+            }
+
+            let deadline = now
+                .checked_add(Duration::seconds(RESERVATION_SECONDS))
+                .ok_or_else(|| Error::Invalid("reservation deadline overflow".into()))?
+                .format(&Rfc3339)
+                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
+            let next_allowed = now
+                .checked_add(provider_spacing(provider))
+                .ok_or_else(|| Error::Invalid("provider spacing deadline overflow".into()))?
+                .format(&Rfc3339)
+                .map_err(|e| Error::Invalid(format!("provider spacing deadline: {e}")))?;
+            let nonce = RESERVATION_NONCE.fetch_add(1, Ordering::Relaxed);
+            let now_text = now
+                .format(&Rfc3339)
+                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
+            let token = sha256(
+                format!(
+                    "{}|{}|{}|{}",
+                    provider.id(),
+                    now_text,
+                    std::process::id(),
+                    nonce
+                )
+                .as_bytes(),
+            );
+            transaction.execute("INSERT INTO request_control(provider,reservation_until,reservation_token,next_allowed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(provider) DO UPDATE SET reservation_until=excluded.reservation_until,reservation_token=excluded.reservation_token,next_allowed_at=excluded.next_allowed_at",params![provider.id(),deadline,token,next_allowed])?;
             transaction.commit()?;
-            return Ok(false);
+            self.active_reservations.insert(provider, token);
+            return Ok(true);
         }
-        let deadline = now
-            .checked_add(Duration::seconds(RESERVATION_SECONDS))
-            .ok_or_else(|| Error::Invalid("reservation deadline overflow".into()))?
-            .format(&Rfc3339)
-            .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
-        let next_allowed = now
-            .checked_add(provider_spacing(provider))
-            .ok_or_else(|| Error::Invalid("provider spacing deadline overflow".into()))?
-            .format(&Rfc3339)
-            .map_err(|e| Error::Invalid(format!("provider spacing deadline: {e}")))?;
-        let nonce = RESERVATION_NONCE.fetch_add(1, Ordering::Relaxed);
-        let token = sha256(
-            format!(
-                "{}|{}|{}|{}",
-                provider.id(),
-                now_utc,
-                std::process::id(),
-                nonce
-            )
-            .as_bytes(),
-        );
-        transaction.execute("INSERT INTO request_control(provider,reservation_until,reservation_token,next_allowed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(provider) DO UPDATE SET reservation_until=excluded.reservation_until,reservation_token=excluded.reservation_token,next_allowed_at=excluded.next_allowed_at",params![provider.id(),deadline,token,next_allowed])?;
-        transaction.commit()?;
-        self.active_reservations.insert(provider, token);
-        Ok(true)
     }
 
     fn register_cooldown(
@@ -2585,16 +2604,16 @@ mod tests {
     fn minimum_provider_spacing_persists_after_reservation_release() -> Result<()> {
         let temp = tempdir()?;
         let mut first = MarketEvidenceStore::open(temp.path())?;
-        assert!(first.reserve_request(MarketProvider::TwelveData, "2026-12-07T12:00:00Z")?);
-        first.finish_request(MarketProvider::TwelveData)?;
+        let requested_at = "2026-12-07T12:00:00Z";
+        assert!(first.reserve_request(MarketProvider::Fmp, requested_at)?);
+        first.finish_request(MarketProvider::Fmp)?;
         let mut second = MarketEvidenceStore::open(temp.path())?;
-        assert!(!second.reserve_request(MarketProvider::TwelveData, "2026-12-07T12:00:07Z")?);
-        assert!(second.reserve_request(MarketProvider::TwelveData, "2026-12-07T12:00:08Z")?);
-        second.finish_request(MarketProvider::TwelveData)?;
+        let started = std::time::Instant::now();
+        assert!(second.reserve_request(MarketProvider::Fmp, requested_at)?);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        second.finish_request(MarketProvider::Fmp)?;
         assert!(second.reserve_request(MarketProvider::Eodhd, "2026-12-07T12:00:00Z")?);
         second.finish_request(MarketProvider::Eodhd)?;
-        assert!(!second.reserve_request(MarketProvider::Eodhd, "2026-12-07T12:00:02Z")?);
-        assert!(second.reserve_request(MarketProvider::Eodhd, "2026-12-07T12:00:03Z")?);
         Ok(())
     }
 }
