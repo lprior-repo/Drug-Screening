@@ -668,46 +668,55 @@ fn missing_cpi_is_data_incomplete_not_nominal() -> Result<()> {
     Ok(())
 }
 
-fn with_split_history(snap: &mut Snapshot, raw_dec_2025: i64, adjusted_dec_2025: i64, split: bool) {
+/// Price history for CHP: November 2025 raw and split-adjusted closes, a
+/// December 2026 bar with no later split, and optional recorded splits.
+fn with_split_history(
+    snap: &mut Snapshot,
+    raw_nov_2025: i64,
+    adjusted_nov_2025: i64,
+    splits: &[&str],
+) {
     use screener::model::Split;
     for security in &mut snap.securities {
         if security.ticker != "CHP" {
             continue;
         }
         if let Some(history) = security.price_history.as_mut() {
-            history.raw_monthly = vec![MonthlyClose {
-                month: "2025-12".into(),
-                close: Decimal::from(raw_dec_2025),
-            }];
+            history.raw_monthly = vec![
+                MonthlyClose {
+                    month: "2025-11".into(),
+                    close: Decimal::from(raw_nov_2025),
+                },
+                MonthlyClose {
+                    month: "2026-12".into(),
+                    close: Decimal::from(115),
+                },
+            ];
             history.split_adjusted_monthly.insert(
                 0,
                 MonthlyClose {
-                    month: "2025-12".into(),
-                    close: Decimal::from(adjusted_dec_2025),
+                    month: "2025-11".into(),
+                    close: Decimal::from(adjusted_nov_2025),
                 },
             );
-            history
-                .split_adjusted_monthly
-                .dedup_by(|a, b| a.month == b.month);
         }
-        security.splits = if split {
-            vec![Split {
-                date: "2026-06-15".into(),
+        security.splits = splits
+            .iter()
+            .map(|date| Split {
+                date: (*date).into(),
                 numerator: value(Decimal::TWO, "shares"),
                 denominator: value(Decimal::ONE, "shares"),
-            }]
-        } else {
-            Vec::new()
-        };
+            })
+            .collect();
     }
 }
 
 #[test]
 fn split_records_that_disagree_with_adjusted_prices_block_the_result() -> Result<()> {
-    // Adjusted prices show a 2-for-1 split after December 2025 (raw 20,
+    // Adjusted prices show a 2-for-1 split after November 2025 (raw 20,
     // adjusted 10) but no split event was recorded.
     let mut snap = snapshot(&universe(quality(Decimal::from(9))));
-    with_split_history(&mut snap, 20, 10, false);
+    with_split_history(&mut snap, 20, 10, &[]);
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.status, F4Status::DataIncomplete);
@@ -717,9 +726,10 @@ fn split_records_that_disagree_with_adjusted_prices_block_the_result() -> Result
             .any(|reason| reason.starts_with("split records disagree"))
     );
 
-    // With the 2-for-1 event recorded, the two sources agree.
+    // With the 2-for-1 event recorded after the share basis, the sources agree
+    // and the share count doubles.
     let mut snap = snapshot(&universe(quality(Decimal::new(45, 1))));
-    with_split_history(&mut snap, 20, 10, true);
+    with_split_history(&mut snap, 20, 10, &["2026-06-15"]);
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let chp = find(&result, "CHP")?;
     assert!(
@@ -728,5 +738,71 @@ fn split_records_that_disagree_with_adjusted_prices_block_the_result() -> Result
             .any(|reason| reason.starts_with("split records disagree"))
     );
     assert_eq!(chp.shares, Some(Decimal::from(200)));
+    Ok(())
+}
+
+#[test]
+fn unrecorded_split_inside_the_basis_month_is_caught() -> Result<()> {
+    // Share basis is 2025-12-31. A 2-for-1 split on 2025-12-15 shows up in
+    // November's raw / adjusted ratio but is missing from the split events.
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    with_split_history(&mut snap, 20, 10, &[]);
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    assert_eq!(find(&result, "CHP")?.status, F4Status::DataIncomplete);
+    // Recorded, it agrees (and, being before the basis date, is not applied
+    // to the already-restated share count).
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    with_split_history(&mut snap, 20, 10, &["2025-12-15"]);
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert!(
+        !chp.reasons
+            .iter()
+            .any(|reason| reason.starts_with("split records disagree"))
+    );
+    assert_eq!(chp.shares, Some(Decimal::from(100)));
+    Ok(())
+}
+
+#[test]
+fn dilution_with_untagged_acquisitions_goes_to_review() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    company.profile.shares = vec![70, 74, 78, 82, 86, 90, 94, 100, 106, 112];
+    let mut snap = snapshot(&universe(company));
+    for issuer in &mut snap.issuers {
+        if issuer.id == "test:CHP" {
+            for annual in &mut issuer.annuals {
+                annual.fields.remove("acquisitionsNet");
+            }
+        }
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert!(
+        matches!(chp.gates.dilution, Gate::Review(_)),
+        "{:?}",
+        chp.gates.dilution
+    );
+    Ok(())
+}
+
+#[test]
+fn an_uncomputable_gate_is_data_incomplete_at_any_price() -> Result<()> {
+    for price in [60_i64, 9] {
+        let mut snap = snapshot(&universe(quality(Decimal::from(price))));
+        for issuer in &mut snap.issuers {
+            if issuer.id == "test:CHP" {
+                for annual in &mut issuer.annuals {
+                    annual.fields.remove("totalAssets");
+                }
+            }
+        }
+        let result = run_snapshot(&snap, &OwnerInputs::default())?;
+        assert_eq!(
+            find(&result, "CHP")?.status,
+            F4Status::DataIncomplete,
+            "at {price}"
+        );
+    }
     Ok(())
 }

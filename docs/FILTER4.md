@@ -14,7 +14,7 @@ Annual statements come from SEC Company Facts on the free route (`weekly` or `re
 | Buybacks | `PaymentsForRepurchaseOfCommonStock` |
 | Share issuance | `ProceedsFromIssuanceOfCommonStock`, then `ProceedsFromStockOptionsExercised` |
 
-These five are kept out of the existing fiscal-period anchor check, so they cannot change how the original twenty fields map. Each must still carry the same period start as the anchor fields, or it is recorded as ambiguous. Market cap = latest Alpaca close × latest diluted weighted shares × any split ratio dated after that annual report's **filing date** and on or before the price date. A 10-K already restates shares for a split between year-end and filing, so those splits are not applied again. Alpaca does not certify its split history as complete, so the recorded split events are cross-checked against Alpaca's raw ÷ split-adjusted monthly closes for the month of the filing date. A disagreement over 2% makes the company `data_incomplete`. Only when that cross-check is impossible (no complete monthly history) does the result carry a caveat and, near the trigger, a share-basis question. Enterprise value = market cap + debt + finance leases + minority interest − cash − short-term investments. A missing lease or minority line counts as zero and is named as a caveat.
+These five are kept out of the existing fiscal-period anchor check, so they cannot change how the original twenty fields map. Each must still carry the same period start as the anchor fields, or it is recorded as ambiguous. Market cap = latest Alpaca close × latest diluted weighted shares × any split ratio dated after that annual report's **filing date** and on or before the price date. A 10-K already restates shares for a split between year-end and filing, so those splits are not applied again. Alpaca does not certify its split history as complete, so the recorded split events are cross-checked against Alpaca's raw ÷ split-adjusted monthly closes. The check covers the window from the month before the filing month to the price month, which catches a split later in the filing month and ignores splits after a backdated price date. It runs for the latest report (a disagreement over 2% makes the company `data_incomplete`) and for the dilution window (a disagreement makes that gate uncomputable). Companies with a disagreement are left out of every universe ranking, the CAPE and the peer medians. Only when that cross-check is impossible (no complete monthly history) does the result carry a caveat and, near the trigger, a share-basis question. Enterprise value = market cap + debt + finance leases + minority interest − cash − short-term investments. A missing lease or minority line counts as zero and is named as a caveat.
 
 ## Step 0: value pre-check
 
@@ -74,7 +74,8 @@ Trigger = 0.66 × value (`margin.provisional_cap`). The certainty tiers from the
 Missing never counts as passing:
 - No IG yield means the FCF hurdle cannot be applied, so the company is `data_incomplete`. The tool does not fall back to the bare 6%.
 - A value-trap gate that cannot be computed makes the company `data_incomplete`, naming the gate.
-- Untagged acquisition spending is unknown, not zero, so top-fifth asset growth with unknown acquisitions goes to review.
+- Untagged acquisition spending is unknown, not zero, so top-fifth asset growth, or dilution above the limit, with unknown acquisitions goes to review.
+- Missing-gate checks run before the cheapness cut, so an uncomputable gate is `data_incomplete` at any price.
 - A fiscal year without a CPI reading makes the company `data_incomplete` (real cycle averages are impossible without it).
 - Unreported interest expense or short-term investments are used as zero, with a named caveat on the company.
 

@@ -481,33 +481,50 @@ enum SplitCheck {
     Unavailable,
 }
 
-/// Cross-check the split events against Alpaca's raw and split-adjusted
-/// monthly closes. For the month of the share-basis date, raw ÷ adjusted is
-/// the product of splits after that month; it must match the recorded split
-/// events after that month within 2% (adjusted closes are rounded).
+/// Cross-check recorded split events against Alpaca's raw and split-adjusted
+/// monthly closes. For any month m, raw ÷ adjusted is the product of splits
+/// after m's end up to when the bars were fetched. So the splits between the
+/// end of the month before the basis month and the end of the price month are
+/// (raw ÷ adjusted at the earlier month) ÷ (raw ÷ adjusted at the price
+/// month); they must match the recorded split events over the same window
+/// within 2% (adjusted closes are rounded). Starting a month early covers a
+/// split later in the filing month; dividing by the price month cancels
+/// splits after the price date on a backdated run.
 fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) -> SplitCheck {
     let Some(history) = security.price_history.as_ref().filter(|h| h.complete) else {
         return SplitCheck::Unavailable;
     };
-    let Some(month) = basis_date.get(..7) else {
+    let previous = basis_date
+        .get(..7)
+        .and_then(month_index)
+        .and_then(|index| index.checked_sub(1))
+        .and_then(month_label);
+    let (Some(previous), Some(current)) = (previous, price_date.get(..7)) else {
         return SplitCheck::Unavailable;
     };
-    let close = |bars: &[crate::model::MonthlyClose]| {
-        bars.iter()
-            .find(|bar| bar.month == month)
-            .map(|bar| bar.close)
+    let ratio_at = |month: &str| -> Option<Decimal> {
+        let find = |bars: &[crate::model::MonthlyClose]| {
+            bars.iter()
+                .find(|bar| bar.month == month)
+                .map(|bar| bar.close)
+        };
+        div(
+            find(&history.raw_monthly)?,
+            find(&history.split_adjusted_monthly)?,
+        )
     };
-    let (Some(raw), Some(adjusted)) = (
-        close(&history.raw_monthly),
-        close(&history.split_adjusted_monthly),
+    let Some(implied) = ratio_at(&previous)
+        .zip(ratio_at(current))
+        .and_then(|(earlier, now)| div(earlier, now))
+    else {
+        return SplitCheck::Unavailable;
+    };
+    // "-31" sorts after every day of its month.
+    let Some(recorded) = split_factor(
+        security,
+        &format!("{previous}-31"),
+        &format!("{current}-31"),
     ) else {
-        return SplitCheck::Unavailable;
-    };
-    let Some(implied) = div(raw, adjusted) else {
-        return SplitCheck::Unavailable;
-    };
-    // Splits after the last day of the basis month ("-31" sorts after every day).
-    let Some(recorded) = split_factor(security, &format!("{month}-31"), price_date) else {
         return SplitCheck::Disagrees("a recorded split ratio is unreadable".into());
     };
     let tolerance = Decimal::new(2, 2);
@@ -518,11 +535,17 @@ fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) ->
         SplitCheck::Agrees
     } else {
         SplitCheck::Disagrees(format!(
-            "split records disagree: split-adjusted prices imply {}x since {month}, recorded split events give {}x",
+            "split records disagree: split-adjusted prices imply {}x from {previous} to {current}, recorded split events give {}x",
             implied.round_dp(4),
             recorded.round_dp(4)
         ))
     }
+}
+
+fn month_label(index: i32) -> Option<String> {
+    let year = index.checked_div(12)?;
+    let month = index.checked_rem(12)?.checked_add(1)?;
+    Some(format!("{year:04}-{month:02}"))
 }
 
 fn usd_price(security: &Security) -> Option<Decimal> {
@@ -692,7 +715,10 @@ pub fn evaluate(
     let mut earnings_total = Decimal::ZERO;
     let mut latest_total = Decimal::ZERO;
     let mut cape_count: usize = 0;
-    for item in work.iter().filter(|item| item.representative) {
+    for item in work
+        .iter()
+        .filter(|item| item.representative && item.blocking_data.is_empty())
+    {
         if let (Some(cap), Some(avg), Some(latest)) = (
             item.result.market_cap,
             item.real_net_income_avg,
@@ -1047,7 +1073,9 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
     let eligible: Vec<usize> = work
         .iter()
         .enumerate()
-        .filter(|(_, item)| item.representative && item.group == "standard")
+        .filter(|(_, item)| {
+            item.representative && item.group == "standard" && item.blocking_data.is_empty()
+        })
         .map(|(index, _)| index)
         .collect();
     let metrics: [(MetricGetter, Decimal); 5] = [
@@ -1340,6 +1368,13 @@ fn dilution_gate(item: &Work<'_>, policy: &Policy) -> Gate {
     let (Some(now), Some(then)) = (latest.shares, base.shares) else {
         return Gate::Missing("diluted share count missing".into());
     };
+    if let SplitCheck::Disagrees(detail) = split_cross_check(
+        item.security,
+        &base.share_basis_date,
+        &latest.share_basis_date,
+    ) {
+        return Gate::Missing(detail);
+    }
     let Some(factor) = split_factor(
         item.security,
         &base.share_basis_date,
@@ -1376,6 +1411,18 @@ fn dilution_gate(item: &Work<'_>, policy: &Policy) -> Gate {
     if ratio >= p.suspected_split_ratio {
         return Gate::Review(format!(
             "diluted shares rose {} over {} years with no recorded split; confirm whether an unrecorded split explains it",
+            fmt(growth),
+            p.share_growth_years
+        ));
+    }
+    if years
+        .iter()
+        .rev()
+        .take(p.share_growth_years)
+        .any(|year| year.acquisitions.is_none())
+    {
+        return Gate::Review(format!(
+            "diluted shares rose {} over {} years and acquisition spending is not tagged in every year, so an accretive acquisition cannot be ruled out",
             fmt(growth),
             p.share_growth_years
         ));
@@ -1746,7 +1793,8 @@ fn finish(
             let close = raw_close_for(item.security, &year.period_end)?;
             // The raw close is from the period-end month; undo any split the
             // filing applied to shares after that month.
-            let restated = split_factor(item.security, &year.period_end, &year.share_basis_date)?;
+            let month_end = format!("{}-31", year.period_end.get(..7)?);
+            let restated = split_factor(item.security, &month_end, &year.share_basis_date)?;
             let cap = mul(close, div(year.shares?, restated)?)?;
             let ev = add(cap, year.net_claims()?)?;
             let ebit = year.operating_income.filter(|o| *o > Decimal::ZERO)?;
@@ -1816,6 +1864,30 @@ fn finish(
         );
         return;
     }
+    // A gate that cannot be computed is not a passed gate. Checked before the
+    // cheapness cut so a lower price can never turn screened_out into
+    // data_incomplete.
+    let missing: Vec<String> = [
+        ("cash profitability", &r.gates.cash_profitability),
+        ("cash conversion", &r.gates.cash_conversion),
+        ("accruals", &r.gates.accruals),
+        ("dilution", &r.gates.dilution),
+        ("asset growth", &r.gates.asset_growth),
+    ]
+    .iter()
+    .filter_map(|(name, gate)| match gate {
+        Gate::Missing(detail) => Some(format!("{name} ({detail})")),
+        _ => None,
+    })
+    .collect();
+    if !missing.is_empty() {
+        r.status = F4Status::DataIncomplete;
+        r.reasons.push(format!(
+            "value-trap gate not computable: {}",
+            missing.join("; ")
+        ));
+        return;
+    }
     let in_cheapest = r
         .ranking
         .position
@@ -1873,22 +1945,6 @@ fn finish(
         r.status = F4Status::ValueTrap;
         r.reasons
             .push(format!("value-trap gate failed: {}", failed.join(", ")));
-        return;
-    }
-    let missing: Vec<String> = gates
-        .iter()
-        .filter_map(|(name, gate)| match gate {
-            Gate::Missing(detail) => Some(format!("{name} ({detail})")),
-            _ => None,
-        })
-        .collect();
-    if !missing.is_empty() {
-        // A gate that cannot be computed is not a passed gate.
-        r.status = F4Status::DataIncomplete;
-        r.reasons.push(format!(
-            "value-trap gate not computable: {}",
-            missing.join("; ")
-        ));
         return;
     }
     let gate_reviews: Vec<(String, String)> = gates
@@ -2052,7 +2108,10 @@ fn finish(
 
 fn peer_ev_ebit(work: &mut [Work<'_>]) {
     let mut by_industry: BTreeMap<String, Vec<Decimal>> = BTreeMap::new();
-    for item in work.iter().filter(|item| item.representative) {
+    for item in work
+        .iter()
+        .filter(|item| item.representative && item.blocking_data.is_empty())
+    {
         if let (Some(industry), Some(value)) = (
             item.issuer.industry.as_ref(),
             item.result.anchors.ev_to_ebit,
