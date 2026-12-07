@@ -61,6 +61,7 @@ pub(super) struct BarQuery {
     pub symbols: Vec<String>,
     pub start: String,
     pub end: String,
+    pub as_of: String,
     pub currency: String,
     pub feed: Feed,
     pub adjustment: Adjustment,
@@ -68,10 +69,17 @@ pub(super) struct BarQuery {
 }
 
 impl BarQuery {
-    pub fn new(symbols: Vec<String>, start: &str, end: &str, limit: usize) -> Result<Self> {
+    pub fn new(
+        symbols: Vec<String>,
+        start: &str,
+        end: &str,
+        as_of: &str,
+        limit: usize,
+    ) -> Result<Self> {
         validate_date(start)?;
         validate_date(end)?;
-        if start > end || start < DOCUMENTED_BAR_HISTORY_START {
+        validate_date(as_of)?;
+        if start > end || end > as_of || start < DOCUMENTED_BAR_HISTORY_START {
             return Err(Error::Invalid(
                 "Alpaca Basic daily bars are only documented since 2016; requested window is outside that range".into(),
             ));
@@ -104,6 +112,7 @@ impl BarQuery {
             symbols,
             start: start.into(),
             end: end.into(),
+            as_of: as_of.into(),
             currency: "USD".into(),
             feed: Feed::Sip,
             adjustment: Adjustment::Raw,
@@ -119,6 +128,7 @@ impl BarQuery {
             ("timeframe", "1Day".into()),
             ("start", self.start.clone()),
             ("end", self.end.clone()),
+            ("asof", self.as_of.clone()),
             ("adjustment", "raw".into()),
             ("feed", "sip".into()),
             ("currency", "USD".into()),
@@ -241,7 +251,7 @@ pub(super) fn acquire_free_market_data(
     let mut split_results = BTreeMap::<String, Vec<Split>>::new();
 
     for symbols in tickers.chunks(MAX_SYMBOLS_PER_BAR_QUERY) {
-        let query = BarQuery::new(symbols.to_vec(), price_start, as_of, 10_000)?;
+        let query = BarQuery::new(symbols.to_vec(), price_start, as_of, as_of, 10_000)?;
         let mut candidates = symbols
             .iter()
             .map(|ticker| (ticker.clone(), CloseCandidates::default()))
@@ -566,6 +576,7 @@ fn validate_bar_query(query: &BarQuery, as_of: &str) -> Result<()> {
         || query.adjustment != Adjustment::Raw
         || query.currency != "USD"
         || query.end.as_str() > as_of
+        || query.as_of.as_str() != as_of
     {
         return Err(Error::Invalid(
             "Alpaca close must use SIP, raw adjustment, USD and a nonfuture end date".into(),
@@ -729,6 +740,7 @@ pub(super) fn finish_close(
                     "Alpaca historical 1Day SIP bar".into(),
                     "adjustment=raw; no split or dividend adjustment".into(),
                     "currency=USD requested".into(),
+                    format!("asof={}", query.as_of),
                 ],
             },
         },
@@ -1048,7 +1060,13 @@ mod tests {
     }
 
     fn query() -> Result<BarQuery> {
-        BarQuery::new(vec!["ABC".into()], "2026-11-01", "2026-12-04", 10)
+        BarQuery::new(
+            vec!["ABC".into()],
+            "2026-11-01",
+            "2026-12-04",
+            "2026-12-04",
+            10,
+        )
     }
 
     fn bar_page() -> Result<RawPayload> {
@@ -1161,6 +1179,17 @@ mod tests {
             collector.gaps,
             collector.attempts
         );
+        let Observation::Value { provenance, .. } = &result.price else {
+            return Err(Error::Integrity(
+                "fixture close should retain provenance".into(),
+            ));
+        };
+        assert!(
+            provenance
+                .transformations
+                .iter()
+                .any(|value| value == "asof=2026-12-04")
+        );
         assert_eq!(result.price_date.as_deref(), Some("2026-12-04"));
         assert_eq!(result.splits.len(), 2);
         let xyz = parsed
@@ -1187,18 +1216,27 @@ mod tests {
     #[test]
     fn request_parameters_pin_the_supported_data_basis() -> Result<()> {
         let query = query()?;
-        let params = query.params(Some("cursor"));
-        for expected in [
-            ("timeframe", "1Day"),
-            ("adjustment", "raw"),
-            ("feed", "sip"),
-            ("currency", "USD"),
-            ("page_token", "cursor"),
-        ] {
-            assert!(
+        for (page_token, expected_token) in [(None, None), (Some("cursor"), Some("cursor"))] {
+            let params = query.params(page_token);
+            for expected in [
+                ("timeframe", "1Day"),
+                ("adjustment", "raw"),
+                ("feed", "sip"),
+                ("currency", "USD"),
+                ("asof", "2026-12-04"),
+            ] {
+                assert!(
+                    params
+                        .iter()
+                        .any(|(key, value)| *key == expected.0 && value == expected.1)
+                );
+            }
+            assert_eq!(
                 params
                     .iter()
-                    .any(|(key, value)| *key == expected.0 && value == expected.1)
+                    .find(|(key, _)| *key == "page_token")
+                    .map(|(_, value)| value.as_str()),
+                expected_token
             );
         }
         let split = split_params("ABC", "2016-01-01", "2026-12-04", None)?;
@@ -1211,6 +1249,21 @@ mod tests {
             split
                 .iter()
                 .any(|(key, value)| *key == "region" && value == "us")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn historical_identity_date_must_not_precede_requested_bar_end() -> Result<()> {
+        assert!(
+            BarQuery::new(
+                vec!["ABC".into()],
+                "2026-11-01",
+                "2026-12-04",
+                "2026-12-03",
+                10,
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -1335,7 +1388,16 @@ mod tests {
 
     #[test]
     fn unsupported_query_currency_and_pre_2016_history_are_rejected() -> Result<()> {
-        assert!(BarQuery::new(vec!["ABC".into()], "2015-12-31", "2016-01-02", 100).is_err());
+        assert!(
+            BarQuery::new(
+                vec!["ABC".into()],
+                "2015-12-31",
+                "2016-01-02",
+                "2016-01-02",
+                100,
+            )
+            .is_err()
+        );
         let mut query = query()?;
         query.currency = "CAD".into();
         let bars = bar_page()?;

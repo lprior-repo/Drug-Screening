@@ -73,6 +73,7 @@ fn sec_record_from_annual(annual: &AnnualRecord, currency: &str) -> SecAnnualRec
         source: "sec/api/xbrl/companyfacts/CIK0000000001.json".into(),
         retrieved_at: "2026-12-03T00:00:00Z".into(),
         fields,
+        same_accession_share_periods: Vec::new(),
     }
 }
 
@@ -1463,6 +1464,40 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
             .contains(&format!("/securities/FULL/price"))
     }));
 
+    let mut positive_finance_lease = base.clone();
+    let issuer = positive_finance_lease
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent in positive lease case")?;
+    let latest = issuer
+        .sec_annuals
+        .last_mut()
+        .ok_or("FULL SEC annuals absent in positive lease case")?;
+    latest.fields.insert(
+        "capitalLeaseObligations".into(),
+        SecFactValue {
+            state: SecFactState::Value,
+            amount: Some(Decimal::from(1_000_000)),
+            unit: "USD".into(),
+            concepts: vec!["FinanceLeaseLiability".into()],
+            locations: vec!["/facts/us-gaap/FinanceLeaseLiability/units/USD/0".into()],
+            start_date: None,
+            reason: None,
+            transformations: vec!["reported total finance lease liability".into()],
+        },
+    );
+    let lease_metrics = screen(&positive_finance_lease, &policy)?;
+    let lease_full = lease_metrics
+        .iter()
+        .find(|row| row.ticker == "FULL")
+        .ok_or("FULL metrics absent in positive lease case")?;
+    assert!(matches!(
+        lease_full.no_growth.value_per_share,
+        NumericValue::Missing(ref reason)
+            if reason.contains("financeLeasesOutsideDebt unavailable")
+    ));
+
     let mut unknown_split_basis = base.clone();
     let full_security = unknown_split_basis
         .securities
@@ -1595,5 +1630,164 @@ fn sec_basis_uses_sec_currency_and_provenance_and_withholds_unmapped_latest_peri
         &absent_full.no_growth.value_per_share,
         NumericValue::Missing(reason) if reason.contains("2026-09-26") && reason.contains("no unique mapped record")
     ));
+    Ok(())
+}
+
+#[test]
+fn same_accession_share_change_is_informational_and_does_not_unlock_price_value() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, bytes) = policy::load(&root.join("policy.toml"))?;
+    let mut snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &sha256(&bytes),
+    )?
+    .snapshot;
+    snapshot.financial_basis = Some(FinancialBasis::SecCompanyFacts);
+    let issuer_id = snapshot
+        .securities
+        .iter()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent")?
+        .issuer_id
+        .clone();
+    let issuer = snapshot
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("FULL issuer absent")?;
+    issuer.filings.clear();
+    issuer.sec_annuals = issuer
+        .annuals
+        .iter()
+        .map(|annual| sec_record_from_annual(annual, "USD"))
+        .collect();
+    let prior = issuer
+        .sec_annuals
+        .get(issuer.sec_annuals.len().saturating_sub(2))
+        .ok_or("prior SEC period absent")?;
+    let prior_period_end = prior.period_end.clone();
+    let prior_fiscal_year = prior.fiscal_year.ok_or("prior fiscal year absent")?;
+    let prior_start = format!("{prior_fiscal_year}-01-01");
+    let latest = issuer
+        .sec_annuals
+        .last_mut()
+        .ok_or("latest SEC period absent")?;
+    let latest_period_end = latest.period_end.clone();
+    let latest_fiscal_year = latest.fiscal_year.ok_or("latest fiscal year absent")?;
+    let latest_start = format!("{latest_fiscal_year}-01-01");
+    let accession = latest.accession.clone();
+    let form = latest.form.clone();
+    let filing_date = latest.filing_date.clone();
+    let current_fact = SecFactValue {
+        state: SecFactState::Value,
+        amount: Some(Decimal::from(12_000_000)),
+        unit: "shares".into(),
+        concepts: vec!["WeightedAverageNumberOfDilutedSharesOutstanding".into()],
+        locations: vec![
+            "/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/units/shares/0".into(),
+        ],
+        start_date: Some(latest_start),
+        reason: None,
+        transformations: Vec::new(),
+    };
+    latest
+        .fields
+        .insert("weightedAverageShsOutDil".into(), current_fact.clone());
+    latest.same_accession_share_periods = vec![
+        screener::model::SecSharePeriod {
+            fiscal_year: prior_fiscal_year,
+            period_end: prior_period_end.clone(),
+            fact: SecFactValue {
+                state: SecFactState::Value,
+                amount: Some(Decimal::from(10_000_000)),
+                unit: "shares".into(),
+                concepts: vec!["WeightedAverageNumberOfDilutedSharesOutstanding".into()],
+                locations: vec![
+                    "/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/units/shares/1"
+                        .into(),
+                ],
+                start_date: Some(prior_start),
+                reason: None,
+                transformations: Vec::new(),
+            },
+        },
+        screener::model::SecSharePeriod {
+            fiscal_year: latest_fiscal_year,
+            period_end: latest_period_end.clone(),
+            fact: current_fact,
+        },
+    ];
+    issuer.filings.push(FilingEvidence {
+        form,
+        accession,
+        filing_date,
+        report_date: Some(latest_period_end.clone()),
+        primary_document: "latest-annual.htm".into(),
+        items: None,
+        amended_annual: false,
+        non_reliance: false,
+    });
+    let security = snapshot
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "FULL")
+        .ok_or("FULL security absent for coverage control")?;
+    security.split_history_coverage = None;
+
+    let results = screen(&snapshot, &policy)?;
+    let full = results
+        .iter()
+        .find(|result| result.ticker == "FULL")
+        .ok_or("FULL metrics absent")?;
+    assert_eq!(
+        full.same_accession_one_year_share_change,
+        Some(Decimal::new(2, 1))
+    );
+    assert!(matches!(
+        full.no_growth.value_per_share,
+        NumericValue::Missing(_)
+    ));
+    assert!(!full.complete);
+    assert!(full.derivations.iter().any(|derivation| {
+        derivation.output == "same_accession_one_year_share_change"
+            && derivation.fiscal_periods
+                == vec![prior_period_end.clone(), latest_period_end.clone()]
+            && derivation
+                .source_paths
+                .iter()
+                .any(|path| path.contains("same_accession_share_periods"))
+    }));
+
+    let mut archived_024 = snapshot;
+    archived_024.producer_version = "0.2.4".into();
+    let archived_issuer = archived_024
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == issuer_id)
+        .ok_or("archived FULL issuer absent")?;
+    let archived_latest = archived_issuer
+        .sec_annuals
+        .last_mut()
+        .ok_or("archived FULL latest SEC record absent")?;
+    archived_latest.same_accession_share_periods.clear();
+    let archived_results = screen(&archived_024, &policy)?;
+    let archived_full = archived_results
+        .iter()
+        .find(|result| result.ticker == "FULL")
+        .ok_or("archived FULL metrics absent")?;
+    assert_eq!(archived_full.same_accession_one_year_share_change, None);
+    assert!(
+        !archived_full
+            .derivations
+            .iter()
+            .any(|derivation| derivation.output == "same_accession_one_year_share_change")
+    );
     Ok(())
 }

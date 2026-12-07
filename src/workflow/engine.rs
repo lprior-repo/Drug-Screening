@@ -556,7 +556,7 @@ fn aggregate(
 fn is_current_answer_context(pack: &research::EvidencePack) -> bool {
     pack.computed_facts
         .get("answer_context_version")
-        .is_some_and(|version| version == screener::ENGINE_VERSION)
+        .is_some_and(|version| version == screener::ENGINE_VERSION || version == "0.2.4")
 }
 
 fn prefer_current_context<T>(rows: Vec<(Part, bool, T)>, current_evidence: bool) -> Vec<T> {

@@ -9,8 +9,9 @@
 //! expense uses the standalone `InterestExpense` concept (SEC definition:
 //! “Amount of the cost of borrowed funds accounted for as interest expense”);
 //! operating-only, non-operating-only, debt-only and combined interest/debt
-//! tags are not treated as aliases. Preferred stock and capital leases remain
-//! explicit unsupported mappings.
+//! tags are not treated as aliases. Preferred stock remains an explicit
+//! unsupported mapping. Capital lease obligations use only agreeing direct
+//! total concepts, never maturity buckets or component sums.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
@@ -18,8 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Dataset, FilingEvidence, RawPayload, SecAnnualRecord, SecFactState, SecFactValue, sha256,
-    validate_date,
+    Dataset, FilingEvidence, RawPayload, SecAnnualRecord, SecFactState, SecFactValue,
+    SecSharePeriod, sha256, validate_date,
 };
 
 use super::parse;
@@ -179,13 +180,11 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "capitalLeaseObligations",
-        concepts: &[],
+        concepts: &["FinanceLeaseLiability", "CapitalLeaseObligations"],
         unit: UnitKind::Currency,
         period: PeriodKind::Instant,
         combine: Combine::AgreeingAliases,
-        unsupported: Some(
-            "unsupported: Company Facts lease tags do not safely distinguish the feed's capital-lease balance without risking overlap with debt",
-        ),
+        unsupported: None,
     },
     FieldSpec {
         name: "preferredStock",
@@ -318,6 +317,7 @@ pub fn map_companyfacts_annual(
         .ok_or_else(|| Error::Source("SEC Company Facts facts object absent".into()))?;
     let gaap = fact_root.get("us-gaap").and_then(Value::as_object);
     let filings_by_period = eligible_annual_filings(filings, as_of)?;
+    let latest_period_end = filings_by_period.keys().next_back().cloned();
     let mut result = CompanyFactsAnnualMappings {
         sec_annuals: Vec::new(),
         gaps: Vec::new(),
@@ -440,9 +440,22 @@ pub fn map_companyfacts_annual(
                     sec_missing_value(spec, failure, reason)
                 }
             };
+            if spec.name == "capitalLeaseObligations"
+                && observation.state == SecFactState::Value
+                && observation
+                    .amount
+                    .is_some_and(|amount| amount > Decimal::ZERO)
+            {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: period_end.clone(),
+                    field: spec.name.into(),
+                    code: "sec_companyfacts_lease_bridge_scope_unverified".into(),
+                    reason: "positive finance lease liability is reported, but its overlap with total debt is not established; no financeLeasesOutsideDebt amount is inferred".into(),
+                });
+            }
             fields.insert(spec.name.to_owned(), observation);
         }
-        result.sec_annuals.push(SecAnnualRecord {
+        let mut record = SecAnnualRecord {
             fiscal_year: fiscal_year.value,
             period_end: period_end.clone(),
             currency: currency.unwrap_or_else(|| "UNK".into()),
@@ -454,13 +467,148 @@ pub fn map_companyfacts_annual(
             source: payload.reference.source.clone(),
             retrieved_at: payload.reference.retrieved_at.clone(),
             fields,
-        });
+            same_accession_share_periods: Vec::new(),
+        };
+        if latest_period_end.as_deref() == Some(record.period_end.as_str()) {
+            record.same_accession_share_periods = same_accession_share_periods(
+                gaap,
+                filing,
+                &record,
+                &result.sec_annuals,
+                filings,
+                as_of,
+            );
+            if record.same_accession_share_periods.is_empty() {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: record.period_end.clone(),
+                    field: "weightedAverageShsOutDil".into(),
+                    code: "sec_companyfacts_same_accession_share_pair_unavailable".into(),
+                    reason: "latest annual filing does not contain one unambiguous adjacent-year diluted-share pair in the same accession; no cross-filing share basis is inferred".into(),
+                });
+            }
+        }
+        result.sec_annuals.push(record);
     }
     result
         .sec_annuals
         .sort_by(|left, right| left.period_end.cmp(&right.period_end));
     result.gaps.sort();
     Ok(result)
+}
+
+fn same_accession_share_periods(
+    gaap: Option<&Map<String, Value>>,
+    filing: &FilingChoice,
+    current: &SecAnnualRecord,
+    prior_records: &[SecAnnualRecord],
+    issuer_filings: &[FilingEvidence],
+    as_of: &str,
+) -> Vec<SecSharePeriod> {
+    let Some(gaap) = gaap else {
+        return Vec::new();
+    };
+    let Some(current_fiscal_year) = current.fiscal_year else {
+        return Vec::new();
+    };
+    if current.accession != filing.accession
+        || current.form != filing.form
+        || current.filing_date != filing.filing_date
+        || issuer_filings.iter().any(|item| {
+            item.non_reliance
+                && item.filing_date.as_str() >= filing.filing_date.as_str()
+                && item.filing_date.as_str() <= as_of
+        })
+    {
+        return Vec::new();
+    }
+    let prior_fiscal_year = match current_fiscal_year.checked_sub(1) {
+        Some(year) => year,
+        None => return Vec::new(),
+    };
+    let prior_candidates: Vec<_> = prior_records
+        .iter()
+        .filter(|record| record.fiscal_year == Some(prior_fiscal_year))
+        .collect();
+    let [prior] = prior_candidates.as_slice() else {
+        return Vec::new();
+    };
+    let Some(current_fact) = current.fields.get("weightedAverageShsOutDil") else {
+        return Vec::new();
+    };
+    if !valid_share_fact(current_fact) {
+        return Vec::new();
+    }
+    let spec = match FIELD_SPECS
+        .iter()
+        .find(|spec| spec.name == "weightedAverageShsOutDil")
+    {
+        Some(spec) => spec,
+        None => return Vec::new(),
+    };
+    let Ok(prior_values) = map_field(gaap, spec, filing, &prior.period_end, None, as_of) else {
+        return Vec::new();
+    };
+    let prior_fact = sec_value(spec, prior_values);
+    if !valid_share_fact(&prior_fact)
+        || current_fact.start_date.is_none()
+        || next_calendar_day(&prior.period_end).as_deref() != current_fact.start_date.as_deref()
+        || !valid_duration(
+            prior_fact.start_date.as_deref().unwrap_or_default(),
+            &prior.period_end,
+        )
+        || !valid_duration(
+            current_fact.start_date.as_deref().unwrap_or_default(),
+            &current.period_end,
+        )
+    {
+        return Vec::new();
+    }
+    let Some(days) = elapsed_days(&prior.period_end, &current.period_end) else {
+        return Vec::new();
+    };
+    if !(350..=380).contains(&days) || prior_fiscal_year.checked_add(1) != Some(current_fiscal_year)
+    {
+        return Vec::new();
+    }
+    vec![
+        SecSharePeriod {
+            fiscal_year: prior_fiscal_year,
+            period_end: prior.period_end.clone(),
+            fact: prior_fact,
+        },
+        SecSharePeriod {
+            fiscal_year: current_fiscal_year,
+            period_end: current.period_end.clone(),
+            fact: current_fact.clone(),
+        },
+    ]
+}
+
+fn valid_share_fact(fact: &SecFactValue) -> bool {
+    fact.state == SecFactState::Value
+        && fact.amount.is_some_and(|amount| amount > Decimal::ZERO)
+        && fact.unit == "shares"
+        && fact.start_date.is_some()
+        && fact.concepts == ["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        && !fact.locations.is_empty()
+}
+
+fn elapsed_days(start: &str, end: &str) -> Option<i64> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    let start = time::Date::parse(start, &format).ok()?;
+    let end = time::Date::parse(end, &format).ok()?;
+    Some(i64::from(
+        end.to_julian_day().checked_sub(start.to_julian_day())?,
+    ))
+}
+
+fn next_calendar_day(date: &str) -> Option<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    time::Date::parse(date, &format)
+        .ok()?
+        .next_day()?
+        .format(&format)
+        .ok()
 }
 
 fn eligible_annual_filings(
@@ -1004,6 +1152,11 @@ fn unsupported_alternative_present(
         "totalStockholdersEquity" => {
             &["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]
         }
+        "capitalLeaseObligations" => &[
+            "FinanceLeaseLiabilityCurrent",
+            "FinanceLeaseLiabilityNoncurrent",
+            "FinanceLeaseLiabilityPaymentsDue",
+        ],
         "intangibleAssets" => &["IntangibleAssetsNetIncludingGoodwill"],
         _ => &[],
     };
@@ -1035,6 +1188,9 @@ fn unsupported_alternative_reason(field: &str) -> &'static str {
         }
         "totalStockholdersEquity" => {
             "unsupported: equity including noncontrolling interests is not a substitute for StockholdersEquity"
+        }
+        "capitalLeaseObligations" => {
+            "unsupported: current/noncurrent lease components or undiscounted payments due do not substitute for the reported total FinanceLeaseLiability"
         }
         "intangibleAssets" => {
             "unsupported: intangible assets including goodwill cannot substitute for intangibleAssets excluding goodwill"
@@ -1266,6 +1422,148 @@ mod tests {
     }
 
     #[test]
+    fn finance_lease_liability_maps_only_the_direct_total_balance() {
+        // Archived original-report controls: WMT FY2026-01-31 (accession
+        // 0000104169-26-000055, payload 05aff527f9a1343daa31292b3747885b9dc4dade59223c65e2e142698f9fe93b),
+        // AAPL FY2026-09-26 (0000320193-26-000026), and O FY2025-12-31
+        // (0000726728-26-000011). FinanceLeaseLiability is defined as the
+        // present value of the lessee's discounted obligation. The deprecated
+        // CapitalLeaseObligations is the lease principal outstanding net of
+        // payments. Both are instant balances, unlike undiscounted payments
+        // due. Three FY2019 original filings have unequal native/legacy totals;
+        // those must remain conflicts, not be resolved by precedence.
+        let instant = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, None);
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let native = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12.50))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&native, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::new(125, 1)));
+        assert_eq!(lease.unit, "USD");
+        assert_eq!(lease.concepts, vec!["FinanceLeaseLiability"]);
+        assert_eq!(lease.locations.len(), 1);
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.period_end == PERIOD
+                && gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_lease_bridge_scope_unverified"
+        }));
+
+        // Real explicit-zero control: Ameriprise Financial FY2025 filing
+        // accession 0000820027-26-000016 (Company Facts SHA
+        // 7729bfe55baf46db0c1b48a4420ad29527210441ba214b99ee45d7dd9bb74060)
+        // reports an unsegmented USD FinanceLeaseLiability fixed zero at the
+        // balance-sheet date. This assertion exercises a present zero fact;
+        // an absent tag must remain Missing.
+        let observed_zero = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(0))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&observed_zero, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::ZERO));
+        assert!(!mapped.gaps.iter().any(|gap| {
+            gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_lease_bridge_scope_unverified"
+        }));
+
+        let legacy_total = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(9))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&legacy_total, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::from(9)));
+        assert_eq!(lease.concepts, vec!["CapitalLeaseObligations"]);
+
+        let agreeing_aliases = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(12))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&agreeing_aliases, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Value);
+        assert_eq!(lease.amount, Some(Decimal::from(12)));
+        assert_eq!(lease.concepts.len(), 2);
+        assert_eq!(lease.locations.len(), 2);
+
+        let conflicting_total = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("FinanceLeaseLiability", "USD", vec![instant(json!(12))]),
+                ("CapitalLeaseObligations", "USD", vec![instant(json!(13))]),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&conflicting_total, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Conflict);
+        assert_eq!(lease.amount, None);
+        assert_eq!(lease.locations.len(), 2);
+
+        let components_only = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "FinanceLeaseLiabilityCurrent",
+                    "USD",
+                    vec![instant(json!(4))],
+                ),
+                (
+                    "FinanceLeaseLiabilityNoncurrent",
+                    "USD",
+                    vec![instant(json!(8))],
+                ),
+                (
+                    "FinanceLeaseLiabilityPaymentsDue",
+                    "USD",
+                    vec![instant(json!(16))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&components_only, &filings, "2025-03-02") else {
+            return;
+        };
+        let lease = value(&mapped, PERIOD, "capitalLeaseObligations").unwrap();
+        assert_eq!(lease.state, SecFactState::Missing);
+        assert_eq!(lease.amount, None);
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.field == "capitalLeaseObligations"
+                && gap.code == "sec_companyfacts_mapping_unsupported"
+                && gap.reason.contains("undiscounted payments due")
+        }));
+    }
+
+    #[test]
     fn own_accession_anchors_period_and_fiscal_year_for_noncalendar_year_end() {
         let duration = |amount| {
             fact(
@@ -1373,6 +1671,196 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("negated positive PP&E payment"))
         }));
+    }
+
+    #[test]
+    fn share_comparison_uses_adjacent_values_from_one_latest_accession() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(500),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        older_end,
+                        2026,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2025-01-01"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        let Some(latest) = mapped.sec_annuals.last() else {
+            assert!(false, "latest annual record missing");
+            return;
+        };
+        assert_eq!(latest.accession, latest_accession);
+        assert_eq!(latest.same_accession_share_periods.len(), 2);
+        let prior = latest.same_accession_share_periods.first();
+        assert_eq!(
+            prior.map(|period| period.period_end.as_str()),
+            Some(older_end)
+        );
+        assert_eq!(
+            prior.and_then(|period| period.fact.amount),
+            Some(Decimal::from(500))
+        );
+        assert_eq!(
+            latest
+                .same_accession_share_periods
+                .get(1)
+                .and_then(|period| period.fact.amount),
+            Some(Decimal::from(600))
+        );
+        assert_eq!(
+            prior
+                .and_then(|period| period.fact.locations.first())
+                .map(String::as_str),
+            Some("/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/units/shares/1")
+        );
+    }
+
+    #[test]
+    fn missing_latest_accession_comparative_does_not_borrow_original_filing_value() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2025-01-01"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        let Some(latest) = mapped.sec_annuals.last() else {
+            assert!(false, "latest annual record missing");
+            return;
+        };
+        assert!(latest.same_accession_share_periods.is_empty());
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.code == "sec_companyfacts_same_accession_share_pair_unavailable"
+                && gap.period_end == latest_end
+        }));
+    }
+
+    #[test]
+    fn share_comparison_rejects_overlapping_annual_periods() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(500),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        older_end,
+                        2026,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2024-12-20"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        assert!(
+            mapped
+                .sec_annuals
+                .last()
+                .is_some_and(|record| record.same_accession_share_periods.is_empty())
+        );
     }
 
     #[test]

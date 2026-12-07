@@ -150,6 +150,11 @@ pub struct Metrics {
     pub real_growth_ten_year: NumericValue,
     pub credited_growth_rate: NumericValue,
     pub reinvestment_rate: NumericValue,
+    /// Latest adjacent-year diluted share-count change reported in one SEC
+    /// filing accession. This is informational and never substitutes for the
+    /// policy's five-year split-adjusted dilution test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_accession_one_year_share_change: Option<Decimal>,
     pub derivations: Vec<MetricDerivation>,
 }
 
@@ -315,6 +320,7 @@ fn failed_metrics(security: &Security, reason: &str) -> Metrics {
         real_growth_ten_year: NumericValue::Missing(reason.to_owned()),
         credited_growth_rate: NumericValue::Missing(reason.to_owned()),
         reinvestment_rate: NumericValue::Missing(reason.to_owned()),
+        same_accession_one_year_share_change: None,
         derivations: Vec::new(),
     }
 }
@@ -497,6 +503,7 @@ fn screen_one(
     let legacy = semantics == NumericSemantics::Legacy;
     let require_complete_split_history =
         snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
+    let within_accession_share_comparison = require_complete_split_history;
     let years = issuer.annuals.len();
     let normalization_years = policy.data.target_annual_years.min(years);
     let mut gaps = Vec::new();
@@ -856,6 +863,11 @@ fn screen_one(
         }),
         _ => {}
     }
+    let same_accession_one_year_share_change = if within_accession_share_comparison {
+        sec_same_accession_one_year_share_change(issuer, snapshot)?
+    } else {
+        None
+    };
     if let NumericValue::Amount(value) = anchors.cycle_average_pe
         && value > policy.valuation.pe_anchor
     {
@@ -990,14 +1002,20 @@ fn screen_one(
         real_growth_ten_year,
         credited_growth_rate,
         reinvestment_rate,
+        same_accession_one_year_share_change,
         derivations: derivations(
             issuer,
+            snapshot,
             security,
             policy,
             effective_policy_hash,
-            semantics,
-            snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts),
-        ),
+            DerivationContext {
+                semantics,
+                sec_basis: snapshot.financial_basis
+                    == Some(crate::model::FinancialBasis::SecCompanyFacts),
+                include_same_accession_share_change: same_accession_one_year_share_change.is_some(),
+            },
+        )?,
     })
 }
 
@@ -1011,14 +1029,25 @@ struct DerivationSpec<'a> {
     include_filings: bool,
 }
 
+struct DerivationContext {
+    semantics: NumericSemantics,
+    sec_basis: bool,
+    include_same_accession_share_change: bool,
+}
+
 fn derivations(
     issuer: &Issuer,
+    snapshot: &Snapshot,
     security: &Security,
     policy: &Policy,
     effective_policy_hash: &str,
-    semantics: NumericSemantics,
-    sec_basis: bool,
-) -> Vec<MetricDerivation> {
+    context: DerivationContext,
+) -> Result<Vec<MetricDerivation>> {
+    let DerivationContext {
+        semantics,
+        sec_basis,
+        include_same_accession_share_change,
+    } = context;
     let sector_formula = if semantics.is_historic() {
         "bank: tangible book * min(normalized ROTE / equity discount, capped multiple); insurer: book * min(normalized ROE / equity discount, capped multiple); equity REIT: reported FFO less maintenance allowance, divided by equity discount and diluted shares"
     } else {
@@ -1029,7 +1058,7 @@ fn derivations(
     } else {
         vec![policy.data.cpi_series.as_str()]
     };
-    [
+    let mut derivations: Vec<MetricDerivation> = [
         DerivationSpec { output:"normalized_operating_income", formula:"mean(operatingIncome / revenue over last policy target_annual_years) * latest revenue", annual_fields:&["revenue","operatingIncome"], macro_series:&[], unit:"issuer currency amount", include_security:false, include_filings:false },
         DerivationSpec { output:"no_growth_value", formula:"(normalized operating income * (1 - tax rate) / operating discount rate + cash + short-term investments - total debt - finance leases outside debt - preferred equity - minority interests) / split-adjusted diluted shares", annual_fields:&["revenue","operatingIncome","cashAndCashEquivalents","shortTermInvestments","totalDebt","financeLeasesOutsideDebt","capitalLeaseObligations","preferredStock","minorityInterest","weightedAverageShsOutDil"], macro_series:&[], unit:"issuer currency per share", include_security:true, include_filings:false },
         DerivationSpec { output:"growth_value", formula:"discounted after-tax operating income cash flows using min(5y,10y) real revenue CAGR and bounded median 10y reinvestment; add discounted no-growth terminal value; apply equity bridge and shares", annual_fields:&["revenue","operatingIncome","capitalExpenditure","acquisitionsNet","depreciationAndAmortization","cashAndCashEquivalents","shortTermInvestments","totalDebt","financeLeasesOutsideDebt","capitalLeaseObligations","preferredStock","minorityInterest","weightedAverageShsOutDil"], macro_series:&["CPIAUCSL"], unit:"issuer currency per share", include_security:true, include_filings:false },
@@ -1040,7 +1069,159 @@ fn derivations(
     ]
     .into_iter()
     .map(|spec| derive_one(issuer, security, effective_policy_hash, sec_basis, spec))
-    .collect()
+    .collect();
+    if include_same_accession_share_change
+        && let Some(latest) = issuer.sec_annuals.last()
+        && latest.same_accession_share_periods.len() == 2
+        && let (Some(prior), Some(current)) = (
+            latest.same_accession_share_periods.first(),
+            latest.same_accession_share_periods.get(1),
+        )
+    {
+        let latest_index = issuer.sec_annuals.len().saturating_sub(1);
+        let issuer_index = snapshot
+            .issuers
+            .iter()
+            .position(|candidate| candidate.id == issuer.id)
+            .ok_or_else(|| Error::Integrity("SEC issuer absent from snapshot array".into()))?;
+        let prior_location =
+            prior.fact.locations.first().ok_or_else(|| {
+                Error::Integrity("prior share fact has no source location".into())
+            })?;
+        let current_location =
+            current.fact.locations.first().ok_or_else(|| {
+                Error::Integrity("current share fact has no source location".into())
+            })?;
+        derivations.push(MetricDerivation {
+            output: "same_accession_one_year_share_change".into(),
+            formula: "latest diluted weighted-average shares / prior-year diluted weighted-average shares - 1; both values from the same annual filing accession".into(),
+            annual_fields: vec!["weightedAverageShsOutDil".into()],
+            fiscal_periods: vec![prior.period_end.clone(), current.period_end.clone()],
+            unit: "annual share-count change (fraction)".into(),
+            source_paths: vec![
+                format!(
+                    "/issuers/{issuer_index}/sec_annuals/{latest_index}/accession"
+                ),
+                format!(
+                    "/issuers/{issuer_index}/sec_annuals/{latest_index}/same_accession_share_periods/0/fact"
+                ),
+                format!(
+                    "/issuers/{issuer_index}/sec_annuals/{latest_index}/same_accession_share_periods/1/fact"
+                ),
+                format!(
+                    "{}#{}", latest.payload_hash, prior_location
+                ),
+                format!(
+                    "{}#{}", latest.payload_hash, current_location
+                ),
+            ],
+        });
+    }
+    Ok(derivations)
+}
+
+fn sec_same_accession_one_year_share_change(
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+) -> Result<Option<Decimal>> {
+    let Some(latest) = issuer.sec_annuals.last() else {
+        return Ok(None);
+    };
+    if latest.same_accession_share_periods.len() != 2
+        || latest
+            .same_accession_share_periods
+            .get(1)
+            .is_none_or(|period| period.period_end != latest.period_end)
+    {
+        return Ok(None);
+    }
+    let Some(prior) = latest.same_accession_share_periods.first() else {
+        return Ok(None);
+    };
+    let Some(current) = latest.same_accession_share_periods.get(1) else {
+        return Ok(None);
+    };
+    if latest.filing_date.as_str() > snapshot.as_of.as_str()
+        || issuer.filings.iter().any(|filing| {
+            filing.non_reliance
+                && filing.filing_date.as_str() >= latest.filing_date.as_str()
+                && filing.filing_date.as_str() <= snapshot.as_of.as_str()
+        })
+        || !issuer.filings.iter().any(|filing| {
+            filing.accession == latest.accession
+                && filing.form == latest.form
+                && filing.filing_date == latest.filing_date
+                && filing.report_date.as_deref() == Some(latest.period_end.as_str())
+                && filing.filing_date.as_str() <= snapshot.as_of.as_str()
+        })
+    {
+        return Ok(None);
+    }
+    if current.fiscal_year.checked_sub(prior.fiscal_year) != Some(1)
+        || prior.fact.unit != "shares"
+        || current.fact.unit != "shares"
+        || prior.fact.concepts.as_slice() != ["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        || current.fact.concepts.as_slice() != ["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        || prior.fact.locations.is_empty()
+        || current.fact.locations.is_empty()
+        || prior.fact.state != crate::model::SecFactState::Value
+        || current.fact.state != crate::model::SecFactState::Value
+        || current.period_end != latest.period_end
+        || current.fact
+            != *latest
+                .fields
+                .get("weightedAverageShsOutDil")
+                .ok_or_else(|| Error::Integrity("latest diluted shares absent".into()))?
+        || !annual_duration(&prior.fact, &prior.period_end)
+        || !annual_duration(&current.fact, &current.period_end)
+        || next_calendar_day(&prior.period_end).as_deref() != current.fact.start_date.as_deref()
+    {
+        return Ok(None);
+    }
+    let (Some(prior_amount), Some(current_amount)) = (prior.fact.amount, current.fact.amount)
+    else {
+        return Ok(None);
+    };
+    if prior_amount <= Decimal::ZERO || current_amount <= Decimal::ZERO {
+        return Ok(None);
+    }
+    let Some(days) = elapsed_calendar_days(&prior.period_end, &current.period_end) else {
+        return Ok(None);
+    };
+    if !(350..=380).contains(&days) {
+        return Ok(None);
+    }
+    let ratio = div(
+        current_amount,
+        prior_amount,
+        "same-accession diluted shares",
+    )?;
+    sub(ratio, Decimal::ONE, "same-accession diluted share change").map(Some)
+}
+
+fn annual_duration(fact: &crate::model::SecFactValue, period_end: &str) -> bool {
+    let Some(start) = fact.start_date.as_deref() else {
+        return false;
+    };
+    elapsed_calendar_days(start, period_end).is_some_and(|days| (350..=380).contains(&days))
+}
+
+fn elapsed_calendar_days(start: &str, end: &str) -> Option<i64> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    let start = time::Date::parse(start, &format).ok()?;
+    let end = time::Date::parse(end, &format).ok()?;
+    Some(i64::from(
+        end.to_julian_day().checked_sub(start.to_julian_day())?,
+    ))
+}
+
+fn next_calendar_day(date: &str) -> Option<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    time::Date::parse(date, &format)
+        .ok()?
+        .next_day()?
+        .format(&format)
+        .ok()
 }
 
 fn derive_one(

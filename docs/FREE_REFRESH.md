@@ -6,7 +6,9 @@ This guide describes the no-FMP acquisition path. It uses a dated State Street S
 
 Set `SEC_USER_AGENT` in the process environment to the operator's organization and a monitored contact. SEC requests need an identifying user agent, not a paid account or API key. Keep the contact value private and do not put it in commands, checked-in files, or logs.
 
-`APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` are optional. If absent, the free refresh still runs, but Alpaca observations are unavailable and are recorded as gaps. `FRED_API_KEY` is optional; unavailable macro series remain gaps. This route does not call FMP. The ordinary `refresh` path remains available for the historical FMP-based acquisition and its existing entitlement requirements.
+`APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` are optional. They are the API key pair configured in Alpaca's Paper or Live account dashboard; this guide does not create an account or key. Alpaca's Basic market-data tier is free and is the default for those accounts. It provides 200 historical equity requests per minute and bars back to 2016. Basic real-time equity data is IEX-only, but historical requests can use the consolidated SIP feed when their `end` is at least 15 minutes old. The refresh requests SIP, raw adjustment, and USD currency explicitly. See Alpaca's [plan and history limits](https://docs.alpaca.markets/us/v1.1/docs/about-market-data-api), [historical SIP feed rules](https://docs.alpaca.markets/us/v1.1/docs/market-data-faq), and [historical bars parameters](https://docs.alpaca.markets/us/reference/stockv3bars).
+
+Alpaca's [Basic market-data terms](https://files.alpaca.markets/disclosures/library/TermsAndConditions.pdf) are for personal, non-professional use. They do not cover showing or redistributing data to other people or using it for a business. This free route is appropriate only when the screener and its market data are used privately for one person's non-business research. If absent, the two Alpaca keys do not block the free SEC refresh; Alpaca observations are unavailable and are recorded as gaps. `FRED_API_KEY` is also optional; unavailable macro series remain gaps. This route does not call FMP. The ordinary `refresh` path remains available for the historical FMP-based acquisition and its existing entitlement requirements.
 
 ## Capture and screen a dated roster
 
@@ -54,9 +56,13 @@ Screen the derived child using the child ID printed by `derive-sec`. The mapper 
 
 ## Interpret price and split coverage
 
-Alpaca observations are unadjusted daily USD closes for the requested listed symbol and date. A raw close can be retained when its source, date, currency, and security identity are established. The available corporate-action responses do not certify a complete historical split record. The snapshot therefore records split events and an explicit incomplete coverage boundary/limitation; an empty event list is not proof that no splits occurred. Split-dependent share-basis valuation, price-to-value comparison, and price-trigger eligibility remain unavailable until split history is complete. A raw price observation is not itself a valuation-eligible price.
+Alpaca historical bars can provide unadjusted daily USD closes for the requested listed symbol and date. A raw close can be retained when its source, date, currency, and security identity are established. Alpaca's corporate-actions documentation describes events and pagination but does not promise a complete history; it also warns that events may be delayed. The snapshot therefore records returned split events and an explicit incomplete coverage boundary/limitation; an empty event list is not proof that no splits occurred. Split-dependent share-basis valuation, price-to-value comparison, and price-trigger eligibility remain unavailable until split history is complete. A raw price observation is not itself a valuation-eligible price. See [corporate actions](https://docs.alpaca.markets/us/reference/corporateactions-1).
 
-Check `coverage`, `explain`, and the exported snapshot for per-security and run-level gaps. Missing credentials, missing prices, throttling, incomplete split history, unavailable filings, or unmapped SEC facts remain explicit; do not infer a zero, a no-split history, or a complete value from missing data. The provider collector uses bounded requests and stops further Alpaca work after a rate-limit response.
+For current SEC-basis snapshots, the screen may also report `same_accession_one_year_share_change` when the latest annual filing contains exact diluted weighted-average share values for the latest and immediately prior fiscal year in that same accession. Both annual periods must be contiguous, unit-consistent and unambiguous. This is an issuer-reported one-year share-count comparison, not class-specific dilution; it is informational and does not replace the multi-year policy check. It does not establish a current-price share basis or unlock per-share valuation. The source values and accession provenance are stored in the snapshot manifest's SEC annual record under `same_accession_share_periods`; they are not part of the canonical `sec_financial_facts` SQL projection. Older snapshots that predate this field do not acquire the comparison during replay.
+
+On the frozen 2026-12-02 SEC universe, release 0.2.5 derived child `6376670df39f81ecf167a0d4906034a8ce158a3e17916328e162174cb75447ba` from parent `f6e03706cdac53277e6d5b4e89ce39a804e04aa97cb12e4eac8cd0364013ff73`, then screened it as run `499080f3d5b5c2012876318ffb0f98b39bbaecd57e38394757fb7c5ed5cd3d82`. The new comparison was available for 455 distinct issuer records and 458 listed security rows. All 504 securities remained `data_incomplete`: the snapshot has no price observations and no complete split history. The new metric did not alter the existing flags or unlock a price-dependent result. This is a measured one-year disclosure count, not a claim that SEC data supplies every required market or valuation input.
+
+Check `coverage`, `explain`, and the exported snapshot for per-security and run-level gaps. Missing credentials, missing prices, throttling, incomplete split history, unavailable filings, or unmapped SEC facts remain explicit; do not infer a zero, a no-split history, or a complete value from missing data. On HTTP 429, the collector records an in-memory per-service cooldown. Later requests to that service are skipped while the deadline is active; a long refresh may resume after it expires. A parseable `Retry-After` up to 900 seconds is honored; a missing or malformed header uses the 60-second default. A delay beyond that bound disables the service for the rest of the current refresh. Cooldowns are process-local and are not stored across invocations or coordinated between concurrent processes. After a 429, do not immediately restart: if the failure receipt says `provider cooldown set to N seconds`, wait at least N seconds from that receipt; if it says the provider was disabled for an unrepresentable delay, the actual wait is unknown to the saved receipt, so confirm the current allowance with the provider before another refresh.
 
 ## Read-only SQLite inspection
 
@@ -78,6 +84,13 @@ SELECT ticker, price_state, price_amount, price_unit, price_date,
 FROM security_observations
 WHERE snapshot_id = :snapshot_id
 ORDER BY ticker;
+
+SELECT ticker, split_date, numerator_amount, numerator_state,
+       numerator_observation_json, denominator_amount, denominator_state,
+       denominator_observation_json, split_json
+FROM security_splits
+WHERE snapshot_id = :snapshot_id
+ORDER BY ticker, split_date;
 
 SELECT subject, dataset, code, detail
 FROM snapshot_gaps

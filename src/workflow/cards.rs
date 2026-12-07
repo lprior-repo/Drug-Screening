@@ -386,7 +386,8 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             } else {
                 24000
             },
-            current_extraction: saved.inputs.engine == ENGINE_VERSION,
+            current_extraction: matches!(saved.inputs.engine.as_str(), "0.2.4")
+                || saved.inputs.engine == ENGINE_VERSION,
         },
         amendments,
     );
@@ -536,6 +537,7 @@ mod tests {
         );
         assert_eq!(super::answer_context_marker("0.2.2"), None);
         assert_eq!(super::answer_context_marker("0.2.3"), Some("0.2.3"));
+        assert_eq!(super::answer_context_marker("0.2.4"), Some("0.2.4"));
     }
 
     #[test]
@@ -887,6 +889,8 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
 fn answer_context_marker(run_engine: &str) -> Option<&'static str> {
     if run_engine == ENGINE_VERSION {
         Some(ENGINE_VERSION)
+    } else if run_engine == "0.2.4" {
+        Some("0.2.4")
     } else if run_engine == "0.2.3" {
         Some("0.2.3")
     } else {
@@ -991,7 +995,7 @@ fn captured_light_answer_hash(
             .pack
             .computed_facts
             .get("answer_context_version")
-            .is_some_and(|version| version == ENGINE_VERSION);
+            .is_some_and(|version| version == ENGINE_VERSION || version == "0.2.4");
         // The verifier follows the frozen run's engine semantics. Pointer
         // format determines precedence only; an old flat pointer on a current
         // run still has to pass current validation before it can bind Deep4.

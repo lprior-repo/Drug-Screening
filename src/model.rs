@@ -92,6 +92,18 @@ pub struct SecAnnualRecord {
     pub source: String,
     pub retrieved_at: String,
     pub fields: BTreeMap<String, SecFactValue>,
+    /// One adjacent-year share-count pair as reported in this same filing.
+    /// This is kept separate from per-period canonical annuals because the
+    /// prior-year value may be retrospectively restated in this filing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub same_accession_share_periods: Vec<SecSharePeriod>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecSharePeriod {
+    pub fiscal_year: i32,
+    pub period_end: String,
+    pub fact: SecFactValue,
 }
 
 impl SecAnnualRecord {
