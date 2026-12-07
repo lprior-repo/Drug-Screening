@@ -726,7 +726,9 @@ fn request_for(
             vec![
                 ("symbol", symbol.to_owned()),
                 ("start_date", from_date.to_owned()),
-                ("end_date", as_of.to_owned()),
+                // Like daily prices, the splits endpoint uses an exclusive
+                // upper bound. The parser filters every event after as_of.
+                ("end_date", next_calendar_day(as_of)?),
             ],
         ),
         (Service::Eodhd, Dataset::Prices) => (
@@ -1408,6 +1410,12 @@ mod tests {
                 .query
                 .iter()
                 .any(|(key, value)| *key == "start_date" && value == "2014-08-28")
+        );
+        assert!(
+            td_splits
+                .query
+                .iter()
+                .any(|(key, value)| *key == "end_date" && value == "2026-12-08")
         );
         let eodhd = request_for(
             Service::Eodhd,

@@ -373,7 +373,7 @@ mod tests {
     }
 
     const RAW: &str = r#"{"meta":{"symbol":"AAPL","interval":"1day","currency":"USD","exchange_timezone":"America/New_York","exchange":"NASDAQ","mic_code":"XNGS","type":"Common Stock"},"values":[{"datetime":"2020-08-31","close":"129.039993"},{"datetime":"2020-08-28","close":"499.23001"}],"status":"ok"}"#;
-    const SPLITS: &str = r#"{"meta":{"symbol":"AAPL","currency":"USD"},"splits":[{"date":"2020-08-31","description":"4-for-1 split","ratio":0.25,"from_factor":4,"to_factor":1},{"date":"2014-06-09","description":"7-for-1 split","ratio":0.14286,"from_factor":7,"to_factor":1}]}"#;
+    const SPLITS: &str = r#"{"meta":{"symbol":"AAPL","currency":"USD"},"splits":[{"date":"2020-08-31","description":"4-for-1 split","ratio":0.25,"from_factor":4,"to_factor":1},{"date":"2014-06-09","description":"7-for-1 split","ratio":0.14286,"from_factor":7,"to_factor":1},{"date":"2020-09-01","description":"future split outside requested as_of","ratio":0.5,"from_factor":2,"to_factor":1}]}"#;
 
     #[test]
     fn archived_aapl_control_keeps_raw_close_and_exact_share_split() {
@@ -407,6 +407,18 @@ mod tests {
         let split_only = parse_splits(&splits, "AAPL", "2020-08-31", Some("2014-01-01"))
             .expect("independent split parse");
         assert_eq!(split_only.split_events.len(), 2);
+        assert!(
+            split_only
+                .split_events
+                .iter()
+                .any(|event| event.date == "2020-08-31")
+        );
+        assert!(
+            !split_only
+                .split_events
+                .iter()
+                .any(|event| event.date == "2020-09-01")
+        );
         assert!(!split_only.coverage.complete);
     }
 
