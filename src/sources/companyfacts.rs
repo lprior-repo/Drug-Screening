@@ -19,8 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Dataset, FilingEvidence, RawPayload, SecAnnualRecord, SecFactState, SecFactValue, sha256,
-    validate_date,
+    Dataset, FilingEvidence, RawPayload, SecAnnualRecord, SecFactState, SecFactValue,
+    SecSharePeriod, sha256, validate_date,
 };
 
 use super::parse;
@@ -317,6 +317,7 @@ pub fn map_companyfacts_annual(
         .ok_or_else(|| Error::Source("SEC Company Facts facts object absent".into()))?;
     let gaap = fact_root.get("us-gaap").and_then(Value::as_object);
     let filings_by_period = eligible_annual_filings(filings, as_of)?;
+    let latest_period_end = filings_by_period.keys().next_back().cloned();
     let mut result = CompanyFactsAnnualMappings {
         sec_annuals: Vec::new(),
         gaps: Vec::new(),
@@ -454,7 +455,7 @@ pub fn map_companyfacts_annual(
             }
             fields.insert(spec.name.to_owned(), observation);
         }
-        result.sec_annuals.push(SecAnnualRecord {
+        let mut record = SecAnnualRecord {
             fiscal_year: fiscal_year.value,
             period_end: period_end.clone(),
             currency: currency.unwrap_or_else(|| "UNK".into()),
@@ -466,13 +467,148 @@ pub fn map_companyfacts_annual(
             source: payload.reference.source.clone(),
             retrieved_at: payload.reference.retrieved_at.clone(),
             fields,
-        });
+            same_accession_share_periods: Vec::new(),
+        };
+        if latest_period_end.as_deref() == Some(record.period_end.as_str()) {
+            record.same_accession_share_periods = same_accession_share_periods(
+                gaap,
+                filing,
+                &record,
+                &result.sec_annuals,
+                filings,
+                as_of,
+            );
+            if record.same_accession_share_periods.is_empty() {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: record.period_end.clone(),
+                    field: "weightedAverageShsOutDil".into(),
+                    code: "sec_companyfacts_same_accession_share_pair_unavailable".into(),
+                    reason: "latest annual filing does not contain one unambiguous adjacent-year diluted-share pair in the same accession; no cross-filing share basis is inferred".into(),
+                });
+            }
+        }
+        result.sec_annuals.push(record);
     }
     result
         .sec_annuals
         .sort_by(|left, right| left.period_end.cmp(&right.period_end));
     result.gaps.sort();
     Ok(result)
+}
+
+fn same_accession_share_periods(
+    gaap: Option<&Map<String, Value>>,
+    filing: &FilingChoice,
+    current: &SecAnnualRecord,
+    prior_records: &[SecAnnualRecord],
+    issuer_filings: &[FilingEvidence],
+    as_of: &str,
+) -> Vec<SecSharePeriod> {
+    let Some(gaap) = gaap else {
+        return Vec::new();
+    };
+    let Some(current_fiscal_year) = current.fiscal_year else {
+        return Vec::new();
+    };
+    if current.accession != filing.accession
+        || current.form != filing.form
+        || current.filing_date != filing.filing_date
+        || issuer_filings.iter().any(|item| {
+            item.non_reliance
+                && item.filing_date.as_str() >= filing.filing_date.as_str()
+                && item.filing_date.as_str() <= as_of
+        })
+    {
+        return Vec::new();
+    }
+    let prior_fiscal_year = match current_fiscal_year.checked_sub(1) {
+        Some(year) => year,
+        None => return Vec::new(),
+    };
+    let prior_candidates: Vec<_> = prior_records
+        .iter()
+        .filter(|record| record.fiscal_year == Some(prior_fiscal_year))
+        .collect();
+    let [prior] = prior_candidates.as_slice() else {
+        return Vec::new();
+    };
+    let Some(current_fact) = current.fields.get("weightedAverageShsOutDil") else {
+        return Vec::new();
+    };
+    if !valid_share_fact(current_fact) {
+        return Vec::new();
+    }
+    let spec = match FIELD_SPECS
+        .iter()
+        .find(|spec| spec.name == "weightedAverageShsOutDil")
+    {
+        Some(spec) => spec,
+        None => return Vec::new(),
+    };
+    let Ok(prior_values) = map_field(gaap, spec, filing, &prior.period_end, None, as_of) else {
+        return Vec::new();
+    };
+    let prior_fact = sec_value(spec, prior_values);
+    if !valid_share_fact(&prior_fact)
+        || current_fact.start_date.is_none()
+        || next_calendar_day(&prior.period_end).as_deref() != current_fact.start_date.as_deref()
+        || !valid_duration(
+            prior_fact.start_date.as_deref().unwrap_or_default(),
+            &prior.period_end,
+        )
+        || !valid_duration(
+            current_fact.start_date.as_deref().unwrap_or_default(),
+            &current.period_end,
+        )
+    {
+        return Vec::new();
+    }
+    let Some(days) = elapsed_days(&prior.period_end, &current.period_end) else {
+        return Vec::new();
+    };
+    if !(350..=380).contains(&days) || prior_fiscal_year.checked_add(1) != Some(current_fiscal_year)
+    {
+        return Vec::new();
+    }
+    vec![
+        SecSharePeriod {
+            fiscal_year: prior_fiscal_year,
+            period_end: prior.period_end.clone(),
+            fact: prior_fact,
+        },
+        SecSharePeriod {
+            fiscal_year: current_fiscal_year,
+            period_end: current.period_end.clone(),
+            fact: current_fact.clone(),
+        },
+    ]
+}
+
+fn valid_share_fact(fact: &SecFactValue) -> bool {
+    fact.state == SecFactState::Value
+        && fact.amount.is_some_and(|amount| amount > Decimal::ZERO)
+        && fact.unit == "shares"
+        && fact.start_date.is_some()
+        && fact.concepts == ["WeightedAverageNumberOfDilutedSharesOutstanding"]
+        && !fact.locations.is_empty()
+}
+
+fn elapsed_days(start: &str, end: &str) -> Option<i64> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    let start = time::Date::parse(start, &format).ok()?;
+    let end = time::Date::parse(end, &format).ok()?;
+    Some(i64::from(
+        end.to_julian_day().checked_sub(start.to_julian_day())?,
+    ))
+}
+
+fn next_calendar_day(date: &str) -> Option<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    time::Date::parse(date, &format)
+        .ok()?
+        .next_day()?
+        .format(&format)
+        .ok()
 }
 
 fn eligible_annual_filings(
@@ -1535,6 +1671,196 @@ mod tests {
                 .iter()
                 .any(|text| text.contains("negated positive PP&E payment"))
         }));
+    }
+
+    #[test]
+    fn share_comparison_uses_adjacent_values_from_one_latest_accession() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(500),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        older_end,
+                        2026,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2025-01-01"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        let Some(latest) = mapped.sec_annuals.last() else {
+            assert!(false, "latest annual record missing");
+            return;
+        };
+        assert_eq!(latest.accession, latest_accession);
+        assert_eq!(latest.same_accession_share_periods.len(), 2);
+        let prior = latest.same_accession_share_periods.first();
+        assert_eq!(
+            prior.map(|period| period.period_end.as_str()),
+            Some(older_end)
+        );
+        assert_eq!(
+            prior.and_then(|period| period.fact.amount),
+            Some(Decimal::from(500))
+        );
+        assert_eq!(
+            latest
+                .same_accession_share_periods
+                .get(1)
+                .and_then(|period| period.fact.amount),
+            Some(Decimal::from(600))
+        );
+        assert_eq!(
+            prior
+                .and_then(|period| period.fact.locations.first())
+                .map(String::as_str),
+            Some("/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/units/shares/1")
+        );
+    }
+
+    #[test]
+    fn missing_latest_accession_comparative_does_not_borrow_original_filing_value() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2025-01-01"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        let Some(latest) = mapped.sec_annuals.last() else {
+            assert!(false, "latest annual record missing");
+            return;
+        };
+        assert!(latest.same_accession_share_periods.is_empty());
+        assert!(mapped.gaps.iter().any(|gap| {
+            gap.code == "sec_companyfacts_same_accession_share_pair_unavailable"
+                && gap.period_end == latest_end
+        }));
+    }
+
+    #[test]
+    fn share_comparison_rejects_overlapping_annual_periods() {
+        let older_accession = "0000000001-25-000001";
+        let latest_accession = "0000000001-26-000001";
+        let older_end = "2024-12-31";
+        let latest_end = "2025-12-31";
+        let shares = payload(
+            vec![(
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "shares",
+                vec![
+                    fact(
+                        json!(1_000),
+                        older_accession,
+                        "10-K",
+                        "2025-02-15",
+                        older_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(500),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        older_end,
+                        2026,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(600),
+                        latest_accession,
+                        "10-K",
+                        "2026-02-15",
+                        latest_end,
+                        2026,
+                        Some("2024-12-20"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let filings = [
+            filing("10-K", older_accession, "2025-02-15", older_end),
+            filing("10-K", latest_accession, "2026-02-15", latest_end),
+        ];
+        let mapped = map(&shares, &filings, "2026-12-02");
+        let Some(mapped) = mapped else {
+            return;
+        };
+        assert!(
+            mapped
+                .sec_annuals
+                .last()
+                .is_some_and(|record| record.same_accession_share_periods.is_empty())
+        );
     }
 
     #[test]

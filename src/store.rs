@@ -1439,6 +1439,161 @@ fn validate_sec_annual(
             date(start)?;
         }
     }
+    validate_same_accession_share_periods(annual, issuer, snapshot)?;
+    Ok(())
+}
+
+fn validate_same_accession_share_periods(
+    annual: &crate::model::SecAnnualRecord,
+    issuer: &crate::model::Issuer,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let periods = &annual.same_accession_share_periods;
+    if periods.is_empty() {
+        return Ok(());
+    }
+    if periods.len() != 2
+        || issuer
+            .sec_annuals
+            .iter()
+            .map(|record| record.period_end.as_str())
+            .max()
+            != Some(annual.period_end.as_str())
+    {
+        return Err(Error::Integrity(
+            "same-accession share comparison must be one pair on the latest SEC period".into(),
+        ));
+    }
+    if issuer.filings.iter().any(|filing| {
+        filing.non_reliance
+            && filing.filing_date.as_str() >= annual.filing_date.as_str()
+            && filing.filing_date.as_str() <= snapshot.as_of.as_str()
+    }) {
+        return Err(Error::Integrity(
+            "same-accession share comparison is invalid after a non-reliance filing".into(),
+        ));
+    }
+    let prior = periods
+        .first()
+        .ok_or_else(|| Error::Integrity("same-accession prior share period absent".into()))?;
+    let latest = periods
+        .get(1)
+        .ok_or_else(|| Error::Integrity("same-accession latest share period absent".into()))?;
+    let latest_year = annual
+        .fiscal_year
+        .ok_or_else(|| Error::Integrity("same-accession latest period lacks fiscal year".into()))?;
+    let prior_year = latest_year
+        .checked_sub(1)
+        .ok_or_else(|| Error::Integrity("same-accession fiscal-year underflow".into()))?;
+    if prior.fiscal_year != prior_year
+        || latest.fiscal_year != latest_year
+        || prior.period_end >= latest.period_end
+        || latest.period_end != annual.period_end
+        || issuer
+            .sec_annuals
+            .iter()
+            .filter(|candidate| {
+                candidate.period_end == prior.period_end
+                    && candidate.fiscal_year == Some(prior.fiscal_year)
+            })
+            .count()
+            != 1
+        || &latest.fact
+            != annual
+                .fields
+                .get("weightedAverageShsOutDil")
+                .ok_or_else(|| Error::Integrity("latest diluted shares absent".into()))?
+    {
+        return Err(Error::Integrity(
+            "same-accession share pair does not bind to its latest annual record".into(),
+        ));
+    }
+    let share_concept = ["WeightedAverageNumberOfDilutedSharesOutstanding"];
+    for period in periods {
+        date(&period.period_end)?;
+        date(
+            period
+                .fact
+                .start_date
+                .as_deref()
+                .ok_or_else(|| Error::Integrity("same-accession share start date absent".into()))?,
+        )?;
+        match (&period.fact.state, period.fact.amount, &period.fact.reason) {
+            (crate::model::SecFactState::Value, Some(amount), None)
+                if amount > rust_decimal::Decimal::ZERO => {}
+            _ => {
+                return Err(Error::Integrity(
+                    "same-accession share period must contain a positive exact value".into(),
+                ));
+            }
+        }
+        if period.fact.unit != "shares"
+            || period.fact.concepts.as_slice() != share_concept
+            || period.fact.locations.is_empty()
+        {
+            return Err(Error::Integrity(
+                "same-accession share period has unsupported unit, concept or source locator"
+                    .into(),
+            ));
+        }
+        bounded(
+            period.fact.locations.len(),
+            MAX_FIELDS,
+            "share fact locations",
+        )?;
+        for location in &period.fact.locations {
+            text(location, 2_048, false, "share fact source locator")?;
+        }
+        let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+            .map_err(|_| Error::Invalid("share period date format".into()))?;
+        let start = time::Date::parse(
+            period.fact.start_date.as_deref().unwrap_or_default(),
+            &format,
+        )
+        .map_err(|_| Error::Integrity("invalid share period start date".into()))?;
+        let end = time::Date::parse(&period.period_end, &format)
+            .map_err(|_| Error::Integrity("invalid share period end date".into()))?;
+        let Some(days) = end.to_julian_day().checked_sub(start.to_julian_day()) else {
+            return Err(Error::Integrity("share period duration underflow".into()));
+        };
+        if !(350..=380).contains(&days) {
+            return Err(Error::Integrity(
+                "same-accession share period is not an annual duration".into(),
+            ));
+        }
+    }
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("share period date format".into()))?;
+    let prior_to_latest = time::Date::parse(&prior.period_end, &format)
+        .map_err(|_| Error::Integrity("invalid prior share period end".into()))?;
+    let latest_date = time::Date::parse(&latest.period_end, &format)
+        .map_err(|_| Error::Integrity("invalid latest share period end".into()))?;
+    let Some(days) = latest_date
+        .to_julian_day()
+        .checked_sub(prior_to_latest.to_julian_day())
+    else {
+        return Err(Error::Integrity("share endpoint duration underflow".into()));
+    };
+    if !(350..=380).contains(&days) {
+        return Err(Error::Integrity(
+            "same-accession share endpoints are not adjacent annual periods".into(),
+        ));
+    }
+    let prior_end_next_day = prior_to_latest
+        .next_day()
+        .ok_or_else(|| Error::Integrity("prior share period end overflow".into()))?;
+    if latest.fact.start_date.as_deref()
+        != Some(
+            prior_end_next_day
+                .format(&format)
+                .map_err(|_| Error::Integrity("prior share period date formatting".into()))?
+                .as_str(),
+        )
+    {
+        return Err(Error::Integrity(
+            "same-accession share periods are not exactly adjacent".into(),
+        ));
+    }
     Ok(())
 }
 

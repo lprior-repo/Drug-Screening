@@ -20,6 +20,7 @@ const LEGACY_ENGINE_VERSION: &str = "0.2.0";
 const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
 const VERSION_022_ENGINE_VERSION: &str = "0.2.2";
 const VERSION_023_ENGINE_VERSION: &str = "0.2.3";
+const VERSION_024_ENGINE_VERSION: &str = "0.2.4";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayEngine {
@@ -36,6 +37,7 @@ fn replay_engine(version: &str) -> Result<ReplayEngine> {
         PREVIOUS_ENGINE_VERSION => Ok(ReplayEngine::Previous),
         VERSION_022_ENGINE_VERSION => Ok(ReplayEngine::Version022),
         VERSION_023_ENGINE_VERSION => Ok(ReplayEngine::Version023),
+        VERSION_024_ENGINE_VERSION => Ok(ReplayEngine::Current),
         ENGINE_VERSION => Ok(ReplayEngine::Current),
         _ => Err(Error::Invalid(format!(
             "run requires binary version {version}"
@@ -325,6 +327,7 @@ mod replay_engine_tests {
         assert_eq!(replay_engine("0.2.1").ok(), Some(ReplayEngine::Previous));
         assert_eq!(replay_engine("0.2.2").ok(), Some(ReplayEngine::Version022));
         assert_eq!(replay_engine("0.2.3").ok(), Some(ReplayEngine::Version023));
+        assert_eq!(replay_engine("0.2.4").ok(), Some(ReplayEngine::Current));
         assert_eq!(
             replay_engine(ENGINE_VERSION).ok(),
             Some(ReplayEngine::Current)

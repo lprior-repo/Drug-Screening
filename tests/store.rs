@@ -8,9 +8,9 @@ use screener::error::{Error, Result};
 use screener::model::{
     AnnualRecord, AttemptState, Dataset, DatedObservation, FailedRefresh, FetchAttempt,
     FilingEvidence, Gap, Issuer, MAX_PAYLOAD_BYTES, MAX_SECURITIES, MacroSeries, Observation,
-    Provenance, RawPayload, SCHEMA_VERSION, SecAnnualRecord, SecFactState, SecFactValue, Security,
-    ShareBasisMetadata, ShareCountBasis, Snapshot, SnapshotDraft, SnapshotMode, Split, Universe,
-    sha256,
+    Provenance, RawPayload, SCHEMA_VERSION, SecAnnualRecord, SecFactState, SecFactValue,
+    SecSharePeriod, Security, ShareBasisMetadata, ShareCountBasis, Snapshot, SnapshotDraft,
+    SnapshotMode, Split, Universe, sha256,
 };
 use screener::store::Store;
 
@@ -267,6 +267,141 @@ fn staged_snapshot_publishes_with_the_original_canonical_identity() -> Result<()
 }
 
 #[test]
+fn same_accession_share_comparison_is_preserved_and_validated_in_manifest() -> Result<()> {
+    let mut candidate = draft()?;
+    let facts = raw(
+        Dataset::SecCompanyFacts,
+        Some(ISSUER),
+        br#"{"cik":1,"facts":{"us-gaap":{}}}"#,
+    )?;
+    candidate.snapshot.financial_basis = Some(screener::model::FinancialBasis::SecCompanyFacts);
+    candidate.snapshot.payloads.push(facts.reference.clone());
+    candidate.snapshot.attempts.push(attempt(&facts));
+    candidate.payloads.push(facts.clone());
+
+    let prior_accession = "0000000001-25-000001";
+    let current_accession = "0000000001-26-000001";
+    let share_fact = |amount: i64, start: &str, index: usize| SecFactValue {
+        state: SecFactState::Value,
+        amount: Some(Decimal::from(amount)),
+        unit: "shares".into(),
+        concepts: vec!["WeightedAverageNumberOfDilutedSharesOutstanding".into()],
+        locations: vec![format!(
+            "/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/units/shares/{index}"
+        )],
+        start_date: Some(start.into()),
+        reason: None,
+        transformations: Vec::new(),
+    };
+    let issuer = candidate
+        .snapshot
+        .issuers
+        .first_mut()
+        .ok_or_else(|| Error::Integrity("test issuer missing".into()))?;
+    issuer.filings = vec![
+        FilingEvidence {
+            form: "10-K".into(),
+            accession: prior_accession.into(),
+            filing_date: "2025-02-15".into(),
+            report_date: Some("2024-12-31".into()),
+            primary_document: "prior.htm".into(),
+            items: None,
+            amended_annual: false,
+            non_reliance: false,
+        },
+        FilingEvidence {
+            form: "10-K".into(),
+            accession: current_accession.into(),
+            filing_date: "2026-02-15".into(),
+            report_date: Some("2025-12-31".into()),
+            primary_document: "current.htm".into(),
+            items: None,
+            amended_annual: false,
+            non_reliance: false,
+        },
+    ];
+    let prior_fact = share_fact(1_000, "2024-01-01", 0);
+    let current_fact = share_fact(600, "2025-01-01", 2);
+    issuer.sec_annuals = vec![
+        SecAnnualRecord {
+            fiscal_year: Some(2024),
+            period_end: "2024-12-31".into(),
+            currency: "USD".into(),
+            accession: prior_accession.into(),
+            form: "10-K".into(),
+            filing_date: "2025-02-15".into(),
+            report_date: "2024-12-31".into(),
+            payload_hash: facts.reference.hash.clone(),
+            source: facts.reference.source.clone(),
+            retrieved_at: CAPTURE.into(),
+            fields: BTreeMap::from([("weightedAverageShsOutDil".into(), prior_fact)]),
+            same_accession_share_periods: Vec::new(),
+        },
+        SecAnnualRecord {
+            fiscal_year: Some(2025),
+            period_end: "2025-12-31".into(),
+            currency: "USD".into(),
+            accession: current_accession.into(),
+            form: "10-K".into(),
+            filing_date: "2026-02-15".into(),
+            report_date: "2025-12-31".into(),
+            payload_hash: facts.reference.hash.clone(),
+            source: facts.reference.source.clone(),
+            retrieved_at: CAPTURE.into(),
+            fields: BTreeMap::from([("weightedAverageShsOutDil".into(), current_fact.clone())]),
+            same_accession_share_periods: vec![
+                SecSharePeriod {
+                    fiscal_year: 2024,
+                    period_end: "2024-12-31".into(),
+                    fact: share_fact(500, "2024-01-01", 1),
+                },
+                SecSharePeriod {
+                    fiscal_year: 2025,
+                    period_end: "2025-12-31".into(),
+                    fact: current_fact,
+                },
+            ],
+        },
+    ];
+
+    let directory = tempfile::tempdir()?;
+    let mut store = Store::open(directory.path())?;
+    let id = store.publish(candidate)?;
+    let saved = store.load(&id)?;
+    let issuer = saved
+        .issuers
+        .first()
+        .ok_or_else(|| Error::Integrity("saved issuer missing".into()))?;
+    let latest = issuer
+        .sec_annuals
+        .last()
+        .ok_or_else(|| Error::Integrity("saved SEC record missing".into()))?;
+    assert_eq!(latest.same_accession_share_periods.len(), 2);
+    assert_eq!(
+        latest.same_accession_share_periods[0].fact.amount,
+        Some(Decimal::from(500))
+    );
+    assert_eq!(
+        latest.same_accession_share_periods[1].fact.amount,
+        Some(Decimal::from(600))
+    );
+
+    let mut invalid = saved;
+    let latest = invalid
+        .issuers
+        .first_mut()
+        .and_then(|issuer| issuer.sec_annuals.last_mut())
+        .ok_or_else(|| Error::Integrity("mutable SEC record missing".into()))?;
+    latest
+        .same_accession_share_periods
+        .first_mut()
+        .ok_or_else(|| Error::Integrity("prior cohort point missing".into()))?
+        .period_end = "2024-12-30".into();
+    assert!(store.publish_derived_from(&id, invalid).is_err());
+    Ok(())
+}
+
+#[test]
 fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut store = Store::open(directory.path())?;
@@ -337,6 +472,7 @@ fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() ->
         payload_hash: companyfacts.reference.hash.clone(),
         source: companyfacts.reference.source.clone(),
         retrieved_at: CAPTURE.into(),
+        same_accession_share_periods: Vec::new(),
         fields: BTreeMap::from([
             (
                 "revenue".into(),

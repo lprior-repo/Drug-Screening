@@ -15,6 +15,7 @@ mod workflow;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use screener::{
+    ENGINE_VERSION,
     error::{Error, Result},
     model::{self, AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, RawPayload},
     policy, report,
@@ -368,6 +369,7 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
         ));
     }
     snapshot.financial_basis = Some(model::FinancialBasis::SecCompanyFacts);
+    snapshot.producer_version = ENGINE_VERSION.into();
     snapshot.captured_at = captured_at.into();
     let payloads = snapshot.payloads.clone();
     let mut mapping_gaps = Vec::new();
