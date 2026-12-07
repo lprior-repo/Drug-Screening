@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::store::StagingStore;
 
+use super::DurableRequestControl;
 use super::parse::add_gap;
 use super::transport::{Delivery, Provider, ReadState, Received, Request, Retry, read_bounded};
 
@@ -43,13 +44,36 @@ impl<'a> Collector<'a> {
     }
 
     pub fn fetch(&mut self, provider: &mut Provider, request: &Request) -> Result<Option<usize>> {
+        self.fetch_inner(provider, request, None)
+    }
+
+    pub fn fetch_controlled(
+        &mut self,
+        provider: &mut Provider,
+        request: &Request,
+        control: &mut dyn DurableRequestControl,
+    ) -> Result<Option<usize>> {
+        self.fetch_inner(provider, request, Some(control))
+    }
+
+    fn fetch_inner(
+        &mut self,
+        provider: &mut Provider,
+        request: &Request,
+        control: Option<&mut dyn DurableRequestControl>,
+    ) -> Result<Option<usize>> {
         let source = request.source(provider.synthetic());
+        let mut control = control;
         for attempt in 1..=3_u32 {
             if attempt > self.max_attempts {
                 break;
             }
             self.preflight()?;
-            match provider.fetch(request)? {
+            let delivery = match control.as_deref_mut() {
+                Some(control) => provider.fetch_controlled(request, control)?,
+                None => provider.fetch(request)?,
+            };
+            match delivery {
                 Delivery::Received { body, status } => {
                     let index = self.keep(request, &source, body)?;
                     let hash = self.payload(index)?.reference.hash.clone();

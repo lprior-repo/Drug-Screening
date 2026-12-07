@@ -17,16 +17,22 @@ use crate::error::{Error, Result};
 use crate::model::{Dataset, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, validate_timestamp};
 use crate::policy::Policy;
 
+use super::{DurableRequestControl, MarketProvider};
+
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
 const BUFFER_BYTES: usize = 8192;
 const DEFAULT_429_COOLDOWN: Duration = Duration::from_secs(60);
 const MIN_429_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_429_COOLDOWN: Duration = Duration::from_secs(900);
+const TWELVE_DATA_FREE_SPACING: Duration = Duration::from_secs(8);
+const EODHD_FREE_SPACING: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Service {
     Fmp,
+    TwelveData,
+    Eodhd,
     Fred,
     Sec,
     Sponsor,
@@ -47,6 +53,8 @@ impl Request {
         let prefix = if synthetic { "synthetic:" } else { "" };
         let provider = match self.service {
             Service::Fmp => "fmp:stable",
+            Service::TwelveData => "twelve_data",
+            Service::Eodhd => "eodhd",
             Service::Fred => "fred",
             Service::Sec => "sec",
             Service::Sponsor => "ssga",
@@ -176,6 +184,18 @@ impl Provider {
         Self::Live(Box::new(LiveProvider::new(policy, false)))
     }
 
+    /// Live provider set used only by the explicit market-evidence command.
+    /// The ordinary refresh keeps its existing FMP-only market-data route.
+    pub fn live_market_evidence(
+        policy: &Policy,
+        selected: &[MarketProvider],
+        allow_demo: bool,
+    ) -> Self {
+        Self::Live(Box::new(LiveProvider::new_market_evidence(
+            policy, selected, allow_demo,
+        )))
+    }
+
     pub fn synthetic(&self) -> bool {
         matches!(self, Self::Fixture(_))
     }
@@ -183,7 +203,18 @@ impl Provider {
     pub fn fetch(&mut self, request: &Request) -> Result<Delivery> {
         match self {
             Self::Fixture(provider) => provider.fetch(request),
-            Self::Live(provider) => provider.fetch(request),
+            Self::Live(provider) => provider.fetch(request, None),
+        }
+    }
+
+    pub fn fetch_controlled(
+        &mut self,
+        request: &Request,
+        control: &mut dyn DurableRequestControl,
+    ) -> Result<Delivery> {
+        match self {
+            Self::Fixture(provider) => provider.fetch(request),
+            Self::Live(provider) => provider.fetch(request, Some(control)),
         }
     }
 
@@ -291,6 +322,8 @@ impl FixtureProvider {
         };
         let expected = match request.service {
             Service::Fmp => "fmp",
+            Service::TwelveData => "twelve_data",
+            Service::Eodhd => "eodhd",
             Service::Fred => "fred",
             Service::Sec => "sec",
             Service::Sponsor => "ssga",
@@ -336,7 +369,7 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
     }
     if !matches!(
         entry.source.as_str(),
-        "fmp" | "fred" | "sec" | "local_etf" | "alpaca" | "ssga"
+        "fmp" | "twelve_data" | "eodhd" | "fred" | "sec" | "local_etf" | "alpaca" | "ssga"
     ) {
         return Err(Error::Invalid("unsupported fixture source".into()));
     }
@@ -366,6 +399,8 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
 
 struct Credentials {
     fmp: Option<String>,
+    twelve_data: Option<String>,
+    eodhd: Option<String>,
     fred: Option<String>,
     sec: Option<String>,
     alpaca_key_id: Option<String>,
@@ -380,6 +415,8 @@ impl Credentials {
             } else {
                 None
             },
+            twelve_data: None,
+            eodhd: None,
             fred: env_value("FRED_API_KEY"),
             sec: env_value("SEC_USER_AGENT"),
             alpaca_key_id: env_value("APCA_API_KEY_ID"),
@@ -387,9 +424,37 @@ impl Credentials {
         }
     }
 
+    fn for_market_evidence(selected: &[MarketProvider], allow_demo: bool) -> Self {
+        let selected = selected.iter().copied().collect::<BTreeSet<_>>();
+        Self {
+            fmp: selected
+                .contains(&MarketProvider::Fmp)
+                .then(|| env_value("FMP_API_KEY"))
+                .flatten(),
+            twelve_data: selected
+                .contains(&MarketProvider::TwelveData)
+                .then(|| {
+                    env_value("TWELVE_DATA_API_KEY")
+                        .or_else(|| allow_demo.then(|| "demo".to_owned()))
+                })
+                .flatten(),
+            // Both providers document/test AAPL as the public demo control.
+            eodhd: selected
+                .contains(&MarketProvider::Eodhd)
+                .then(|| env_value("EODHD_API_KEY").or_else(|| allow_demo.then(|| "demo".into())))
+                .flatten(),
+            fred: None,
+            sec: None,
+            alpaca_key_id: None,
+            alpaca_secret: None,
+        }
+    }
+
     fn get(&self, service: Service) -> Option<&str> {
         match service {
             Service::Fmp => self.fmp.as_deref(),
+            Service::TwelveData => self.twelve_data.as_deref(),
+            Service::Eodhd => self.eodhd.as_deref(),
             Service::Fred => self.fred.as_deref(),
             Service::Sec => self.sec.as_deref(),
             Service::Sponsor | Service::LocalEtf => None,
@@ -413,7 +478,11 @@ impl Credentials {
                 .alpaca_pair()
                 .map(|(key, secret)| vec![key, secret])
                 .unwrap_or_default(),
-            _ => self.get(service).into_iter().collect(),
+            _ => self
+                .get(service)
+                .filter(|value| *value != "demo")
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -438,13 +507,44 @@ pub(super) struct LiveProvider {
     sec_spacing: Duration,
     alpaca_spacing: Duration,
     last_feed: Option<Instant>,
+    last_twelve_data: Option<Instant>,
+    last_eodhd: Option<Instant>,
     last_sec: Option<Instant>,
     last_alpaca: Option<Instant>,
     cooldowns: BTreeMap<Service, Option<Instant>>,
+    allow_demo: bool,
+    selected_market: Option<BTreeSet<MarketProvider>>,
 }
 
 impl LiveProvider {
     fn new(policy: &Policy, include_fmp: bool) -> Self {
+        Self::configured(policy, include_fmp, false)
+    }
+
+    fn new_market_evidence(policy: &Policy, selected: &[MarketProvider], allow_demo: bool) -> Self {
+        Self::configured_with_credentials(
+            policy,
+            Credentials::for_market_evidence(selected, allow_demo),
+            allow_demo,
+            Some(selected.iter().copied().collect()),
+        )
+    }
+
+    fn configured(policy: &Policy, include_fmp: bool, allow_demo: bool) -> Self {
+        Self::configured_with_credentials(
+            policy,
+            Credentials::from_env(include_fmp),
+            allow_demo,
+            None,
+        )
+    }
+
+    fn configured_with_credentials(
+        policy: &Policy,
+        credentials: Credentials,
+        allow_demo: bool,
+        selected_market: Option<BTreeSet<MarketProvider>>,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
@@ -459,18 +559,26 @@ impl LiveProvider {
             .build();
         Self {
             agent: config.into(),
-            credentials: Credentials::from_env(include_fmp),
+            credentials,
             feed_spacing: Duration::from_millis(policy.data.feed_spacing_ms),
             sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
             alpaca_spacing: Duration::from_millis(300),
             last_feed: None,
+            last_twelve_data: None,
+            last_eodhd: None,
             last_sec: None,
             last_alpaca: None,
             cooldowns: BTreeMap::new(),
+            allow_demo,
+            selected_market,
         }
     }
 
-    fn fetch(&mut self, request: &Request) -> Result<Delivery> {
+    fn fetch(
+        &mut self,
+        request: &Request,
+        mut durable_control: Option<&mut dyn DurableRequestControl>,
+    ) -> Result<Delivery> {
         if let Some(cooldown) = self.cooldowns.get(&request.service).copied() {
             let detail = match cooldown {
                 None => Some("provider disabled for the remainder of this refresh after an unrepresentable Retry-After".into()),
@@ -488,67 +596,134 @@ impl LiveProvider {
                 return Ok(Delivery::Throttled { detail });
             }
         }
-        if request.service != Service::Sponsor && self.credentials.get(request.service).is_none() {
-            let name = match request.service {
-                Service::Fmp => "FMP_API_KEY",
-                Service::Fred => "FRED_API_KEY",
-                Service::Sec => "SEC_USER_AGENT",
-                Service::Sponsor => "public sponsor source",
-                Service::LocalEtf => "local ETF path",
-                Service::Alpaca => "APCA_API_KEY_ID and APCA_API_SECRET_KEY",
-            };
+        if let Some(provider) = market_provider(request.service)
+            && self
+                .selected_market
+                .as_ref()
+                .is_some_and(|selected| !selected.contains(&provider))
+        {
             return Ok(Delivery::NotConfigured {
-                detail: format!("{name} is missing or invalid; no request sent"),
+                detail: "provider was not selected; no request sent".into(),
             });
         }
+        let configured_credential = self.credentials.get(request.service);
+        let demo_credential = configured_credential == Some("demo");
+        if request.service != Service::Sponsor
+            && (configured_credential.is_none()
+                || (demo_credential && (!self.allow_demo || !demo_request_allowed(request))))
+        {
+            let detail = if demo_credential && !demo_request_allowed(request) {
+                "demo credentials are not approved for this provider endpoint or symbol; no request sent".to_owned()
+            } else if demo_credential && !self.allow_demo {
+                "demo credentials require explicit demo mode; no request sent".to_owned()
+            } else {
+                let name = match request.service {
+                    Service::Fmp => "FMP_API_KEY",
+                    Service::TwelveData => "TWELVE_DATA_API_KEY",
+                    Service::Eodhd => "EODHD_API_KEY",
+                    Service::Fred => "FRED_API_KEY",
+                    Service::Sec => "SEC_USER_AGENT",
+                    Service::Sponsor => "public sponsor source",
+                    Service::LocalEtf => "local ETF path",
+                    Service::Alpaca => "APCA_API_KEY_ID and APCA_API_SECRET_KEY",
+                };
+                format!("{name} is missing or invalid; no request sent")
+            };
+            return Ok(Delivery::NotConfigured { detail });
+        }
+        let reserved_provider = if let (Some(provider), Some(control)) = (
+            market_provider(request.service),
+            durable_control.as_deref_mut(),
+        ) {
+            let now = utc_now()?;
+            if !control.reserve_request(provider, &now)? {
+                return Ok(Delivery::Throttled {
+                    detail: "persistent provider cooldown active; request skipped without network access".into(),
+                });
+            }
+            Some(provider)
+        } else {
+            None
+        };
         self.throttle(request.service);
         let response = self.call(request);
-        let timestamp = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|_| Error::Invalid("failed to format retrieval time".into()))?;
-        match response {
-            Ok(mut response) => {
-                let status = response.status().as_u16();
-                let cooldown = if status == 429 {
-                    let retry_after = response
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|value| value.to_str().ok());
-                    let cooldown = self.register_cooldown(request.service, retry_after);
-                    Some(cooldown)
-                } else {
-                    None
-                };
-                let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
-                let mut delivery = classify_body(
-                    read,
-                    &timestamp,
-                    status,
-                    Retry::Allowed,
-                    &self.credentials.values(request.service),
-                    true,
-                )?;
-                if let (Some(cooldown), Delivery::Failed { detail, .. }) = (cooldown, &mut delivery)
-                {
-                    *detail = cooldown.map_or_else(
-                        || format!("{detail}; provider disabled for the remainder of this refresh"),
-                        |duration| {
-                            format!(
-                                "{detail}; provider cooldown set to {} seconds",
-                                duration.as_secs()
-                            )
-                        },
-                    );
+        let result = (|| {
+            let timestamp = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|_| Error::Invalid("failed to format retrieval time".into()))?;
+            match response {
+                Ok(mut response) => {
+                    let status = response.status().as_u16();
+                    let cooldown = if status == 429 {
+                        let retry_after = response
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|value| value.to_str().ok());
+                        let cooldown = self.register_cooldown(request.service, retry_after);
+                        if let (Some(provider), Some(control)) =
+                            (reserved_provider, durable_control.as_deref_mut())
+                        {
+                            let until = match cooldown {
+                                Some(duration) => Some(format_utc_after(duration)?),
+                                None => None,
+                            };
+                            control.register_cooldown(provider, until.as_deref())?;
+                        }
+                        Some(cooldown)
+                    } else {
+                        None
+                    };
+                    let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
+                    let mut delivery = classify_body(
+                        read,
+                        &timestamp,
+                        status,
+                        Retry::Allowed,
+                        &self.credentials.values(request.service),
+                        true,
+                    )?;
+                    if demo_credential
+                        && matches!(status, 401 | 402 | 403)
+                        && let Delivery::Failed { code, detail, .. } = &mut delivery
+                    {
+                        *code = "demo_credential_restricted";
+                        *detail =
+                            "provider denied the documented demo control; response body discarded"
+                                .into();
+                    }
+                    if let (Some(cooldown), Delivery::Failed { detail, .. }) =
+                        (cooldown, &mut delivery)
+                    {
+                        *detail = cooldown.map_or_else(
+                            || {
+                                format!(
+                                    "{detail}; provider disabled for the remainder of this refresh"
+                                )
+                            },
+                            |duration| {
+                                format!(
+                                    "{detail}; provider cooldown set to {} seconds",
+                                    duration.as_secs()
+                                )
+                            },
+                        );
+                    }
+                    Ok(delivery)
                 }
-                Ok(delivery)
+                Err(_) => Ok(Delivery::Failed {
+                    body: None,
+                    code: "fetch_error",
+                    detail: "transport or timeout failure; sensitive request details suppressed"
+                        .into(),
+                    retry: Retry::Allowed,
+                }),
             }
-            Err(_) => Ok(Delivery::Failed {
-                body: None,
-                code: "fetch_error",
-                detail: "transport or timeout failure; sensitive request details suppressed".into(),
-                retry: Retry::Allowed,
-            }),
+        })();
+        if let (Some(provider), Some(control)) = (reserved_provider, durable_control.as_deref_mut())
+        {
+            control.finish_request(provider)?;
         }
+        result
     }
 
     fn register_cooldown(
@@ -571,6 +746,8 @@ impl LiveProvider {
                 "https://financialmodelingprep.com/stable/{}",
                 request.endpoint
             ),
+            Service::TwelveData => format!("https://api.twelvedata.com/{}", request.endpoint),
+            Service::Eodhd => format!("https://eodhd.com/api/{}", request.endpoint),
             Service::Fred => format!("https://api.stlouisfed.org/{}", request.endpoint),
             Service::Sec
                 if matches!(
@@ -598,6 +775,8 @@ impl LiveProvider {
         if let Some(secret) = self.credentials.get(request.service) {
             builder = match request.service {
                 Service::Fmp => builder.query("apikey", secret),
+                Service::TwelveData => builder.query("apikey", secret),
+                Service::Eodhd => builder.query("api_token", secret),
                 Service::Fred => builder.query("api_key", secret),
                 Service::Sec => builder.header("User-Agent", secret),
                 Service::Sponsor | Service::LocalEtf => builder,
@@ -619,7 +798,16 @@ impl LiveProvider {
     }
 
     fn throttle(&mut self, service: Service) {
-        let (last, spacing) = if service == Service::Sec {
+        let (last, spacing) = if service == Service::TwelveData {
+            (&mut self.last_twelve_data, TWELVE_DATA_FREE_SPACING)
+        } else if service == Service::Eodhd {
+            (&mut self.last_eodhd, EODHD_FREE_SPACING)
+        } else if service == Service::Fmp {
+            (
+                &mut self.last_feed,
+                self.feed_spacing.max(Duration::from_secs(1)),
+            )
+        } else if service == Service::Sec {
             (&mut self.last_sec, self.sec_spacing)
         } else if service == Service::Alpaca {
             (
@@ -636,6 +824,43 @@ impl LiveProvider {
         }
         *last = Some(Instant::now());
     }
+}
+
+fn demo_request_allowed(request: &Request) -> bool {
+    request.subject.as_deref() == Some("AAPL")
+        && match request.service {
+            Service::TwelveData => matches!(request.endpoint.as_str(), "time_series" | "splits"),
+            Service::Eodhd => matches!(request.endpoint.as_str(), "eod/AAPL.US" | "splits/AAPL.US"),
+            _ => false,
+        }
+}
+
+fn market_provider(service: Service) -> Option<MarketProvider> {
+    match service {
+        Service::Fmp => Some(MarketProvider::Fmp),
+        Service::TwelveData => Some(MarketProvider::TwelveData),
+        Service::Eodhd => Some(MarketProvider::Eodhd),
+        Service::Fred | Service::Sec | Service::Sponsor | Service::LocalEtf | Service::Alpaca => {
+            None
+        }
+    }
+}
+
+fn utc_now() -> Result<String> {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::Invalid("failed to format request control time".into()))
+}
+
+fn format_utc_after(duration: Duration) -> Result<String> {
+    let seconds = i64::try_from(duration.as_secs())
+        .map_err(|_| Error::Limit("provider cooldown seconds".into()))?;
+    let deadline = time::OffsetDateTime::now_utc()
+        .checked_add(time::Duration::seconds(seconds))
+        .ok_or_else(|| Error::Limit("provider cooldown deadline overflow".into()))?;
+    deadline
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|_| Error::Invalid("failed to format provider cooldown".into()))
 }
 
 fn classify_body(
@@ -760,13 +985,15 @@ fn cooldown_from_retry_after(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use super::{
         Credentials, DEFAULT_429_COOLDOWN, Delivery, LiveProvider, ReadBody, ReadState, Request,
-        Retry, Service, classify_body, cooldown_from_retry_after,
+        Retry, Service, classify_body, cooldown_from_retry_after, demo_request_allowed,
     };
     use crate::model::Dataset;
+    use crate::sources::{DurableRequestControl, MarketProvider};
 
     const TIME: &str = "2026-12-03T00:00:00Z";
 
@@ -944,6 +1171,8 @@ mod tests {
             agent: config.into(),
             credentials: Credentials {
                 fmp: None,
+                twelve_data: None,
+                eodhd: None,
                 fred: None,
                 sec: None,
                 alpaca_key_id: None,
@@ -953,10 +1182,141 @@ mod tests {
             sec_spacing: Duration::ZERO,
             alpaca_spacing: Duration::from_millis(300),
             last_feed: None,
+            last_twelve_data: None,
+            last_eodhd: None,
             last_sec: None,
             last_alpaca: None,
             cooldowns: std::collections::BTreeMap::new(),
+            allow_demo: false,
+            selected_market: None,
         }
+    }
+
+    struct DenyRequestControl {
+        reservations: usize,
+        cooldowns: usize,
+    }
+
+    impl DurableRequestControl for DenyRequestControl {
+        fn reserve_request(&mut self, _: MarketProvider, _: &str) -> crate::error::Result<bool> {
+            self.reservations = self.reservations.saturating_add(1);
+            Ok(false)
+        }
+
+        fn register_cooldown(
+            &mut self,
+            _: MarketProvider,
+            _: Option<&str>,
+        ) -> crate::error::Result<()> {
+            self.cooldowns = self.cooldowns.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unselected_market_provider_is_skipped_before_transport()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider = offline_live_provider();
+        provider.selected_market = Some(BTreeSet::from([MarketProvider::TwelveData]));
+        provider.credentials.fmp = Some("private-fmp-key".into());
+        let delivery = provider.fetch(
+            &Request {
+                dataset: Dataset::Prices,
+                subject: Some("AAPL".into()),
+                service: Service::Fmp,
+                endpoint: "historical-price-eod/non-split-adjusted".into(),
+                query: Vec::new(),
+            },
+            None,
+        )?;
+        match delivery {
+            Delivery::NotConfigured { detail } => assert!(detail.contains("not selected")),
+            _ => return Err("unselected provider was not skipped".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_cooldown_denial_skips_provider_http() -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider = offline_live_provider();
+        provider.selected_market = Some(BTreeSet::from([MarketProvider::Eodhd]));
+        provider.credentials.eodhd = Some("private-eodhd-key".into());
+        let mut control = DenyRequestControl {
+            reservations: 0,
+            cooldowns: 0,
+        };
+        let delivery = provider.fetch(
+            &Request {
+                dataset: Dataset::Prices,
+                subject: Some("AAPL".into()),
+                service: Service::Eodhd,
+                endpoint: "eod/AAPL.US".into(),
+                query: vec![
+                    ("from", "2020-01-01".into()),
+                    ("to", "2026-12-07".into()),
+                    ("period", "d".into()),
+                    ("fmt", "json".into()),
+                ],
+            },
+            Some(&mut control),
+        )?;
+        assert!(matches!(delivery, Delivery::Throttled { .. }));
+        assert_eq!(control.reservations, 1);
+        assert_eq!(control.cooldowns, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn demo_credentials_are_aapl_only_for_documented_market_endpoints() {
+        let request = |service, dataset, endpoint: &str| Request {
+            dataset,
+            subject: Some("AAPL".into()),
+            service,
+            endpoint: endpoint.into(),
+            query: Vec::new(),
+        };
+        assert!(demo_request_allowed(&request(
+            Service::Eodhd,
+            Dataset::Prices,
+            "eod/AAPL.US"
+        )));
+        assert!(demo_request_allowed(&request(
+            Service::Eodhd,
+            Dataset::Splits,
+            "splits/AAPL.US"
+        )));
+        assert!(demo_request_allowed(&request(
+            Service::TwelveData,
+            Dataset::Prices,
+            "time_series"
+        )));
+        assert!(demo_request_allowed(&request(
+            Service::TwelveData,
+            Dataset::Splits,
+            "splits"
+        )));
+        let mut other = request(Service::TwelveData, Dataset::Prices, "time_series");
+        other.subject = Some("O".into());
+        assert!(!demo_request_allowed(&other));
+    }
+
+    #[test]
+    fn public_demo_literal_is_not_treated_as_private_credential() {
+        let mut credentials = Credentials {
+            fmp: None,
+            twelve_data: None,
+            eodhd: Some("demo".into()),
+            fred: None,
+            sec: None,
+            alpaca_key_id: None,
+            alpaca_secret: None,
+        };
+        assert!(credentials.values(Service::Eodhd).is_empty());
+        credentials.eodhd = Some("synthetic-private-key".into());
+        assert_eq!(
+            credentials.values(Service::Eodhd),
+            vec!["synthetic-private-key"]
+        );
     }
 
     #[test]
@@ -967,13 +1327,16 @@ mod tests {
             (Dataset::Prices, "v2/stocks/bars"),
             (Dataset::Splits, "v1/corporate-actions"),
         ] {
-            let response = provider.fetch(&Request {
-                dataset,
-                subject: None,
-                service: Service::Alpaca,
-                endpoint: endpoint.into(),
-                query: Vec::new(),
-            })?;
+            let response = provider.fetch(
+                &Request {
+                    dataset,
+                    subject: None,
+                    service: Service::Alpaca,
+                    endpoint: endpoint.into(),
+                    query: Vec::new(),
+                },
+                None,
+            )?;
             match response {
                 Delivery::NotConfigured { detail } => {
                     assert!(detail.contains("APCA_API_KEY_ID"));
@@ -997,13 +1360,16 @@ mod tests {
             (Dataset::Prices, "v2/stocks/bars"),
             (Dataset::Splits, "v1/corporate-actions"),
         ] {
-            let response = provider.fetch(&Request {
-                dataset,
-                subject: None,
-                service: Service::Alpaca,
-                endpoint: endpoint.into(),
-                query: Vec::new(),
-            })?;
+            let response = provider.fetch(
+                &Request {
+                    dataset,
+                    subject: None,
+                    service: Service::Alpaca,
+                    endpoint: endpoint.into(),
+                    query: Vec::new(),
+                },
+                None,
+            )?;
             assert!(matches!(response, Delivery::Throttled { .. }));
         }
         Ok(())
