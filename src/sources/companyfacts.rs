@@ -4,8 +4,11 @@
 //! exact fiscal period. It does not use comparative facts from later filings,
 //! infer zero, convert currency, or reconcile the result against feed data.
 //! Revenue is limited to `Revenues`; contract revenue and net sales are not
-//! interchangeable with total revenue. Net income is limited to
-//! `NetIncomeLoss`; `ProfitLoss` includes noncontrolling interests. Interest
+//! interchangeable with total revenue. Net income is `NetIncomeLoss`. Only
+//! when that is absent is it derived as `ProfitLoss` minus
+//! `NetIncomeLossAttributableToNoncontrollingInterest`, both from the same
+//! accession and period, with a named gap; `ProfitLoss` alone (which includes
+//! noncontrolling interests) is never used as net income. Interest
 //! expense uses the standalone `InterestExpense` concept (SEC definition:
 //! “Amount of the cost of borrowed funds accounted for as interest expense”);
 //! operating-only, non-operating-only, debt-only and combined interest/debt
@@ -57,7 +60,21 @@ enum UnitKind {
 enum Combine {
     AgreeingAliases,
     SumComponents,
+    /// Use the first listed concept that has a value for the exact filing and
+    /// period. Later concepts are narrower fallbacks, never summed or mixed.
+    FirstPresent,
 }
+
+/// Cash-flow and balance fields added for the Filter 4 cash-yield checks.
+/// They never participate in the fiscal-period anchor, so adding them cannot
+/// change how the original fields map; each must still match that anchor.
+const SUPPLEMENTAL_FIELDS: &[&str] = &[
+    "operatingCashFlow",
+    "totalAssets",
+    "dividendPayments",
+    "shareRepurchasePayments",
+    "shareIssuanceProceeds",
+];
 
 #[derive(Clone, Copy)]
 struct FieldSpec {
@@ -276,6 +293,52 @@ const FIELD_SPECS: &[FieldSpec] = &[
         combine: Combine::AgreeingAliases,
         unsupported: None,
     },
+    FieldSpec {
+        name: "operatingCashFlow",
+        concepts: &[
+            "NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+        ],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "totalAssets",
+        concepts: &["Assets"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "dividendPayments",
+        concepts: &["PaymentsOfDividendsCommonStock", "PaymentsOfDividends"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "shareRepurchasePayments",
+        concepts: &["PaymentsForRepurchaseOfCommonStock"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "shareIssuanceProceeds",
+        concepts: &[
+            "ProceedsFromIssuanceOfCommonStock",
+            "ProceedsFromStockOptionsExercised",
+        ],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::FirstPresent,
+        unsupported: None,
+    },
 ];
 
 pub fn map_companyfacts_annual(
@@ -417,6 +480,57 @@ pub fn map_companyfacts_annual(
                 )
             } else {
                 Err(FieldFailure::Missing)
+            };
+            let mut derived_net_income = false;
+            let mapped = match (mapped, gaap) {
+                (
+                    Err(failure @ (FieldFailure::Missing | FieldFailure::Unsupported(_))),
+                    Some(taxonomy),
+                ) if spec.name == "netIncome"
+                    && !fiscal_year.ambiguous
+                    && duration_starts.len() <= 1 =>
+                {
+                    match net_income_from_profit_loss(
+                        taxonomy,
+                        filing,
+                        &period_end,
+                        currency.as_deref(),
+                        as_of,
+                        &duration_starts,
+                    ) {
+                        Some(value) => {
+                            derived_net_income = true;
+                            Ok(value)
+                        }
+                        None => Err(failure),
+                    }
+                }
+                (other, _) => other,
+            };
+            if derived_net_income {
+                result.gaps.push(CompanyFactsMappingGap {
+                    period_end: period_end.clone(),
+                    field: spec.name.into(),
+                    code: "sec_companyfacts_net_income_derived".into(),
+                    reason: "NetIncomeLoss is not reported; net income derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest from the same accession and period".into(),
+                });
+            }
+            let mapped = match mapped {
+                Ok(value)
+                    if SUPPLEMENTAL_FIELDS.contains(&spec.name)
+                        && spec.period == PeriodKind::Duration
+                        && !supplemental_start_matches(&value, &duration_starts) =>
+                {
+                    Err(FieldFailure::Ambiguous(
+                        "cash-flow fact does not share the annual period start of the anchor fields",
+                        value
+                            .values
+                            .iter()
+                            .map(|fact| fact.pointer.clone())
+                            .collect(),
+                    ))
+                }
+                other => other,
             };
             let observation = match mapped {
                 Ok(value) => sec_value(spec, value),
@@ -783,6 +897,84 @@ fn infer_currency(
     }
 }
 
+const PROFIT_LOSS_SPEC: FieldSpec = FieldSpec {
+    name: "profitLoss",
+    concepts: &["ProfitLoss"],
+    unit: UnitKind::Currency,
+    period: PeriodKind::Duration,
+    combine: Combine::AgreeingAliases,
+    unsupported: None,
+};
+
+const NONCONTROLLING_SPEC: FieldSpec = FieldSpec {
+    name: "noncontrollingInterestIncome",
+    concepts: &["NetIncomeLossAttributableToNoncontrollingInterest"],
+    unit: UnitKind::Currency,
+    period: PeriodKind::Duration,
+    combine: Combine::AgreeingAliases,
+    unsupported: None,
+};
+
+/// Net income attributable to the parent when `NetIncomeLoss` is absent:
+/// `ProfitLoss` − `NetIncomeLossAttributableToNoncontrollingInterest`. Both
+/// must be present for the exact accession and period and share the anchor
+/// period start; otherwise nothing is derived.
+fn net_income_from_profit_loss(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    currency: Option<&str>,
+    as_of: &str,
+    anchor_starts: &BTreeSet<String>,
+) -> Option<FieldValue> {
+    let profit = map_field(gaap, &PROFIT_LOSS_SPEC, filing, period_end, currency, as_of).ok()?;
+    let minority = map_field(
+        gaap,
+        &NONCONTROLLING_SPEC,
+        filing,
+        period_end,
+        currency,
+        as_of,
+    )
+    .ok()?;
+    if profit.unit != minority.unit
+        || !supplemental_start_matches(&profit, anchor_starts)
+        || !supplemental_start_matches(&minority, anchor_starts)
+    {
+        return None;
+    }
+    let starts: BTreeSet<&str> = profit
+        .values
+        .iter()
+        .chain(minority.values.iter())
+        .filter_map(|fact| fact.start.as_deref())
+        .collect();
+    if starts.len() > 1 {
+        return None;
+    }
+    let amount = profit.amount.checked_sub(minority.amount)?;
+    let mut values = profit.values;
+    values.extend(minority.values);
+    Some(FieldValue {
+        amount,
+        unit: profit.unit,
+        values,
+    })
+}
+
+/// A supplemental duration field must use the single anchor start when one is
+/// known. With no anchor start there is nothing to contradict.
+fn supplemental_start_matches(value: &FieldValue, anchor_starts: &BTreeSet<String>) -> bool {
+    match anchor_starts.iter().next() {
+        None => true,
+        Some(anchor) if anchor_starts.len() == 1 => value
+            .values
+            .iter()
+            .all(|fact| fact.start.as_deref().is_none_or(|start| start == anchor)),
+        Some(_) => false,
+    }
+}
+
 fn period_duration_starts(
     gaap: &Map<String, Value>,
     filing: &FilingChoice,
@@ -797,6 +989,7 @@ fn period_duration_starts(
     for spec in FIELD_SPECS
         .iter()
         .filter(|spec| spec.period == PeriodKind::Duration)
+        .filter(|spec| !SUPPLEMENTAL_FIELDS.contains(&spec.name))
     {
         let units: &[&str] = if spec.unit == UnitKind::Shares {
             &["shares"]
@@ -851,7 +1044,13 @@ fn map_field(
     let mut has_absent_tag = false;
     for concept in spec.concepts {
         match concept_value(gaap, concept, unit, spec.period, filing, period_end, as_of)? {
-            Some(mut values) => fact_values.append(&mut values),
+            Some(mut values) => {
+                let found = !values.is_empty();
+                fact_values.append(&mut values);
+                if spec.combine == Combine::FirstPresent && found {
+                    break;
+                }
+            }
             None => has_absent_tag = true,
         }
     }
@@ -866,7 +1065,10 @@ fn map_field(
         }
         return Err(FieldFailure::Missing);
     }
-    if spec.combine == Combine::AgreeingAliases {
+    if matches!(
+        spec.combine,
+        Combine::AgreeingAliases | Combine::FirstPresent
+    ) {
         let first = fact_values.first().ok_or(FieldFailure::Missing)?.amount;
         if fact_values.iter().any(|fact| fact.amount != first) {
             return Err(FieldFailure::Ambiguous(
@@ -1227,6 +1429,18 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
                 .into(),
         );
     }
+    if spec.name == "netIncome" && concepts.iter().any(|concept| concept == "ProfitLoss") {
+        transformations.push(
+            "NetIncomeLoss not reported: derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest"
+                .into(),
+        );
+    }
+    if spec.combine == Combine::FirstPresent {
+        transformations.push(
+            "first listed concept with a value for this accession and period; later concepts are fallbacks only"
+                .into(),
+        );
+    }
     if concepts.len() > 1 && spec.combine == Combine::AgreeingAliases {
         transformations.push(
             "equivalent concepts agreed exactly; retained all concept and row locations".into(),
@@ -1410,15 +1624,99 @@ mod tests {
     }
 
     #[test]
-    fn matrix_covers_all_twenty_statement_fields_with_explicit_unsupported_rows() {
+    fn matrix_covers_all_statement_fields_with_explicit_unsupported_rows() {
         let names: BTreeSet<&str> = FIELD_SPECS.iter().map(|spec| spec.name).collect();
-        assert_eq!(FIELD_SPECS.len(), 20);
-        assert_eq!(names.len(), 20);
+        // Twenty original statement fields plus the five Filter 4 cash fields.
+        assert_eq!(FIELD_SPECS.len(), 25);
+        assert_eq!(names.len(), 25);
+        assert!(
+            super::SUPPLEMENTAL_FIELDS
+                .iter()
+                .all(|name| names.contains(name))
+        );
         assert!(
             FIELD_SPECS
                 .iter()
                 .all(|spec| { !spec.concepts.is_empty() || spec.unsupported.is_some() })
         );
+    }
+
+    #[test]
+    fn operating_cash_flow_prefers_the_total_and_falls_back_to_continuing() {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let both = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "NetCashProvidedByUsedInOperatingActivities",
+                    "USD",
+                    vec![duration(json!(40))],
+                ),
+                (
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+                    "USD",
+                    vec![duration(json!(38))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&both, &filings, "2025-03-02") else {
+            return;
+        };
+        let ocf = value(&mapped, PERIOD, "operatingCashFlow").unwrap();
+        assert_eq!(ocf.state, SecFactState::Value);
+        assert_eq!(ocf.amount, Some(Decimal::from(40)));
+
+        let fallback = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+                    "USD",
+                    vec![duration(json!(38))],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&fallback, &filings, "2025-03-02") else {
+            return;
+        };
+        let ocf = value(&mapped, PERIOD, "operatingCashFlow").unwrap();
+        assert_eq!(ocf.amount, Some(Decimal::from(38)));
+    }
+
+    #[test]
+    fn cash_field_with_a_different_period_start_is_ambiguous_not_mapped() {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let shifted = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                (
+                    "PaymentsOfDividendsCommonStock",
+                    "USD",
+                    vec![fact(
+                        json!(9),
+                        ACCESSION,
+                        "10-K",
+                        FILED,
+                        PERIOD,
+                        2024,
+                        Some("2024-03-15"),
+                    )],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&shifted, &filings, "2025-03-02") else {
+            return;
+        };
+        let dividends = value(&mapped, PERIOD, "dividendPayments").unwrap();
+        assert_ne!(dividends.state, SecFactState::Value);
+        // The anchor fields are unaffected by the supplemental field.
+        let revenue = value(&mapped, PERIOD, "revenue").unwrap();
+        assert_eq!(revenue.amount, Some(Decimal::from(100)));
     }
 
     #[test]
@@ -2018,6 +2316,47 @@ mod tests {
             mapped.gaps.iter().any(|gap| gap.field == "netIncome"
                 && gap.code == "sec_companyfacts_mapping_unsupported")
         );
+    }
+
+    #[test]
+    fn net_income_is_derived_only_from_profit_less_noncontrolling_interest() {
+        // Caterpillar FY2025 (accession 0000018230-26-000008) reports no
+        // NetIncomeLoss: ProfitLoss 8,882 − noncontrolling −2 = 8,884, equal to
+        // its NetIncomeLossAvailableToCommonStockholdersBasic.
+        let duration = |amount| {
+            fact(
+                json!(amount),
+                ACCESSION,
+                "10-K",
+                FILED,
+                PERIOD,
+                2024,
+                Some(START),
+            )
+        };
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let payload = payload(
+            vec![
+                ("Revenues", "USD", vec![duration(60_000)]),
+                ("ProfitLoss", "USD", vec![duration(8_882)]),
+                (
+                    "NetIncomeLossAttributableToNoncontrollingInterest",
+                    "USD",
+                    vec![duration(-2)],
+                ),
+            ],
+            json!(1),
+        );
+        let Some(mapped) = map(&payload, &filings, "2025-03-02") else {
+            return;
+        };
+        let net = value(&mapped, PERIOD, "netIncome").unwrap();
+        assert_eq!(net.state, SecFactState::Value);
+        assert_eq!(net.amount, Some(Decimal::from(8_884)));
+        assert!(net.concepts.contains(&"ProfitLoss".to_owned()));
+        assert!(mapped.gaps.iter().any(
+            |gap| gap.field == "netIncome" && gap.code == "sec_companyfacts_net_income_derived"
+        ));
     }
 
     #[test]

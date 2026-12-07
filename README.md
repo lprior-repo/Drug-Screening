@@ -67,6 +67,10 @@ Where provider statements lack a required disclosure, `refresh --reported-facts 
 
 Supported supplemental fields are `fundsFromOperations`, `realEstateDepreciationAndAmortization`, `gainOnSaleOfRealEstate`, `lossOnSaleOfRealEstate`, `goodwillImpairment`, and `financeLeasesOutsideDebt`. Expense, gain, loss and obligation components use positive magnitudes.
 
+## Weekly Filter 4 run (free data)
+
+`screener --store data/free weekly --as-of YYYY-MM-DD` captures free data (SEC filings, Alpaca prices, FRED yields), then runs the revised Filter 4 for every holding: value pre-check, value-trap gates, Greenwald earnings power value, margin of safety, anchors, defensive-market rule and trend timing. It writes `report.md`, `f4.json` and `review-items.json` under `data/free/weekly/<date>/`. The `weekly-review` skill then has a Claude session answer the questions the code cannot settle; `f4-answers` attaches those notes without changing any status. Setup, scheduling and output: [WEEKLY.md](docs/WEEKLY.md). Exact formulas: [FILTER4.md](docs/FILTER4.md).
+
 ## Research and owner decisions
 
 The original decision framework is preserved in [FRAMEWORK.txt](docs/FRAMEWORK.txt). Each registry entry carries its exact source line, stable ID, filter, stage and evidence source. Guidance and section headings remain traceable. The required subset appears in each pack. [Question registry](questions.toml) · [Answer schema](schemas/research-answer.schema.json) · [Claude session skill](.claude/skills/seven-filter-research/SKILL.md)

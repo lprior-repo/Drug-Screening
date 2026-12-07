@@ -13,6 +13,7 @@ pub mod free;
 mod market_capture;
 mod market_evidence;
 mod parse;
+mod price_history;
 mod reconcile;
 mod sec;
 mod share_basis;

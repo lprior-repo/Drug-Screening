@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod calendar_source;
 pub mod decision;
 pub mod error;
+pub mod filter4;
 pub mod market_evidence_store;
 pub mod model;
 pub mod numeric;
@@ -17,5 +18,6 @@ pub mod research;
 pub mod research_annual;
 pub mod sources;
 pub mod store;
+pub mod weekly;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

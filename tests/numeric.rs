@@ -391,7 +391,8 @@ fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
     let version_022 = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
     assert_eq!(
         sha256(&serde_json::to_vec(&version_022)?),
-        "f26fed5ef3eb8f51afed49464241fae2c5f36f325218ec645121147578d759be"
+        // Fixture snapshot embeds the policy.toml hash; updated when [filter4] was added.
+        "413a57ea0ec892e8a3088eeab806bfa5b0da8dcb73239be75f9f5db26301dd2a"
     );
     let version_022_full = version_022
         .iter()

@@ -484,6 +484,9 @@ fn sec_sources(
     };
     let mut documents = match collector.fetch(provider, &request)? {
         Some(index) => {
+            if issuer.industry.is_none() {
+                issuer.industry = sec::sic_industry(collector.payload(index)?);
+            }
             let parsed = sec::index(
                 collector.payload(index)?,
                 cik,
@@ -650,11 +653,46 @@ pub(super) fn macro_series(
     provider: &mut Provider,
     collector: &mut Collector,
 ) -> Result<Vec<MacroSeries>> {
+    macro_series_for(
+        options,
+        provider,
+        collector,
+        &[
+            (Dataset::IgYield, "BAMLC0A0CMEY", 1_100_i64),
+            (Dataset::Cpi, policy.data.cpi_series.as_str(), 5_200_i64),
+        ],
+    )
+}
+
+/// Free-route macro set: the normal series plus the 10-year Treasury and the
+/// 3-month T-bill used by the Filter 4 defensive-market and cash checks.
+pub(super) fn free_macro_series(
+    options: &RefreshOptions,
+    policy: &Policy,
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<Vec<MacroSeries>> {
+    macro_series_for(
+        options,
+        provider,
+        collector,
+        &[
+            (Dataset::IgYield, "BAMLC0A0CMEY", 1_100_i64),
+            (Dataset::Cpi, policy.data.cpi_series.as_str(), 5_200_i64),
+            (Dataset::TreasuryYield, "DGS10", 400_i64),
+            (Dataset::TreasuryYield, "DTB3", 400_i64),
+        ],
+    )
+}
+
+fn macro_series_for(
+    options: &RefreshOptions,
+    provider: &mut Provider,
+    collector: &mut Collector,
+    requested: &[(Dataset, &str, i64)],
+) -> Result<Vec<MacroSeries>> {
     let mut series = Vec::new();
-    for (dataset, id, days) in [
-        (Dataset::IgYield, "BAMLC0A0CMEY", 1_100_i64),
-        (Dataset::Cpi, policy.data.cpi_series.as_str(), 5_200_i64),
-    ] {
+    for (dataset, id, days) in requested.iter().cloned() {
         let request = Request {
             dataset: dataset.clone(),
             subject: Some(id.into()),

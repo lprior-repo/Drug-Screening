@@ -30,6 +30,8 @@ pub enum Dataset {
     Splits,
     IgYield,
     Cpi,
+    /// US Treasury constant-maturity and bill yields from FRED (DGS10, DTB3).
+    TreasuryYield,
     SecSubmissions,
     SecTickerMap,
     SecCompanyFacts,
@@ -331,6 +333,30 @@ pub struct Security {
     /// Explicit owner supplied price/share basis for this listed class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_basis_override: Option<ShareBasisMetadata>,
+    /// Monthly closes used by Filter 4 for the 12-month trend and the
+    /// company's own EV/EBIT history. Absent on historical snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_history: Option<PriceHistory>,
+}
+
+/// One monthly bar close. `month` is `YYYY-MM`; the close is the last close of
+/// that month (or of the partial month through the snapshot date).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MonthlyClose {
+    pub month: String,
+    pub close: Decimal,
+}
+
+/// Raw and split-adjusted monthly closes from one provider, with the hashes of
+/// every response page they came from.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PriceHistory {
+    pub source: String,
+    pub payload_hashes: Vec<String>,
+    /// True only when every requested page arrived and parsed.
+    pub complete: bool,
+    pub raw_monthly: Vec<MonthlyClose>,
+    pub split_adjusted_monthly: Vec<MonthlyClose>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

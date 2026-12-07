@@ -163,6 +163,54 @@ enum Command {
     },
     /// List up to twenty published snapshots.
     Snapshots,
+    /// Run the revised Filter 4 over one snapshot. Writes f4.json,
+    /// review-items.json and report.md to the output directory.
+    F4 {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Last week's f4.json, for the "changes since" section.
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        /// Shiller CAPE you looked up; otherwise CAPE is computed from the screened companies.
+        #[arg(long)]
+        cape: Option<String>,
+        #[arg(long, requires = "cape")]
+        cape_source: Option<String>,
+    },
+    /// Attach the AI's review answers (review-answers.json) to a weekly report.
+    /// Answers are notes only; statuses never change.
+    F4Answers {
+        /// Weekly directory holding f4.json.
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        answers: PathBuf,
+    },
+    /// The weekly job: free refresh (SEC, Alpaca, FRED), then Filter 4 and the
+    /// report under <store>/weekly/<as-of>/.
+    Weekly {
+        /// Price and holdings date; defaults to the last trading session before today.
+        #[arg(long)]
+        as_of: Option<String>,
+        #[arg(long)]
+        captured_at: Option<String>,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        /// Optional local roster CSV (ticker,name,as_of) instead of the SPY workbook.
+        #[arg(long)]
+        etf_holdings: Option<PathBuf>,
+        /// Capture the filing index only (faster; research packs then lack filing text).
+        #[arg(long)]
+        index_only: bool,
+        #[arg(long)]
+        cape: Option<String>,
+        #[arg(long, requires = "cape")]
+        cape_source: Option<String>,
+    },
     /// Compute every security and freeze all inputs in an immutable run.
     Run {
         #[arg(long)]
@@ -400,6 +448,77 @@ fn execute(cli: Cli) -> Result<()> {
                 &reported_facts,
                 share_basis.as_deref(),
                 free_sec,
+            )
+            .map(|_| ())
+        }
+        Command::F4 {
+            snapshot,
+            policy,
+            output_dir,
+            previous,
+            cape,
+            cape_source,
+        } => {
+            let owner = owner_inputs(cape.as_deref(), cape_source)?;
+            let previous = match previous {
+                Some(path) => Some(read_f4(&path)?),
+                None => None,
+            };
+            run_filter4(
+                &cli.store,
+                &snapshot,
+                &policy,
+                &output_dir,
+                previous.as_ref(),
+                &owner,
+            )
+        }
+        Command::F4Answers { dir, answers } => attach_answers(&dir, &answers),
+        Command::Weekly {
+            as_of,
+            captured_at,
+            policy,
+            etf_holdings,
+            index_only,
+            cape,
+            cape_source,
+        } => {
+            let owner = owner_inputs(cape.as_deref(), cape_source)?;
+            let as_of = match as_of {
+                Some(date) => date,
+                None => {
+                    let format =
+                        time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+                            .map_err(|error| Error::Invalid(error.to_string()))?;
+                    let today = time::OffsetDateTime::now_utc()
+                        .date()
+                        .format(&format)
+                        .map_err(|error| Error::Invalid(error.to_string()))?;
+                    screener::calendar::last_session_before(&today)?
+                }
+            };
+            let options = RefreshOptions {
+                as_of: as_of.clone(),
+                captured_at: acquisition_time(captured_at)?,
+                fixture: None,
+                etf_holdings,
+                sec_text: if index_only {
+                    SecTextMode::IndexOnly
+                } else {
+                    SecTextMode::Fetch
+                },
+            };
+            let snapshot = refresh(&cli.store, &policy, &options, &[], None, true)?;
+            let weekly_root = cli.store.join("weekly");
+            let previous = previous_week(&weekly_root, &as_of)?;
+            let output_dir = weekly_root.join(&as_of);
+            run_filter4(
+                &cli.store,
+                &snapshot,
+                &policy,
+                &output_dir,
+                previous.as_ref(),
+                &owner,
             )
         }
         Command::DeriveSec {
@@ -1193,7 +1312,7 @@ fn refresh(
     supplements: &[PathBuf],
     share_basis: Option<&Path>,
     free_sec: bool,
-) -> Result<()> {
+) -> Result<String> {
     model::validate_date(&options.as_of)?;
     model::validate_timestamp(&options.captured_at)?;
     if free_sec && (!supplements.is_empty() || share_basis.is_some() || options.fixture.is_some()) {
@@ -1260,7 +1379,8 @@ fn refresh(
             snapshot.payloads.push(stage.put_payload(&raw)?);
             snapshot.attempts.push(attempt);
             let id = store.publish_staged(snapshot, &stage)?;
-            emit(&report::summary(&id, &store.verify(&id)?)?)
+            emit(&report::summary(&id, &store.verify(&id)?)?)?;
+            Ok(id)
         }
         Err(Error::RefreshBlocked {
             reason,
@@ -1275,6 +1395,175 @@ fn refresh(
         }
         Err(error) => Err(error),
     }
+}
+
+const F4_FILE: &str = "f4.json";
+const REVIEW_FILE: &str = "review-items.json";
+const REPORT_FILE: &str = "report.md";
+const ANSWERS_FILE: &str = "review-answers.json";
+/// Copy of the f4.json this run was compared with, so re-rendering the report
+/// with answers shows the same "changes since" section.
+const PREVIOUS_FILE: &str = "previous-f4.json";
+const MAX_F4_BYTES: u64 = 64 * 1024 * 1024;
+
+fn owner_inputs(
+    cape: Option<&str>,
+    source: Option<String>,
+) -> Result<screener::filter4::OwnerInputs> {
+    let cape = match cape {
+        Some(text) => {
+            let value = rust_decimal::Decimal::from_str_exact(text.trim())
+                .map_err(|_| Error::Invalid("--cape must be a decimal number".into()))?;
+            if value <= rust_decimal::Decimal::ZERO || value > rust_decimal::Decimal::from(200) {
+                return Err(Error::Invalid("--cape must be between 0 and 200".into()));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    Ok(screener::filter4::OwnerInputs {
+        cape,
+        cape_source: source,
+    })
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_F4_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_F4_BYTES {
+        return Err(Error::Limit(format!("{} is too large", path.display())));
+    }
+    Ok(bytes)
+}
+
+fn read_f4(path: &Path) -> Result<screener::filter4::F4Run> {
+    Ok(serde_json::from_slice(&read_bounded(path)?)?)
+}
+
+/// The most recent earlier weekly directory (named YYYY-MM-DD) with an f4.json.
+fn previous_week(weekly_root: &Path, as_of: &str) -> Result<Option<screener::filter4::F4Run>> {
+    let Ok(entries) = std::fs::read_dir(weekly_root) else {
+        return Ok(None);
+    };
+    let mut best: Option<String> = None;
+    for entry in entries.flatten().take(10_000) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if model::validate_date(&name).is_ok()
+            && name.as_str() < as_of
+            && entry.path().join(F4_FILE).is_file()
+            && best
+                .as_deref()
+                .is_none_or(|current| current < name.as_str())
+        {
+            best = Some(name);
+        }
+    }
+    match best {
+        Some(name) => Ok(Some(read_f4(&weekly_root.join(name).join(F4_FILE))?)),
+        None => Ok(None),
+    }
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn run_filter4(
+    root: &Path,
+    snapshot_id: &str,
+    policy_path: &Path,
+    output_dir: &Path,
+    previous: Option<&screener::filter4::F4Run>,
+    owner: &screener::filter4::OwnerInputs,
+) -> Result<()> {
+    let (policy, policy_bytes) = policy::load(policy_path)?;
+    let snapshot = Store::open_read_only(root)?.verify(snapshot_id)?;
+    let run = screener::filter4::evaluate(
+        &snapshot,
+        snapshot_id,
+        &policy,
+        &model::sha256(&policy_bytes),
+        owner,
+    )?;
+    let mut f4_bytes = serde_json::to_vec_pretty(&run)?;
+    f4_bytes.push(b'\n');
+    let mut review_bytes = serde_json::to_vec_pretty(&run.review_items)?;
+    review_bytes.push(b'\n');
+    let report = screener::weekly::render(&run, previous, None)?;
+    std::fs::create_dir_all(output_dir)?;
+    // Answers are bound to one f4.json; a new run makes them stale.
+    for stale in [ANSWERS_FILE, PREVIOUS_FILE] {
+        let path = output_dir.join(stale);
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    if let Some(previous) = previous {
+        let mut previous_bytes = serde_json::to_vec_pretty(previous)?;
+        previous_bytes.push(b'\n');
+        write_file(&output_dir.join(PREVIOUS_FILE), &previous_bytes)?;
+    }
+    write_file(&output_dir.join(F4_FILE), &f4_bytes)?;
+    write_file(&output_dir.join(REVIEW_FILE), &review_bytes)?;
+    write_file(&output_dir.join(REPORT_FILE), report.as_bytes())?;
+    let mut summary = format!(
+        "Filter 4 run for {} written to {}\nf4.json SHA-256: {}\n",
+        run.as_of,
+        output_dir.display(),
+        model::sha256(&f4_bytes)
+    );
+    for (status, count) in &run.status_counts {
+        summary.push_str(&format!("  {status}: {count}\n"));
+    }
+    summary.push_str(&format!(
+        "Review items: {} ({} blocking)\n",
+        run.review_items.len(),
+        run.review_items.iter().filter(|item| item.blocking).count()
+    ));
+    if let Some(cash) = &run.cash_recommendation {
+        summary.push_str(cash);
+        summary.push('\n');
+    }
+    emit(&summary)
+}
+
+fn attach_answers(dir: &Path, answers_path: &Path) -> Result<()> {
+    let f4_bytes = read_bounded(&dir.join(F4_FILE))?;
+    let run: screener::filter4::F4Run = serde_json::from_slice(&f4_bytes)?;
+    let answers: screener::weekly::ReviewAnswers =
+        serde_json::from_slice(&read_bounded(answers_path)?)?;
+    screener::weekly::validate_answers(&run, &model::sha256(&f4_bytes), &answers)?;
+    let dir = std::fs::canonicalize(dir)?;
+    let dir = dir.as_path();
+    let previous_path = dir.join(PREVIOUS_FILE);
+    let previous = if previous_path.is_file() {
+        Some(read_f4(&previous_path)?)
+    } else {
+        None
+    };
+    let report = screener::weekly::render(&run, previous.as_ref(), Some(&answers))?;
+    let mut answer_bytes = serde_json::to_vec_pretty(&answers)?;
+    answer_bytes.push(b'\n');
+    write_file(&dir.join(ANSWERS_FILE), &answer_bytes)?;
+    write_file(&dir.join(REPORT_FILE), report.as_bytes())?;
+    emit(&format!(
+        "Attached {} answers; report updated at {}\n",
+        answers.answers.len(),
+        dir.join(REPORT_FILE).display()
+    ))
 }
 
 fn policy_attempt(hash: &str) -> FetchAttempt {

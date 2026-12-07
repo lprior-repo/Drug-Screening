@@ -16,6 +16,7 @@ use super::{
     collect::Collector,
     enrich, entities,
     parse::add_gap,
+    price_history,
     transport::Provider,
     universe,
 };
@@ -92,7 +93,7 @@ fn acquire(
     let mut entities = entities::collect_free(members, collector)?;
     acquire_market_data(options, policy, provider, collector, &mut entities)?;
     enrich::free_entities(options, policy, provider, collector, &mut entities)?;
-    let mut macro_series = enrich::macro_series(options, policy, provider, collector)?;
+    let mut macro_series = enrich::free_macro_series(options, policy, provider, collector)?;
     add_gap(
         &mut collector.gaps,
         None,
@@ -231,6 +232,11 @@ fn acquire_market_data(
                 )?;
             }
         }
+    }
+    let mut history =
+        price_history::acquire_monthly_history(provider, collector, &tickers, &options.as_of)?;
+    for work in &mut entities.securities {
+        work.security.price_history = history.remove(&work.security.ticker);
     }
     Ok(())
 }
