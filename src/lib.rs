@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod calendar_source;
 pub mod decision;
 pub mod error;
+pub mod market_evidence_store;
 pub mod model;
 pub mod numeric;
 pub mod policy;

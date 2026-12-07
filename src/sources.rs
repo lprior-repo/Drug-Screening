@@ -6,15 +6,19 @@ mod collect;
 mod companyfacts;
 mod enrich;
 mod entities;
+mod eodhd;
 mod fmp;
 mod fred;
 pub mod free;
+mod market_capture;
+mod market_evidence;
 mod parse;
 mod reconcile;
 mod sec;
 mod share_basis;
 mod sponsor;
 mod transport;
+mod twelve_data;
 mod universe;
 
 use std::path::PathBuf;
@@ -33,6 +37,23 @@ use collect::Collector;
 use parse::add_gap;
 use transport::{Provider, ReadState, Request, Service, read_bounded};
 
+pub use market_capture::{
+    MarketAdjustmentBasis, MarketCapture, MarketCurrencyBasis, MarketPriceStatus,
+    MarketProviderOutcome, MarketRequestStatus, MarketSplitEvent, MarketSplitState,
+    MarketSplitStatus, acquire_market_evidence,
+};
+
+pub fn market_capture_not_requested(
+    symbol: &str,
+    from_date: &str,
+    as_of: &str,
+    captured_at: &str,
+    providers: &[MarketProvider],
+    reason: &str,
+) -> Result<MarketCapture> {
+    MarketCapture::not_requested(symbol, from_date, as_of, captured_at, providers, reason)
+}
+
 pub use companyfacts::{
     CompanyFactsAnnualMappings, CompanyFactsMappingGap, map_companyfacts_annual,
 };
@@ -47,6 +68,43 @@ pub use sec::proxy_filing_for_source;
 pub enum SecTextMode {
     Fetch,
     IndexOnly,
+}
+
+/// Providers queried by the explicit market-evidence command. These are kept
+/// independent so the capture can preserve disagreements and missing access.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum MarketProvider {
+    Fmp,
+    TwelveData,
+    Eodhd,
+}
+
+impl MarketProvider {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Fmp => "fmp",
+            Self::TwelveData => "twelve_data",
+            Self::Eodhd => "eodhd",
+        }
+    }
+}
+
+/// Durable request admission and 429 suppression supplied by the evidence
+/// archive. It stores only provider IDs and UTC cooldown deadlines.
+pub trait DurableRequestControl {
+    fn reserve_request(&mut self, provider: MarketProvider, now_utc: &str) -> Result<bool>;
+    /// `None` means the Retry-After value was outside supported bounds and the
+    /// provider must be held until an operator clears the persistent state.
+    fn register_cooldown(
+        &mut self,
+        provider: MarketProvider,
+        until_utc: Option<&str>,
+    ) -> Result<()>;
+    fn finish_request(&mut self, _provider: MarketProvider) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
