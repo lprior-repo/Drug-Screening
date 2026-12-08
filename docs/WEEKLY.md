@@ -10,6 +10,8 @@ Once a week, one command fetches fresh free data, runs the revised Filter 4 over
 | Alpaca keys (prices) | Sign up at alpaca.markets, open a **paper** account, create an API key pair. Free Basic plan: daily and monthly bars since 2016, 200 calls/minute. Personal use only. | `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` |
 | FRED key (yields, CPI) | fred.stlouisfed.org → My Account → API Keys | `FRED_API_KEY` |
 
+**Easiest:** put the four `KEY=value` lines in a file named `keys.env` in the repo root, the folder you run `screener` from. The screener reads it automatically. Environment variables, if set, take precedence. `keys.env` is git-ignored. A different path can be given with `SCREENER_KEYS_FILE=/path/to/file`; `.env.screener` is also read.
+
 Without Alpaca keys every company is `data_incomplete` (no price). Without a FRED key there is no investment-grade yield, so the FCF hurdle and earnings-yield anchor cannot be applied.
 
 Build once: `cargo build --locked --release --bin screener`.

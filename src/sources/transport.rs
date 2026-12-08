@@ -487,16 +487,104 @@ impl Credentials {
     }
 }
 
+/// A credential from the environment, or else from the keys file. The
+/// environment always wins. Values are never logged or stored.
 fn env_value(name: &str) -> Option<String> {
-    match std::env::var(name) {
-        Ok(value)
-            if !value.trim().is_empty()
-                && value.len() <= 1024
-                && !value.chars().any(char::is_control) =>
-        {
-            Some(value)
-        }
-        Ok(_) | Err(_) => None,
+    std::env::var(name)
+        .ok()
+        .or_else(|| keys_file().get(name).cloned())
+        .filter(|value| usable_credential(value))
+}
+
+fn usable_credential(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
+}
+
+const MAX_KEYS_FILE_BYTES: u64 = 64 * 1024;
+
+/// `KEY=value` lines (an optional leading `export ` and surrounding quotes are
+/// allowed) from `$SCREENER_KEYS_FILE`, else `keys.env`, else `.env.screener`
+/// in the working directory. Read once; unreadable or oversized files count
+/// as absent.
+fn keys_file() -> &'static BTreeMap<String, String> {
+    static KEYS: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let candidates: Vec<std::path::PathBuf> = std::env::var_os("SCREENER_KEYS_FILE")
+            .map(std::path::PathBuf::from)
+            .into_iter()
+            .chain([
+                std::path::PathBuf::from("keys.env"),
+                std::path::PathBuf::from(".env.screener"),
+            ])
+            .collect();
+        candidates
+            .iter()
+            .find_map(|path| read_keys_file(path))
+            .unwrap_or_default()
+    })
+}
+
+fn read_keys_file(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_KEYS_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+        .ok()?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_KEYS_FILE_BYTES {
+        return None;
+    }
+    Some(parse_keys(&text))
+}
+
+fn parse_keys(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|inner| inner.strip_suffix('"'))
+                .or_else(|| {
+                    value
+                        .strip_prefix('\'')
+                        .and_then(|inner| inner.strip_suffix('\''))
+                })
+                .unwrap_or(value);
+            (!key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+            .then(|| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod keys_file_tests {
+    use super::parse_keys;
+
+    #[test]
+    fn parses_export_quotes_and_comments() {
+        let keys = parse_keys(
+            "# keys\nexport APCA_API_KEY_ID=\"AK123\"\nFRED_API_KEY='abc'\nSEC_USER_AGENT=Lewis Prior me@example.com\nnot a line\nlower=x\n",
+        );
+        assert_eq!(
+            keys.get("APCA_API_KEY_ID").map(String::as_str),
+            Some("AK123")
+        );
+        assert_eq!(keys.get("FRED_API_KEY").map(String::as_str), Some("abc"));
+        assert_eq!(
+            keys.get("SEC_USER_AGENT").map(String::as_str),
+            Some("Lewis Prior me@example.com")
+        );
+        assert!(!keys.contains_key("lower"));
+        assert_eq!(keys.len(), 3);
     }
 }
 
