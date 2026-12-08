@@ -1,93 +1,48 @@
-# Filter 4, as computed
+# Filter 4 valuation rules
 
-This is how `src/filter4.rs` turns the owner's revised Filter 4 ([text](FILTER4_REVISED.txt)) into arithmetic. All math is checked decimal arithmetic with no floats, no clock and no network. Every threshold is in `policy.toml` under `[filter4]`, unless the line says it reuses another policy value. Same snapshot, policy and flags give byte-identical `f4.json`.
+The evaluator applies the [December 2026 rules](FILTER4_REVISED.txt) to a frozen snapshot, policy and optional owner evidence. It uses checked decimal arithmetic. The same inputs produce the same result. [Weekly workflow and owner evidence](WEEKLY.md).
 
-## Inputs
+## Price and financial inputs
 
-Annual statements come from SEC Company Facts on the free route (`weekly` or `refresh --free-sec`). The paid FMP refresh does not collect the cash-flow fields, Treasury yields or monthly prices, so its snapshots come out `data_incomplete` here. Only USD periods are used, and the last ten fiscal years.
+- Use a positive USD close within the policy's trading-session limit. Compute current market capitalization from dated common shares outstanding. Diluted weighted-average shares are used for historical dilution. Split evidence must reconcile the share and price bases. Listing-class calculations require compatible claim allocation and quotes when an issuer has multiple listings.
+- Select financials by actual fiscal period, accession, currency and filing date. The SEC mapper checks the primary statement context when tags disagree. It permits narrowly supported revisions and withholds superseded or incompatible facts. Filing and quote dates are evaluated as of the snapshot.
+- Enterprise value is market cap plus current debt, finance leases outside debt, preferred claims and minority interests, less cash and short-term investments. Use one dated balance basis. Unresolved components leave the bridge unverified.
+- The FCF hurdle uses the latest eligible investment-grade effective yield. Stale yields cannot establish a hurdle. CPI needs the relevant fiscal month. The three-month Treasury alternative uses the FRED DGS3MO investment basis.
 
-| Field | SEC concepts (first present wins where listed) |
+## Step 0
+
+The standard screen ranks complete five-factor issuer cohorts. Equal values share a rank. FCF yield carries twice the weight of each other factor.
+
+| Factor | Calculation |
 | --- | --- |
-| Operating cash flow | `NetCashProvidedByUsedInOperatingActivities`, then `…ContinuingOperations` |
-| Total assets | `Assets` |
-| Dividends paid | `PaymentsOfDividendsCommonStock`, then `PaymentsOfDividends` |
-| Buybacks | `PaymentsForRepurchaseOfCommonStock` |
-| Share issuance | `ProceedsFromIssuanceOfCommonStock`, then `ProceedsFromStockOptionsExercised` |
+| Normalized FCF yield | Five consecutive fiscal years of average operating cash flow less capital expenditures, divided by market cap |
+| Operating cash-flow yield | Latest comparable operating cash flow divided by market cap |
+| EBITDA / EV | Operating income plus depreciation and amortization, divided by positive enterprise value |
+| Normalized earnings yield | Five to ten consecutive years of inflation-adjusted earnings divided by market cap |
+| Net payout yield | Dividends plus buybacks less share issuance, divided by market cap |
 
-These five are kept out of the existing fiscal-period anchor check, so they cannot change how the original twenty fields map. Each must still carry the same period start as the anchor fields, or it is recorded as ambiguous. Market cap = latest Alpaca close × latest diluted weighted shares × any split ratio dated after that annual report's **filing date** and on or before the price date. A 10-K already restates shares for a split between year-end and filing, so those splits are not applied again. Alpaca does not certify its split history as complete, so the recorded split events are cross-checked against Alpaca's raw ÷ split-adjusted monthly closes. The check covers the window from the month before the filing month to the price month, which catches a split later in the filing month and ignores splits after a backdated price date. It runs for the latest report (a disagreement over 2% makes the company `data_incomplete`) and for the dilution window (a disagreement makes that gate uncomputable). Companies with a disagreement are left out of every universe ranking, the CAPE and the peer medians. Only when that cross-check is impossible (no complete monthly history) does the result carry a caveat and, near the trigger, a share-basis question. Enterprise value = market cap + debt + finance leases + minority interest − cash − short-term investments. A missing lease or minority line counts as zero and is named as a caveat.
+To reach valuation, the issuer must rank in the cheapest third and clear the greater of 6% FCF yield or the current IG yield plus 1.5 percentage points. The standard gates exclude low cash profitability, poor three-year cash conversion, high operating accruals, excessive dilution and excessive asset growth. Cash profitability uses reported cash interest, and cash conversion pairs like-for-like financial scope. The cash-profitability and accruals comparisons use current financial statements even if an issuer's quote or share basis is incomplete. A relative gate independently rejects a listing with missing valuation inputs only if the result holds under the most favorable placement of every unmeasured issuer. Dilution and asset growth exceptions require cited owner evidence. A below-80% conversion result retains its research question even when the gate fails.
 
-## Step 0: value pre-check
+A decisive cash-yield, cash-conversion, or dilution failure can rule out a listing while other measurements remain unavailable. An early cash-profitability or accrual rejection requires a full-roster rank bound that still fails if all unmeasured peers are placed favorably. When five consecutive comparable operating cash flows and a current market cap are known, incomplete nonnegative capex can supply an optimistic upper bound on FCF yield. A ceiling below the lead hurdle proves a rejection. The ceiling cannot supply a composite factor or clear the hurdle.
 
-Five cheapness metrics, ranked as percentiles across standard (non-financial) companies, one listing per issuer:
+A dated listed share class can prove a lower bound on issuer market capitalization. Distinct classes with counts from the same observation date and a complete cover disclosure can contribute to the bound together. Each class needs a matching quote and verified split treatment. Combining that bound with the highest supported free cash flow can establish a rejection. A verified quote for every common class establishes issuer market capitalization. Per-share valuation also requires a supported economic equivalence between the classes.
 
-| Metric | Formula | Weight |
-| --- | --- | --- |
-| Normalized FCF yield | mean(OCF − capex, last 5 years) ÷ market cap | 2 |
-| OCF yield | latest OCF ÷ market cap | 1 |
-| EBITDA / EV | (operating income + D&A) ÷ EV, EV > 0 | 1 |
-| Normalized earnings yield | mean(real net income, 5–10 years) ÷ market cap | 1 |
-| Net payout yield | (dividends + buybacks − issuance) ÷ market cap | 1 |
+Financials, certain balance-sheet businesses and classified REITs require a sector-specific owner appraisal that documents the pre-check, value-trap gates, sustainable yield and intrinsic value.
 
-Equal values share one percentile (the mean of their positions). The composite is the weighted mean of the available percentiles, and needs FCF yield plus at least 3 metrics. A company passes the pre-check when it ranks in the cheapest third and its normalized FCF yield is at least max(6%, IG + 1.5 points). Banks, insurers, REITs and broker or credit businesses are not ranked on FCF; they go straight to review. They are identified from the policy's industry map or the SEC SIC code: 6020–6036 bank, 6310–6399 insurer, 6798 REIT, other 6100–6299 classification required.
+## Steps 1–2
 
-Value-trap gates (any fail → `value_trap`):
+Earnings power capitalizes seven to ten consecutive years of reviewed real operating cash flow after maintenance investment. The bridge adds supported after-tax cash interest before capitalization and subtracts current senior claims afterward. The result includes the cycle calculation and any cited adjustments. Where no documented maintenance split is supplied, the reviewed model uses the lower of reported capital expenditures and depreciation.
 
-| Gate | Rule |
-| --- | --- |
-| Cash profitability | (OCF + interest expense) ÷ total assets in the top half of the universe |
-| Cash conversion | 3-year mean FCF ≥ 80% of 3-year mean net income; negative earnings go to review |
-| Accruals | (net income − OCF) ÷ total assets not in the worst third |
-| Dilution | diluted shares (split-adjusted) up ≤ 2% a year compounded over 3 years. A larger rise goes to review if acquisitions in the window were ≥ 10% of assets (accretive?), or if shares rose ≥ 80% (possible unrecorded split). Otherwise it fails. |
-| Asset growth | not in the top fifth, unless acquisitions ≤ 25% of the asset increase and ROIC > cost of capital. Flat or shrinking assets always pass. |
+The asset lens reports NCAV and uses realizable NCAV as a valuation basis only when the owner verifies the floor and supports it with a reproduction-cost appraisal. Growth credit requires a reviewed reproduction cost below operating earnings power and sustained incremental returns above the cost of capital.
 
-## Step 1: intrinsic value (Greenwald)
+The exact trigger uses the lower of the certainty-tier cap, the Filter 5 risk cap and the global cap. It cannot exceed 66% of intrinsic value. The report shows the discounted value and cushion after a 25% value shock. The owner can require the same safety margin on the stressed value.
 
-- **NCAV** = current assets − total liabilities, per share (floor; `net_net` when price ≤ NCAV).
-- **Earnings power value**: for each of the last 7–10 years, take OCF + interest × (1 − tax) − maintenance capex, where maintenance capex = min(capex, D&A). Restate each year to current dollars with CPI, average them, divide by the cost of capital (`valuation.operating_discount_rate`), then subtract net claims once. FCF below 80% of net income raises a review question asking what explains the gap.
-- **Growth value** only if EPV > invested capital (equity + net claims, the reproduction-cost proxy) and ROIC > cost of capital: V = NOPAT × (1 − g/ROIC) ÷ (r − g). Here NOPAT = EPV × r, and g is the real revenue CAGR (decimal bisection, no floats), floored at 0 and capped at 4%. The growth lens raises a blocking "Filter 6 must pass" item.
-- The **reproduction cost** itself is a judgment call and is always a review question for passes and watchlist names.
+## Steps 3–5 and timing
 
-## Step 2: margin of safety
+The lead FCF test is decisive. Normalized P/E uses 15× by default and permits up to 20× with verified strong Filters 1 and 2, the applicable yield tests and a verified nondefensive regime. The regime uses cited S&P 500 earnings yield and CAPE, plus the dated 10-year Treasury yield. The roster-derived figures are diagnostics.
 
-Trigger = 0.66 × value (`margin.provisional_cap`). The certainty tiers from the research workflow can tighten this later. The report shows whether price ≤ 0.75 × value (`margin.value_shock`), the "wrong by 25%" test. The market is **defensive** when CAPE > 30 or the index earnings yield < the 10-year Treasury. Defensive turns off the P/E quality exception.
+Compare normalized earnings yield to current IG, EV/EBIT to other issuers and to dated historical observations, payout to a three-year cash record, and the price premium to tangible equity. P/E × P/B is a secondary check with documented exceptions. Unresolved anchors require owner disposition. Under strict bond policy, a failed comparison rejects the candidate and a missing comparison holds it for evidence.
 
-## Step 3: anchors
+A pass needs an owner-cited cause for the mispricing, a plausible way for the discount to close, and risk-adjusted comparisons with available alternatives. Peer comparisons exclude the candidate's issuer and include otherwise price-qualified securities waiting on timing. A weak 12-month return holds the entry. An earlier weak result requires stabilization evidence alongside an eligible current price. Live timing uses comparable dated split-adjusted endpoints checked against the current quote basis.
 
-| Anchor | Rule | Effect |
-| --- | --- | --- |
-| Normalized FCF yield | ≥ max(6%, IG + 1.5) | blocks (pre-check) |
-| Earnings yield vs IG | normalized earnings yield − IG ≥ `valuation.required_ig_spread` | caveat (owner choice); set `earnings_yield_anchor_blocks = true` to make it `anchor_failed` |
-| Normalized P/E | ≤ 15. Above it: a caveat; from 15–20 with FCF yield ≥ 5% in a non-defensive market, also a non-blocking question (are F1 and F2 strong?) | caveat and question |
-| EV/EBIT | current vs median of the company's own fiscal-year-end values (raw month-end close × that year's shares) and vs the industry median | reported |
-| Net payout yield | > 0 | reported |
-| P/E × P/B | ≤ 22.5; not applied when buybacks ≥ 3% of market cap or goodwill + intangibles ≥ 40% of assets | reported |
-| Asset coverage | price / tangible book beside return on tangible equity | reported |
-
-## Steps 4–5 and timing
-
-- **Mispricing:** the code supplies signals (depressed earnings: latest < 70% of the cycle average; complexity). The explanation is a blocking review question for every pass.
-- **Alternatives:** FCF yield spread over IG, the T-bill, and the median passing company. With no passes, the report states the cash alternative.
-- **Entry timing:** a pass in the weakest fifth of 12-month split-adjusted returns becomes `watch_trend`. Recheck it monthly. The trend counts only when the monthly history is complete and its last bar is in the price date's month.
-
-## Missing data
-
-Missing never counts as passing:
-- No IG yield means the FCF hurdle cannot be applied, so the company is `data_incomplete`. The tool does not fall back to the bare 6%.
-- A value-trap gate that cannot be computed makes the company `data_incomplete`, naming the gate.
-- Untagged acquisition spending is unknown, not zero, so top-fifth asset growth, or dilution above the limit, with unknown acquisitions goes to review.
-- Missing-gate checks run before the cheapness cut, so an uncomputable gate is `data_incomplete` at any price.
-- A fiscal year without a CPI reading makes the company `data_incomplete` (real cycle averages are impossible without it).
-- Unreported interest expense or short-term investments are used as zero, with a named caveat on the company.
-
-## Statuses, best first
-
-`pass` → `watch_trend` → `watch_price` → `review_required` → `anchor_failed` → `value_trap` → `screened_out` → `data_incomplete`. A lower price, all else equal, never gives a worse status (tested in both defensive and normal markets). Blocking gate questions are raised only for companies still in contention after the earnings-power and anchor checks.
-
-## Calls made in code (change in policy if you disagree)
-
-- Cash-based operating profitability uses OCF + interest expense as the cash proxy (OCF is after interest under US GAAP).
-- Untagged dividend, buyback or issuance lines count as zero in net payout yield, with a caveat, when the cash-flow statement exists.
-- Invested capital stands in for reproduction cost in the growth test; the real reproduction cost is left to the owner.
-- Fewer than 30 rankable companies means no universe ranks, so results are `data_incomplete`, never a pass.
-- An unknown market stance (missing CAPE or yields) counts as defensive, so no P/E quality exception is granted.
-- Reproduction-cost and share-basis questions are raised only for passes, blocked results and watchlist names within the research band (price ≤ 1.25 × trigger, `margin.research_band`), to keep the weekly AI pass small.
+A weekly result is a Filter 4 result. The seven-filter workflow requires its own complete research and reconciliation before the owner can accept a security.

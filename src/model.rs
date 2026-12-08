@@ -40,6 +40,7 @@ pub enum Dataset {
     AnnualReport,
     AnnualReportAmendment,
     Proxy,
+    QuarterlyReport,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -99,6 +100,48 @@ pub struct SecAnnualRecord {
     /// prior-year value may be retrospectively restated in this filing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub same_accession_share_periods: Vec<SecSharePeriod>,
+    /// Latest coherent filing-date balance and independently dated share cover.
+    /// Both refer to the same issuer Company Facts payload as this annual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_balance: Option<SecCurrentBalance>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecCurrentBalance {
+    pub period_end: String,
+    pub currency: String,
+    pub filing_date: String,
+    pub accession: String,
+    pub form: String,
+    pub fields: BTreeMap<String, SecFactValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares_as_of: Option<String>,
+    /// Exact-accession issuer cover counts, preserving separate legal classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cover_classes: Vec<SecClassShares>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cover_classes_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_economic_claim: Option<SecClassEconomicParity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecClassShares {
+    pub member: String,
+    pub shares: Decimal,
+    pub shares_as_of: String,
+    pub precision: Option<String>,
+    pub is_common: bool,
+    pub ticker: Option<String>,
+    pub title: Option<String>,
+    pub locations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SecClassEconomicParity {
+    pub members: Vec<String>,
+    pub statement: String,
+    pub location: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -156,7 +199,7 @@ impl SecAnnualRecord {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PayloadRef {
     pub hash: String,
     pub source: String,
@@ -340,11 +383,20 @@ pub struct Security {
 }
 
 /// One monthly bar close. `month` is `YYYY-MM`; the close is the last close of
-/// that month (or of the partial month through the snapshot date).
+/// that month according to the provider. Historical snapshots can contain
+/// an unverified partial month, which should not be used as a dated close.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct MonthlyClose {
     pub month: String,
     pub close: Decimal,
+}
+
+/// Provider-published SIP daily close adjusted for splits only.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DailyPriceAnchor {
+    pub date: String,
+    pub split_adjusted_close: Decimal,
+    pub payload_hash: String,
 }
 
 /// Raw and split-adjusted monthly closes from one provider, with the hashes of
@@ -357,6 +409,8 @@ pub struct PriceHistory {
     pub complete: bool,
     pub raw_monthly: Vec<MonthlyClose>,
     pub split_adjusted_monthly: Vec<MonthlyClose>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daily_endpoints: Vec<DailyPriceAnchor>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

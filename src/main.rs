@@ -11,13 +11,16 @@ use std::{
     process::ExitCode,
 };
 
+mod f4_publication;
 mod supplement;
 mod workflow;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use f4_publication::{ANSWERS_FILE, F4_FILE, PREVIOUS_FILE, Publication, REPORT_FILE, REVIEW_FILE};
 use screener::{
     ENGINE_VERSION,
     error::{Error, Result},
+    filter4::{F4Context, F4Run, OwnerInputs},
     market_evidence_store::{
         MarketEvidenceStore, ProviderState, RawEvidence, RosterDefinition, RosterMemberInput,
         RosterRowState,
@@ -73,6 +76,21 @@ enum Command {
         snapshot: String,
         #[arg(long)]
         captured_at: String,
+    },
+    /// Capture current-quarter SEC filings for a frozen roster without refreshing prices.
+    RefreshSecQuarters {
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Capture selected older SEC annual filings without refreshing the roster or prices.
+    RefreshSecHistory {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long, required = true, value_delimiter = ',')]
+        ticker: Vec<String>,
+        /// Number of distinct recent fiscal periods to inspect per issuer.
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=5))]
+        periods: u8,
     },
     /// Capture exact-date closes and dated split evidence from the configured providers.
     /// The receipt is separate from screen snapshots and never feeds a run automatically.
@@ -175,11 +193,14 @@ enum Command {
         /// Last week's f4.json, for the "changes since" section.
         #[arg(long)]
         previous: Option<PathBuf>,
-        /// Shiller CAPE you looked up; otherwise CAPE is computed from the screened companies.
+        /// Unverified Shiller CAPE input for the diagnostic report.
         #[arg(long)]
         cape: Option<String>,
         #[arg(long, requires = "cape")]
         cape_source: Option<String>,
+        /// Dated owner evidence bound to this snapshot and policy hash.
+        #[arg(long)]
+        context: Option<PathBuf>,
     },
     /// Attach the AI's review answers (review-answers.json) to a weekly report.
     /// Answers are notes only; statuses never change.
@@ -229,6 +250,9 @@ enum Command {
         /// JSON object of owner responses to run-level framework IDs.
         #[arg(long)]
         cycle_answers: Option<PathBuf>,
+        /// Owner evidence for the revised Filter 4, bound to this snapshot and policy.
+        #[arg(long)]
+        f4_context: Option<PathBuf>,
     },
     /// Print the next issuers needing research, ordered by distance to trigger.
     Queue {
@@ -458,19 +482,29 @@ fn execute(cli: Cli) -> Result<()> {
             previous,
             cape,
             cape_source,
+            context,
         } => {
             let owner = owner_inputs(cape.as_deref(), cape_source)?;
             let previous = match previous {
                 Some(path) => Some(read_f4(&path)?),
                 None => None,
             };
+            let context = context
+                .as_deref()
+                .map(|path| -> Result<F4Context> {
+                    Ok(serde_json::from_slice(&read_bounded(path)?)?)
+                })
+                .transpose()?;
             run_filter4(
                 &cli.store,
                 &snapshot,
                 &policy,
                 &output_dir,
-                previous.as_ref(),
-                &owner,
+                F4Evidence {
+                    previous: previous.as_ref(),
+                    owner: &owner,
+                    context: context.as_ref(),
+                },
             )
         }
         Command::F4Answers { dir, answers } => attach_answers(&dir, &answers),
@@ -508,23 +542,34 @@ fn execute(cli: Cli) -> Result<()> {
                     SecTextMode::Fetch
                 },
             };
+            policy::load(&policy)?.0.validate_filter4()?;
             let snapshot = refresh(&cli.store, &policy, &options, &[], None, true)?;
             let weekly_root = cli.store.join("weekly");
-            let previous = previous_week(&weekly_root, &as_of)?;
             let output_dir = weekly_root.join(&as_of);
             run_filter4(
                 &cli.store,
                 &snapshot,
                 &policy,
                 &output_dir,
-                previous.as_ref(),
-                &owner,
+                F4Evidence {
+                    previous: None,
+                    owner: &owner,
+                    context: None,
+                },
             )
         }
         Command::DeriveSec {
             snapshot,
             captured_at,
         } => derive_sec_snapshot(&cli.store, &snapshot, &captured_at),
+        Command::RefreshSecQuarters { snapshot } => {
+            refresh_sec_filings(&cli.store, &snapshot, None)
+        }
+        Command::RefreshSecHistory {
+            snapshot,
+            ticker,
+            periods,
+        } => refresh_sec_filings(&cli.store, &snapshot, Some((&ticker, usize::from(periods)))),
         Command::MarketEvidence {
             symbol,
             roster_csv,
@@ -1093,15 +1138,44 @@ fn clear_market_cooldown(root: &Path, selected: MarketProviderArg) -> Result<()>
     ))
 }
 
+fn refresh_sec_filings(
+    root: &Path,
+    parent_id: &str,
+    history: Option<(&[String], usize)>,
+) -> Result<()> {
+    let mut store = Store::open(root)?;
+    let mut snapshot = store.verify_manifest(parent_id)?;
+    if snapshot.mode != model::SnapshotMode::Live
+        || snapshot.financial_basis != Some(model::FinancialBasis::SecCompanyFacts)
+    {
+        return Err(Error::Invalid(
+            "filing supplement requires a live SEC snapshot".into(),
+        ));
+    }
+    let bytes = store.payload_bytes(&snapshot.policy_hash)?;
+    let policy_text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Integrity("captured policy is not UTF-8".into()))?;
+    let policy: policy::Policy = toml::from_str(policy_text)?;
+    policy.validate_filter4()?;
+    let start = snapshot.payloads.len();
+    snapshot.captured_at = acquisition_time(None)?;
+    let mut stage = store.begin_stage()?;
+    if let Some((tickers, periods)) = history {
+        sources::capture_sec_history(&mut snapshot, &policy, &mut stage, tickers, periods)?;
+    } else {
+        sources::capture_sec_quarters(&mut snapshot, &policy, &mut stage)?;
+    }
+    let added = snapshot.payloads.len().saturating_sub(start);
+    let id = store.publish_sec_filing_supplement(parent_id, snapshot, &stage)?;
+    emit(&format!(
+        "SEC filing supplement {id} | parent {parent_id} | new filing receipts {added}\n"
+    ))
+}
+
 fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Result<()> {
     model::validate_timestamp(captured_at)?;
     let mut store = Store::open(root)?;
     let mut snapshot = store.verify_manifest(parent_id)?;
-    if snapshot.financial_basis.is_some() {
-        return Err(Error::Invalid(
-            "source snapshot already declares a financial basis".into(),
-        ));
-    }
     let parent_time = parse_rfc3339(&snapshot.captured_at)?;
     let derived_time = parse_rfc3339(captured_at)?;
     let latest_input_time = snapshot
@@ -1119,7 +1193,50 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
     snapshot.financial_basis = Some(model::FinancialBasis::SecCompanyFacts);
     snapshot.producer_version = ENGINE_VERSION.into();
     snapshot.captured_at = captured_at.into();
-    let payloads = snapshot.payloads.clone();
+    let successful = snapshot
+        .attempts
+        .iter()
+        .filter_map(|attempt| {
+            (attempt.state == AttemptState::Success).then_some((
+                attempt.subject.as_deref()?,
+                &attempt.dataset,
+                attempt.source.as_str(),
+                attempt.payload_hash.as_deref()?,
+            ))
+        })
+        .collect::<BTreeSet<_>>();
+    let mut payloads = BTreeMap::<_, Vec<_>>::new();
+    for payload in &snapshot.payloads {
+        if let Some(subject) = payload.subject.as_deref()
+            && matches!(
+                payload.dataset,
+                Dataset::SecSubmissions
+                    | Dataset::SecCompanyFacts
+                    | Dataset::AnnualReport
+                    | Dataset::AnnualReportAmendment
+                    | Dataset::QuarterlyReport
+            )
+        {
+            payloads.entry(subject).or_default().push(payload);
+        }
+    }
+    let predecessor_subject = format!("cik:{}", sources::XOM_PREDECESSOR_CIK);
+    let predecessor = payloads
+        .get(predecessor_subject.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    let predecessor_receipt = |dataset: Dataset| {
+        let mut matches = predecessor.iter().copied().filter(|reference| {
+            reference.dataset == dataset
+                && successful.contains(&(
+                    predecessor_subject.as_str(),
+                    &reference.dataset,
+                    reference.source.as_str(),
+                    reference.hash.as_str(),
+                ))
+        });
+        let receipt = matches.next()?;
+        matches.next().is_none().then_some(receipt)
+    };
     let mut mapping_gaps = Vec::new();
     for issuer in &mut snapshot.issuers {
         issuer.sec_annuals.clear();
@@ -1141,12 +1258,12 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             });
             continue;
         };
-        let candidates: Vec<_> = payloads
+        let issuer_payloads = payloads
+            .get(issuer.id.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        let candidates: Vec<_> = issuer_payloads
             .iter()
-            .filter(|payload| {
-                payload.dataset == Dataset::SecCompanyFacts
-                    && payload.subject.as_deref() == Some(issuer.id.as_str())
-            })
+            .filter(|payload| payload.dataset == Dataset::SecCompanyFacts)
             .collect();
         if candidates.len() != 1 {
             mapping_gaps.push(Gap {
@@ -1163,46 +1280,99 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
         let reference = candidates
             .first()
             .ok_or_else(|| Error::Integrity("Company Facts candidate disappeared".into()))?;
-        let bytes = store.payload_bytes(&reference.hash)?;
-        let payload = RawPayload::new(
-            &reference.source,
-            Dataset::SecCompanyFacts,
-            reference.subject.clone(),
-            &reference.retrieved_at,
-            bytes,
-        )?;
-        if payload.reference.hash != reference.hash {
-            return Err(Error::Integrity(
-                "re-read Company Facts payload changed hash".into(),
-            ));
-        }
-        let mapped =
-            match sources::map_companyfacts_annual(&payload, cik, &issuer.filings, &snapshot.as_of)
+        let payload = archived_payload(&store, reference)?;
+        for submissions in issuer_payloads
+            .iter()
+            .filter(|reference| reference.dataset == Dataset::SecSubmissions)
+        {
+            // Historical submissions pages share this dataset. The primary
+            // issuer response is the one that contains the recent 10-Q list.
+            if submissions.source.ends_with(&format!("CIK{cik}.json"))
+                && successful.contains(&(
+                    issuer.id.as_str(),
+                    &submissions.dataset,
+                    submissions.source.as_str(),
+                    submissions.hash.as_str(),
+                ))
             {
-                Ok(mapped) => mapped,
-                Err(Error::Integrity(reason)) => return Err(Error::Integrity(reason)),
-                Err(
-                    error @ (Error::Limit(_)
-                    | Error::Invalid(_)
-                    | Error::Source(_)
-                    | Error::Json(_)),
-                ) => {
-                    let detail = error
-                        .to_string()
-                        .chars()
-                        .filter(|character| !character.is_control())
-                        .take(500)
-                        .collect::<String>();
-                    mapping_gaps.push(Gap {
-                        subject: Some(issuer.id.clone()),
-                        dataset: Dataset::SecCompanyFacts,
-                        code: "sec_companyfacts_mapping_rejected".into(),
-                        detail,
-                    });
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+                issuer
+                    .filings
+                    .extend(sources::companyfacts_quarterly_filings(
+                        &archived_payload(&store, submissions)?,
+                        cik,
+                        &snapshot.as_of,
+                    )?);
+            }
+        }
+        issuer.filings.sort();
+        issuer.filings.dedup();
+        let documents = issuer_payloads.iter().filter(|reference| {
+            matches!(
+                reference.dataset,
+                Dataset::AnnualReport | Dataset::AnnualReportAmendment | Dataset::QuarterlyReport
+            ) && successful.contains(&(
+                issuer.id.as_str(),
+                &reference.dataset,
+                reference.source.as_str(),
+                reference.hash.as_str(),
+            ))
+        });
+        let documents = documents
+            .map(|reference| archived_payload(&store, reference))
+            .collect::<Result<Vec<_>>>()?;
+        let predecessor_mapping = if cik == sources::XOM_SUCCESSOR_CIK
+            && let Some(facts) = predecessor_receipt(Dataset::SecCompanyFacts)
+            && let Some(submissions) = predecessor_receipt(Dataset::SecSubmissions)
+        {
+            sources::map_xom_successor_history(
+                issuer,
+                &sources::XomPredecessorEvidence {
+                    successor_company_facts: &payload,
+                    successor_documents: &documents,
+                    predecessor_company_facts: &archived_payload(&store, facts)?,
+                    predecessor_submissions: &archived_payload(&store, submissions)?,
+                    predecessor_documents: &[],
+                },
+                &snapshot.as_of,
+            )?
+        } else {
+            None
+        };
+        let mapped = match predecessor_mapping.map_or_else(
+            || {
+                sources::map_companyfacts_annual_with_documents(
+                    &payload,
+                    issuer.cik.as_deref().ok_or_else(|| {
+                        Error::Integrity("SEC issuer CIK changed during derivation".into())
+                    })?,
+                    &issuer.filings,
+                    &documents,
+                    &snapshot.as_of,
+                )
+            },
+            Ok,
+        ) {
+            Ok(mapped) => mapped,
+            Err(Error::Integrity(reason)) => return Err(Error::Integrity(reason)),
+            Err(
+                error @ (Error::Limit(_) | Error::Invalid(_) | Error::Source(_) | Error::Json(_)),
+            ) => {
+                let detail = error
+                    .to_string()
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(500)
+                    .collect::<String>();
+                mapping_gaps.push(Gap {
+                    subject: Some(issuer.id.clone()),
+                    dataset: Dataset::SecCompanyFacts,
+                    code: "sec_companyfacts_mapping_rejected".into(),
+                    detail,
+                });
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         issuer.sec_annuals = mapped.sec_annuals;
         mapping_gaps.extend(mapped.gaps.into_iter().map(|gap| Gap {
             subject: Some(issuer.id.clone()),
@@ -1211,6 +1381,10 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             detail: format!("{} {}: {}", gap.period_end, gap.field, gap.reason),
         }));
     }
+    snapshot.gaps.retain(|gap| {
+        gap.dataset != Dataset::SecCompanyFacts
+            || !gap.code.starts_with("sec_companyfacts_") && !gap.code.starts_with("sec_fact_")
+    });
     snapshot.gaps.extend(mapping_gaps);
     snapshot.gaps.sort();
     snapshot.gaps.dedup();
@@ -1222,6 +1396,22 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
     emit(&format!(
         "SEC-derived snapshot {id} | parent {parent_id} | SEC per-security period/field rows {indexed} | security rows {observations} | split events {splits} | indexed gaps {gaps}\n"
     ))
+}
+
+fn archived_payload(store: &Store, reference: &model::PayloadRef) -> Result<RawPayload> {
+    let raw = RawPayload::new(
+        &reference.source,
+        reference.dataset.clone(),
+        reference.subject.clone(),
+        &reference.retrieved_at,
+        store.payload_bytes(&reference.hash)?,
+    )?;
+    if &raw.reference != reference {
+        return Err(Error::Integrity(
+            "archived SEC payload differs from its receipt".into(),
+        ));
+    }
+    Ok(raw)
 }
 
 fn parse_rfc3339(value: &str) -> Result<time::OffsetDateTime> {
@@ -1397,19 +1587,9 @@ fn refresh(
     }
 }
 
-const F4_FILE: &str = "f4.json";
-const REVIEW_FILE: &str = "review-items.json";
-const REPORT_FILE: &str = "report.md";
-const ANSWERS_FILE: &str = "review-answers.json";
-/// Copy of the f4.json this run was compared with, so re-rendering the report
-/// with answers shows the same "changes since" section.
-const PREVIOUS_FILE: &str = "previous-f4.json";
 const MAX_F4_BYTES: u64 = 64 * 1024 * 1024;
 
-fn owner_inputs(
-    cape: Option<&str>,
-    source: Option<String>,
-) -> Result<screener::filter4::OwnerInputs> {
+fn owner_inputs(cape: Option<&str>, source: Option<String>) -> Result<OwnerInputs> {
     let cape = match cape {
         Some(text) => {
             let value = rust_decimal::Decimal::from_str_exact(text.trim())
@@ -1421,7 +1601,7 @@ fn owner_inputs(
         }
         None => None,
     };
-    Ok(screener::filter4::OwnerInputs {
+    Ok(OwnerInputs {
         cape,
         cape_source: source,
     })
@@ -1438,47 +1618,73 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_f4(path: &Path) -> Result<screener::filter4::F4Run> {
+fn read_f4(path: &Path) -> Result<F4Run> {
     Ok(serde_json::from_slice(&read_bounded(path)?)?)
 }
 
-/// The most recent earlier weekly directory (named YYYY-MM-DD) with an f4.json.
-fn previous_week(weekly_root: &Path, as_of: &str) -> Result<Option<screener::filter4::F4Run>> {
-    let Ok(entries) = std::fs::read_dir(weekly_root) else {
-        return Ok(None);
-    };
-    let mut best: Option<String> = None;
-    for entry in entries.flatten().take(10_000) {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if model::validate_date(&name).is_ok()
-            && name.as_str() < as_of
-            && entry.path().join(F4_FILE).is_file()
-            && best
-                .as_deref()
-                .is_none_or(|current| current < name.as_str())
-        {
-            best = Some(name);
-        }
-    }
-    match best {
-        Some(name) => Ok(Some(read_f4(&weekly_root.join(name).join(F4_FILE))?)),
-        None => Ok(None),
+fn read_optional_f4_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match read_bounded(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temporary = path.with_extension("tmp");
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+/// The most recent earlier weekly directory (named YYYY-MM-DD) with an f4.json.
+fn previous_week(weekly_root: &Path, as_of: &str, policy_hash: &str) -> Result<Option<F4Run>> {
+    let entries = match std::fs::read_dir(weekly_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut dates = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index >= 10_000 {
+            return Err(Error::Limit("weekly report directory count".into()));
+        }
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if model::validate_date(&name).is_ok() && name.as_str() < as_of {
+            dates.push(name);
+        }
     }
-    std::fs::rename(&temporary, path)?;
-    Ok(())
+    dates.sort_unstable();
+    for date in dates.into_iter().rev() {
+        let path = weekly_root.join(&date).join(F4_FILE);
+        match read_f4(&path) {
+            Ok(previous) if comparable_filter4(&previous, as_of, policy_hash) => {
+                if previous.as_of != date {
+                    return Err(Error::Integrity(
+                        "prior Filter 4 date differs from its weekly directory".into(),
+                    ));
+                }
+                return Ok(Some(previous));
+            }
+            Ok(_) => {}
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn report_json(value: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+struct F4Evidence<'a> {
+    previous: Option<&'a F4Run>,
+    owner: &'a OwnerInputs,
+    context: Option<&'a F4Context>,
+}
+
+fn comparable_filter4(previous: &F4Run, as_of: &str, policy_hash: &str) -> bool {
+    previous.as_of.as_str() < as_of
+        && previous.policy_hash == policy_hash
+        && previous.schema_version == screener::filter4::F4_SCHEMA_VERSION
+        && previous.engine_version == ENGINE_VERSION
 }
 
 fn run_filter4(
@@ -1486,39 +1692,83 @@ fn run_filter4(
     snapshot_id: &str,
     policy_path: &Path,
     output_dir: &Path,
-    previous: Option<&screener::filter4::F4Run>,
-    owner: &screener::filter4::OwnerInputs,
+    evidence: F4Evidence<'_>,
 ) -> Result<()> {
     let (policy, policy_bytes) = policy::load(policy_path)?;
-    let snapshot = Store::open_read_only(root)?.verify(snapshot_id)?;
-    let run = screener::filter4::evaluate(
+    let store = Store::open_read_only(root)?;
+    let snapshot = store.verify(snapshot_id)?;
+    let policy_hash = model::sha256(&policy_bytes);
+    let automatic = previous_week(&root.join("weekly"), &snapshot.as_of, &policy_hash)?;
+    let previous = automatic
+        .as_ref()
+        .into_iter()
+        .chain(evidence.previous)
+        .filter(|previous| comparable_filter4(previous, &snapshot.as_of, &policy_hash))
+        .fold(None, |latest: Option<&F4Run>, candidate| {
+            if latest.is_none_or(|old| candidate.as_of > old.as_of) {
+                Some(candidate)
+            } else {
+                latest
+            }
+        });
+    if let Some(previous) = previous {
+        let captured = store.verify_manifest(&previous.snapshot_id)?;
+        if captured.as_of != previous.as_of {
+            return Err(Error::Integrity(
+                "prior Filter 4 report date differs from its archived snapshot".into(),
+            ));
+        }
+    }
+    let run = screener::filter4::evaluate_weekly(
         &snapshot,
         snapshot_id,
         &policy,
-        &model::sha256(&policy_bytes),
-        owner,
+        &policy_hash,
+        evidence.owner,
+        evidence.context,
+        previous,
     )?;
-    let mut f4_bytes = serde_json::to_vec_pretty(&run)?;
-    f4_bytes.push(b'\n');
-    let mut review_bytes = serde_json::to_vec_pretty(&run.review_items)?;
-    review_bytes.push(b'\n');
-    let report = screener::weekly::render(&run, previous, None)?;
-    std::fs::create_dir_all(output_dir)?;
-    // Answers are bound to one f4.json; a new run makes them stale.
-    for stale in [ANSWERS_FILE, PREVIOUS_FILE] {
-        let path = output_dir.join(stale);
-        if path.is_file() {
-            std::fs::remove_file(&path)?;
+    let f4_bytes = report_json(&run)?;
+    let review_bytes = report_json(&run.review_items)?;
+    let previous_bytes = previous.map(report_json).transpose()?;
+    let publication = Publication::lock(output_dir)?;
+    let visible = publication.visible();
+    let selected = read_optional_f4_file(&visible.join(F4_FILE))?;
+    let mut answers = None;
+    let mut saved_answers = None;
+    if let Some(selected) = selected {
+        let selected_run: F4Run = serde_json::from_slice(&selected)?;
+        if selected_run.as_of == run.as_of && selected_run.snapshot_id != run.snapshot_id {
+            let earlier = store.verify_manifest(&selected_run.snapshot_id)?;
+            if parse_rfc3339(&earlier.captured_at)? > parse_rfc3339(&snapshot.captured_at)? {
+                return Err(Error::Invalid(
+                    "choose a separate report directory to replay an older capture for the same date"
+                        .into(),
+                ));
+            }
+        }
+        if selected == f4_bytes {
+            saved_answers = read_optional_f4_file(&visible.join(ANSWERS_FILE))?;
+            if let Some(bytes) = saved_answers.as_deref() {
+                let attached = serde_json::from_slice(bytes)?;
+                screener::weekly::validate_answers(&run, &model::sha256(&f4_bytes), &attached)?;
+                answers = Some(attached);
+            }
         }
     }
-    if let Some(previous) = previous {
-        let mut previous_bytes = serde_json::to_vec_pretty(previous)?;
-        previous_bytes.push(b'\n');
-        write_file(&output_dir.join(PREVIOUS_FILE), &previous_bytes)?;
+    let report = screener::weekly::render(&run, previous, answers.as_ref())?;
+    let mut bundle: Vec<(&str, &[u8])> = vec![
+        (F4_FILE, &f4_bytes),
+        (REVIEW_FILE, &review_bytes),
+        (REPORT_FILE, report.as_bytes()),
+    ];
+    if let Some(bytes) = previous_bytes.as_deref() {
+        bundle.push((PREVIOUS_FILE, bytes));
     }
-    write_file(&output_dir.join(F4_FILE), &f4_bytes)?;
-    write_file(&output_dir.join(REVIEW_FILE), &review_bytes)?;
-    write_file(&output_dir.join(REPORT_FILE), report.as_bytes())?;
+    if let Some(bytes) = saved_answers.as_deref() {
+        bundle.push((ANSWERS_FILE, bytes));
+    }
+    publication.publish(&bundle)?;
     let mut summary = format!(
         "Filter 4 run for {} written to {}\nf4.json SHA-256: {}\n",
         run.as_of,
@@ -1541,24 +1791,31 @@ fn run_filter4(
 }
 
 fn attach_answers(dir: &Path, answers_path: &Path) -> Result<()> {
-    let f4_bytes = read_bounded(&dir.join(F4_FILE))?;
-    let run: screener::filter4::F4Run = serde_json::from_slice(&f4_bytes)?;
     let answers: screener::weekly::ReviewAnswers =
         serde_json::from_slice(&read_bounded(answers_path)?)?;
+    let publication = Publication::lock(dir)?;
+    let visible = publication.visible();
+    let f4_bytes = read_bounded(&visible.join(F4_FILE))?;
+    let run: F4Run = serde_json::from_slice(&f4_bytes)?;
     screener::weekly::validate_answers(&run, &model::sha256(&f4_bytes), &answers)?;
-    let dir = std::fs::canonicalize(dir)?;
-    let dir = dir.as_path();
-    let previous_path = dir.join(PREVIOUS_FILE);
-    let previous = if previous_path.is_file() {
-        Some(read_f4(&previous_path)?)
-    } else {
-        None
-    };
+    let previous_bytes = read_optional_f4_file(&visible.join(PREVIOUS_FILE))?;
+    let previous = previous_bytes
+        .as_deref()
+        .map(serde_json::from_slice::<F4Run>)
+        .transpose()?;
     let report = screener::weekly::render(&run, previous.as_ref(), Some(&answers))?;
-    let mut answer_bytes = serde_json::to_vec_pretty(&answers)?;
-    answer_bytes.push(b'\n');
-    write_file(&dir.join(ANSWERS_FILE), &answer_bytes)?;
-    write_file(&dir.join(REPORT_FILE), report.as_bytes())?;
+    let answer_bytes = report_json(&answers)?;
+    let review_bytes = report_json(&run.review_items)?;
+    let mut bundle: Vec<(&str, &[u8])> = vec![
+        (F4_FILE, &f4_bytes),
+        (REVIEW_FILE, &review_bytes),
+        (REPORT_FILE, report.as_bytes()),
+        (ANSWERS_FILE, &answer_bytes),
+    ];
+    if let Some(bytes) = previous_bytes.as_deref() {
+        bundle.push((PREVIOUS_FILE, bytes));
+    }
+    publication.publish(&bundle)?;
     emit(&format!(
         "Attached {} answers; report updated at {}\n",
         answers.answers.len(),

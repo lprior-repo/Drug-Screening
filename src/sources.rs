@@ -7,14 +7,17 @@ mod companyfacts;
 mod enrich;
 mod entities;
 mod eodhd;
+mod filing_cache;
 mod fmp;
 mod fred;
 pub mod free;
 mod market_capture;
 mod market_evidence;
+mod parallel;
 mod parse;
 mod price_history;
 mod reconcile;
+mod request_pacing;
 mod sec;
 mod share_basis;
 mod sponsor;
@@ -57,13 +60,194 @@ pub fn market_capture_not_requested(
 
 pub use companyfacts::{
     CompanyFactsAnnualMappings, CompanyFactsMappingGap, map_companyfacts_annual,
+    map_companyfacts_annual_with_documents,
+};
+pub use companyfacts::{
+    XOM_PREDECESSOR_CIK, XOM_SUCCESSION_DATE, XOM_SUCCESSOR_CIK, XOM_SUCCESSOR_QUARTER_PATH,
+    XomPredecessorEvidence, map_xom_successor_history,
 };
 pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
     reconcile_companyfacts_for_accession, reconcile_companyfacts_legacy,
 };
-pub use sec::proxy_filing_for_source;
+pub use sec::{companyfacts_quarterly_filings, proxy_filing_for_source};
+
+/// Append the latest applicable quarterly filing body for each captured issuer.
+/// The existing roster, facts, quote date and policy stay frozen.
+pub fn capture_sec_quarters(
+    snapshot: &mut Snapshot,
+    policy: &Policy,
+    stage: &mut StagingStore,
+) -> Result<()> {
+    let requests = snapshot
+        .issuers
+        .iter()
+        .map(|issuer| enrich::current_quarter_request(issuer, &snapshot.as_of))
+        .collect::<Result<Vec<_>>>()?;
+    capture_sec_documents(snapshot, policy, stage, requests.into_iter().flatten())
+}
+
+/// Capture selected original annual filings and the latest known amendment per period.
+pub fn capture_sec_history(
+    snapshot: &mut Snapshot,
+    policy: &Policy,
+    stage: &mut StagingStore,
+    tickers: &[String],
+    periods: usize,
+) -> Result<()> {
+    let mut issuer_ids = std::collections::BTreeSet::new();
+    if !(1..=5).contains(&periods) || tickers.is_empty() || tickers.len() > 200 {
+        return Err(Error::Invalid(
+            "annual evidence requires 1–200 tickers and 1–5 fiscal periods".into(),
+        ));
+    }
+    for ticker in tickers {
+        let ticker = ticker.trim().to_ascii_uppercase();
+        let security = snapshot
+            .securities
+            .iter()
+            .find(|item| item.ticker == ticker)
+            .ok_or_else(|| Error::NotFound(format!("ticker {ticker} in the frozen snapshot")))?;
+        issuer_ids.insert(security.issuer_id.as_str());
+    }
+    let requests = snapshot
+        .issuers
+        .iter()
+        .filter(|issuer| issuer_ids.contains(issuer.id.as_str()))
+        .map(|issuer| enrich::annual_history_requests(issuer, &snapshot.as_of, periods))
+        .collect::<Result<Vec<_>>>()?;
+    let xom_history = tickers
+        .iter()
+        .any(|ticker| ticker.trim().eq_ignore_ascii_case("XOM"))
+        && has_xom_successor_quarter(snapshot);
+    let predecessor_requests = xom_history
+        .then(|| {
+            [
+                (Dataset::SecCompanyFacts, "api/xbrl/companyfacts"),
+                (Dataset::SecSubmissions, "submissions"),
+            ]
+            .map(|(dataset, path)| Request {
+                dataset,
+                subject: Some(format!("cik:{XOM_PREDECESSOR_CIK}")),
+                service: Service::Sec,
+                endpoint: format!("{path}/CIK{XOM_PREDECESSOR_CIK}.json"),
+                query: Vec::new(),
+            })
+        })
+        .into_iter()
+        .flatten();
+    capture_sec_documents(
+        snapshot,
+        policy,
+        stage,
+        requests.into_iter().flatten().chain(predecessor_requests),
+    )
+}
+
+pub(crate) fn has_xom_successor_quarter(snapshot: &Snapshot) -> bool {
+    let successor = format!("cik:{XOM_SUCCESSOR_CIK}");
+    snapshot.as_of.as_str() >= XOM_SUCCESSION_DATE
+        && snapshot
+            .securities
+            .iter()
+            .any(|security| security.ticker == "XOM" && security.issuer_id == successor)
+        && snapshot.issuers.iter().any(|issuer| {
+            issuer.id == successor
+                && issuer.cik.as_deref() == Some(XOM_SUCCESSOR_CIK)
+                && issuer.filings.iter().any(|filing| {
+                    filing.form == "10-Q"
+                        && filing.filing_date <= snapshot.as_of
+                        && format!(
+                            "sec/Archives/edgar/data/{}/{}/{}",
+                            XOM_SUCCESSOR_CIK.trim_start_matches('0'),
+                            filing.accession.replace('-', ""),
+                            filing.primary_document,
+                        ) == XOM_SUCCESSOR_QUARTER_PATH
+                })
+        })
+        && snapshot.payloads.iter().any(|receipt| {
+            receipt.subject.as_deref() == Some(successor.as_str())
+                && receipt.dataset == Dataset::QuarterlyReport
+                && receipt.source == XOM_SUCCESSOR_QUARTER_PATH
+                && snapshot.attempts.iter().any(|attempt| {
+                    attempt.state == AttemptState::Success
+                        && attempt.dataset == receipt.dataset
+                        && attempt.subject == receipt.subject
+                        && attempt.source == receipt.source
+                        && attempt.payload_hash.as_deref() == Some(receipt.hash.as_str())
+                })
+        })
+}
+
+fn capture_sec_documents(
+    snapshot: &mut Snapshot,
+    policy: &Policy,
+    stage: &mut StagingStore,
+    requests: impl Iterator<Item = Request> + Send,
+) -> Result<()> {
+    let existing = snapshot
+        .payloads
+        .iter()
+        .filter(|payload| {
+            payload.bytes != 0
+                && matches!(
+                    payload.dataset,
+                    Dataset::QuarterlyReport
+                        | Dataset::AnnualReport
+                        | Dataset::AnnualReportAmendment
+                        | Dataset::SecCompanyFacts
+                        | Dataset::SecSubmissions
+                )
+        })
+        .map(|payload| {
+            (
+                payload.subject.as_deref(),
+                payload.source.as_str(),
+                payload.hash.as_str(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let successful = snapshot
+        .attempts
+        .iter()
+        .filter_map(|attempt| {
+            let hash = attempt.payload_hash.as_deref()?;
+            let key = (attempt.subject.as_deref(), attempt.source.as_str(), hash);
+            (attempt.state == AttemptState::Success && existing.contains(&key))
+                .then_some((attempt.subject.as_deref(), attempt.source.as_str()))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut provider = Provider::live_free(policy);
+    provider.use_filing_cache(filing_cache::FilingCache::open(stage.archive_root())?);
+    let mut collector = Collector::new(policy.data.max_attempts, Some(stage));
+    parallel::collect(
+        &mut provider,
+        &mut collector,
+        8,
+        policy.data.max_attempts,
+        requests.filter(|request| {
+            !successful.contains(&(request.subject.as_deref(), request.source(false).as_str()))
+        }),
+        |request, provider, collector| collector.fetch(provider, &request).map(|_| ()),
+    )?;
+    for attempt in collector.attempts {
+        if !snapshot.attempts.contains(&attempt) {
+            snapshot.attempts.push(attempt);
+        }
+    }
+    for gap in collector.gaps {
+        if !snapshot.gaps.contains(&gap) {
+            snapshot.gaps.push(gap);
+        }
+    }
+    for reference in collector.references {
+        if !snapshot.payloads.contains(&reference) {
+            snapshot.payloads.push(reference);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecTextMode {

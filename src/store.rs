@@ -5,7 +5,7 @@
 //! can replace directories while this process is using them.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -146,6 +146,7 @@ pub struct Store {
 /// acquisition in memory. A staged payload is individually bounded and immutable.
 pub struct StagingStore {
     root: PathBuf,
+    archive: PathBuf,
     payloads: BTreeMap<String, Vec<PayloadRef>>,
     unique_bytes: u64,
 }
@@ -157,6 +158,10 @@ impl Drop for StagingStore {
 }
 
 impl StagingStore {
+    pub(crate) fn archive_root(&self) -> &Path {
+        &self.archive
+    }
+
     /// Writes a received payload to disk and returns its verified attribution.
     pub fn put_payload(&mut self, payload: &RawPayload) -> Result<PayloadRef> {
         validate_payload_ref(&payload.reference)?;
@@ -184,12 +189,7 @@ impl StagingStore {
             if next > MAX_STAGED_SNAPSHOT_BYTES {
                 return Err(Error::Limit("staged acquisition exceeds 64 GiB".into()));
             }
-            write_object(
-                &self.root.join("objects"),
-                &hash,
-                &payload.bytes,
-                &WriteCapability,
-            )?;
+            self.stage_object(&hash, &payload.bytes)?;
             self.unique_bytes = next;
         }
         let entries = self
@@ -200,6 +200,72 @@ impl StagingStore {
             entries.push(payload.reference.clone());
         }
         Ok(payload.reference.clone())
+    }
+
+    fn stage_object(&self, hash: &ContentHash, bytes: &[u8]) -> Result<()> {
+        let objects = self.root.join("objects");
+        let archived_objects = self.archive.join("payloads");
+        let archived = archived_objects.join(hash.as_str());
+        match fs::symlink_metadata(&archived) {
+            Ok(metadata) if metadata.is_file() => {
+                require_directory(&archived_objects)?;
+                let limit = u64::try_from(bytes.len())
+                    .map_err(|_| Error::Limit("staged payload length".into()))?;
+                if read_regular_file(&archived, limit)? != bytes {
+                    return Err(Error::Integrity(
+                        "archived payload disagrees with staging input".into(),
+                    ));
+                }
+                if metadata.permissions().readonly() {
+                    match fs::hard_link(&archived, objects.join(hash.as_str())) {
+                        Ok(()) => return sync_directory(&objects, &WriteCapability),
+                        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Ok(_) => {
+                return Err(Error::Integrity(
+                    "archived payload is not a regular file".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        write_object(&objects, hash, bytes, &WriteCapability)
+    }
+
+    /// Associates a parsed symbol with a batch whose bytes are already staged.
+    pub(crate) fn attribute_batch_subject(
+        &mut self,
+        batch: &PayloadRef,
+        subject: &PayloadRef,
+    ) -> Result<()> {
+        validate_payload_ref(subject)?;
+        let entries = self
+            .payloads
+            .get_mut(&batch.hash)
+            .filter(|entries| entries.contains(batch))
+            .ok_or_else(|| Error::Integrity("batch payload attribution is absent".into()))?;
+        if batch.subject.is_some()
+            || subject.subject.is_none()
+            || subject.hash != batch.hash
+            || subject.bytes != batch.bytes
+            || subject.source != batch.source
+            || subject.dataset != batch.dataset
+            || subject.retrieved_at != batch.retrieved_at
+        {
+            return Err(Error::Integrity(
+                "batch payload attribution mismatch".into(),
+            ));
+        }
+        if !entries.contains(subject) {
+            entries
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch payload attribution allocation".into()))?;
+            entries.push(subject.clone());
+        }
+        Ok(())
     }
 
     /// Reads one staged payload after checking its content hash and size.
@@ -502,6 +568,7 @@ impl Store {
         sync_directory(&staging, capability)?;
         Ok(StagingStore {
             root: stage_root,
+            archive: self.root.clone(),
             payloads: BTreeMap::new(),
             unique_bytes: 0,
         })
@@ -597,6 +664,68 @@ impl Store {
         Ok(id.0)
     }
 
+    /// Keeps all parent receipts and adds verified annual or quarterly primary documents.
+    pub fn publish_sec_filing_supplement(
+        &mut self,
+        parent_id: &str,
+        mut snapshot: Snapshot,
+        stage: &StagingStore,
+    ) -> Result<String> {
+        let capability = match &self.access {
+            Access::ReadWrite(capability) => capability,
+            Access::ReadOnly => return Err(Error::Invalid("store is read-only".into())),
+        };
+        let parent = self.verify_manifest(parent_id)?;
+        let original = parent.payloads.iter().collect::<BTreeSet<_>>();
+        let current = snapshot.payloads.iter().collect::<BTreeSet<_>>();
+        if !original.is_subset(&current)
+            || snapshot.as_of != parent.as_of
+            || snapshot.policy_hash != parent.policy_hash
+            || snapshot.issuers != parent.issuers
+            || snapshot.securities != parent.securities
+            || snapshot.universe != parent.universe
+            || snapshot.macro_series != parent.macro_series
+            || snapshot.financial_basis != parent.financial_basis
+            || snapshot.mode != parent.mode
+            || !snapshot.attempts.starts_with(&parent.attempts)
+            || !snapshot.gaps.starts_with(&parent.gaps)
+        {
+            return Err(Error::Integrity(
+                "SEC filing supplement changed parent facts or receipts".into(),
+            ));
+        }
+        let supplemental: Vec<_> = current.difference(&original).copied().collect();
+        for reference in &supplemental {
+            if !(filing_receipt_matches(reference, &parent)
+                || xom_predecessor_receipt_matches(reference, &parent))
+                || !stage.has_reference(reference)
+            {
+                return Err(Error::Integrity(
+                    "unstaged or invalid SEC filing receipt".into(),
+                ));
+            }
+        }
+        let new_hashes = supplemental
+            .into_iter()
+            .map(|reference| ContentHash::parse(&reference.hash))
+            .collect::<Result<Vec<_>>>()?;
+        snapshot.derived_from_snapshot = Some(parent_id.into());
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        let manifest = encode_manifest(&snapshot)?;
+        validate_manifest_size(&manifest)?;
+        verify_payload_files(&self.root, &parent.payloads)?;
+        for hash in &new_hashes {
+            store_staged_object(&self.root, stage, hash, capability)?;
+        }
+        let id = ContentHash::parse(&sha256(&manifest))?;
+        write_object(&self.root.join("manifests"), &id, &manifest, capability)?;
+        index_snapshot_parts(&mut self.connection, &snapshot, &manifest, &id)?;
+        sync_directory(&self.root, capability)?;
+        Ok(id.0)
+    }
+
     /// Archives a blocked refresh without adding it to the publication index.
     pub fn record_failure(&mut self, failure: FailedRefresh) -> Result<String> {
         let capability = match &self.access {
@@ -677,8 +806,7 @@ impl Store {
 
     /// Reads a raw payload by its validated content hash and verifies its bytes.
     pub fn payload_bytes(&self, hash: &str) -> Result<Vec<u8>> {
-        let hash = ContentHash::parse(hash)?;
-        read_object(&self.root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)
+        read_archived_payload(&self.root, hash)
     }
 
     /// Checks publication, canonical identity, attribution, and every payload hash.
@@ -761,6 +889,16 @@ impl Store {
         u64::try_from(count).map_err(|_| Error::Integrity("negative index count".into()))
     }
 
+    pub(crate) fn latest_live_snapshot(&self) -> Result<Option<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM snapshots WHERE mode = 'live' ORDER BY captured_at DESC, id ASC LIMIT 1",
+        )?;
+        let mut rows = statement.query([])?;
+        rows.next()?
+            .map(|row| row.get(0).map_err(Error::from))
+            .transpose()
+    }
+
     /// Lists at most 10,000 IDs by capture timestamp, then ID, deterministically.
     pub fn list(&self, limit: usize) -> Result<Vec<String>> {
         bounded(limit, MAX_LIST, "snapshot listing")?;
@@ -777,6 +915,76 @@ impl Store {
             ids.push(id);
         }
         Ok(ids)
+    }
+}
+
+fn filing_receipt_matches(reference: &PayloadRef, parent: &Snapshot) -> bool {
+    let Some(issuer) = parent
+        .issuers
+        .iter()
+        .find(|issuer| reference.subject.as_deref() == Some(issuer.id.as_str()))
+    else {
+        return false;
+    };
+    let Some(cik) = issuer.cik.as_deref() else {
+        return false;
+    };
+    issuer.filings.iter().any(|filing| {
+        filing_matches_dataset(&filing.form, &reference.dataset)
+            && filing.filing_date <= parent.as_of
+            && reference.source
+                == format!(
+                    "sec/Archives/edgar/data/{}/{}/{}",
+                    cik.trim_start_matches('0'),
+                    filing.accession.replace('-', ""),
+                    filing.primary_document,
+                )
+    })
+}
+
+fn xom_predecessor_receipt_matches(reference: &PayloadRef, snapshot: &Snapshot) -> bool {
+    let cik = crate::sources::XOM_PREDECESSOR_CIK;
+    if reference.subject.as_deref() != Some(format!("cik:{cik}").as_str()) {
+        return false;
+    }
+    let path = match reference.dataset {
+        Dataset::SecCompanyFacts => "api/xbrl/companyfacts",
+        Dataset::SecSubmissions => "submissions",
+        _ => return false,
+    };
+    reference.source == format!("sec/{path}/CIK{cik}.json")
+        && crate::sources::has_xom_successor_quarter(snapshot)
+}
+
+fn filing_matches_dataset(form: &str, dataset: &Dataset) -> bool {
+    match dataset {
+        Dataset::AnnualReport => matches!(form, "10-K" | "20-F" | "40-F"),
+        Dataset::AnnualReportAmendment => matches!(form, "10-K/A" | "20-F/A" | "40-F/A"),
+        Dataset::QuarterlyReport => matches!(form, "10-Q" | "10-Q/A"),
+        _ => false,
+    }
+}
+
+fn store_staged_object(
+    root: &Path,
+    stage: &StagingStore,
+    hash: &ContentHash,
+    capability: &WriteCapability,
+) -> Result<()> {
+    let bytes = stage.read_payload(hash.as_str())?;
+    let directory = root.join("payloads");
+    require_directory(&directory)?;
+    let destination = directory.join(hash.as_str());
+    let staged = stage.root.join("objects").join(hash.as_str());
+    match fs::hard_link(staged, &destination) {
+        Ok(()) => sync_directory(&directory, capability),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            existing_object_matches(&destination, &bytes, capability)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            write_object(&directory, hash, &bytes, capability)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1385,7 +1593,11 @@ fn validate_sec_annual(
     if !snapshot.payloads.iter().any(|payload| {
         payload.hash == annual.payload_hash
             && payload.dataset == Dataset::SecCompanyFacts
-            && payload.subject.as_deref() == Some(issuer.id.as_str())
+            && (payload.subject.as_deref() == Some(issuer.id.as_str())
+                || (cik == crate::sources::XOM_SUCCESSOR_CIK
+                    && annual.report_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
+                    && annual.filing_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
+                    && xom_predecessor_receipt_matches(payload, snapshot)))
             && payload.source == annual.source
             && payload.retrieved_at == annual.retrieved_at
     }) {
@@ -1411,7 +1623,274 @@ fn validate_sec_annual(
             "SEC annual record does not bind to an indexed filing row".into(),
         ));
     }
-    for (field, fact) in &annual.fields {
+    validate_sec_fields(&annual.fields)?;
+    validate_current_sec_balance(annual, issuer, snapshot)?;
+    validate_same_accession_share_periods(annual, issuer, snapshot)?;
+    Ok(())
+}
+
+fn validate_current_sec_balance(
+    annual: &crate::model::SecAnnualRecord,
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let Some(balance) = &annual.current_balance else {
+        return Ok(());
+    };
+    date(&balance.period_end)?;
+    date(&balance.filing_date)?;
+    identifier(&balance.accession)?;
+    if balance.period_end < annual.period_end
+        || balance.period_end > balance.filing_date
+        || balance.filing_date > snapshot.as_of
+        || issuer
+            .sec_annuals
+            .iter()
+            .any(|record| record.period_end > annual.period_end)
+        || !issuer.filings.iter().any(|filing| {
+            filing.accession == balance.accession
+                && filing.form == balance.form
+                && filing.filing_date == balance.filing_date
+                && filing.report_date.as_deref() == Some(balance.period_end.as_str())
+        })
+    {
+        return Err(Error::Integrity(
+            "current SEC balance must bind to an eligible indexed filing on the latest annual"
+                .into(),
+        ));
+    }
+    if balance.currency.len() != 3
+        || !balance
+            .currency
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase())
+    {
+        return Err(Error::Integrity(
+            "current SEC balance currency is invalid".into(),
+        ));
+    }
+    let share = balance.fields.get("commonStockSharesOutstanding");
+    if let Some(shares_date) = &balance.shares_as_of {
+        date(shares_date)?;
+        if shares_date < &balance.period_end
+            || shares_date > &balance.filing_date
+            || !share.is_some_and(|fact| {
+                fact.state == SecFactState::Value
+                    && fact.unit == "shares"
+                    && (fact.concepts == ["EntityCommonStockSharesOutstanding"]
+                        || (fact.concepts == ["CommonStockSharesOutstanding"]
+                            && shares_date == &balance.period_end))
+                    && !fact.locations.is_empty()
+                    && fact.amount.is_some_and(|amount| {
+                        amount > rust_decimal::Decimal::ZERO && amount.fract().is_zero()
+                    })
+            })
+        {
+            return Err(Error::Integrity(
+                "current SEC shares lack a valid dated cover or fiscal-end actual issuer share fact".into(),
+            ));
+        }
+    } else if share.is_some_and(|fact| fact.state == SecFactState::Value) {
+        return Err(Error::Integrity(
+            "current SEC amount for shares requires an observation date".into(),
+        ));
+    }
+    validate_current_sec_classes(balance)?;
+    validate_current_inline_evidence(balance, issuer, snapshot)?;
+    validate_sec_fields(&balance.fields)
+}
+
+fn validate_current_sec_classes(balance: &crate::model::SecCurrentBalance) -> Result<()> {
+    let classes = &balance.cover_classes;
+    bounded(classes.len(), 32, "current SEC share classes")?;
+    unique_by(
+        classes,
+        |left, right| left.member == right.member,
+        "current SEC share class member",
+    )?;
+    unique_by(
+        classes,
+        |left, right| left.ticker.is_some() && left.ticker == right.ticker,
+        "current SEC share class ticker",
+    )?;
+    for class in classes {
+        identifier(&class.member)?;
+        date(&class.shares_as_of)?;
+        if class.shares_as_of < balance.period_end
+            || class.shares_as_of > balance.filing_date
+            || class.shares < rust_decimal::Decimal::ZERO
+            || !class.shares.fract().is_zero()
+            || class.locations.is_empty()
+            || class
+                .locations
+                .iter()
+                .any(|location| !location.starts_with("sec-inline:"))
+            || class
+                .precision
+                .as_ref()
+                .is_some_and(|precision| precision != "INF" && precision.parse::<i16>().is_err())
+            || class.ticker.is_some() != class.title.is_some()
+        {
+            return Err(Error::Integrity(
+                "invalid dated SEC cover class evidence".into(),
+            ));
+        }
+        bounded(
+            class.locations.len(),
+            MAX_FIELDS,
+            "current SEC share class locators",
+        )?;
+        if let Some(ticker) = &class.ticker {
+            identifier(ticker)?;
+        }
+        if let Some(title) = &class.title {
+            text(title, 512, false, "SEC share class title")?;
+        }
+    }
+    if balance.cover_classes_complete
+        && !classes.first().is_some_and(|first| {
+            classes
+                .iter()
+                .all(|class| class.shares_as_of == first.shares_as_of)
+                && classes
+                    .iter()
+                    .any(|class| class.is_common && class.ticker.is_some())
+        })
+    {
+        return Err(Error::Integrity(
+            "complete SEC class cover lacks a coherent date and listed common class".into(),
+        ));
+    }
+    if let Some(parity) = &balance.same_economic_claim {
+        bounded(
+            parity.members.len(),
+            32,
+            "equivalent SEC common-share classes",
+        )?;
+        unique_by(
+            &parity.members,
+            |left, right| left == right,
+            "equivalent SEC common-share class member",
+        )?;
+        text(
+            &parity.statement,
+            650,
+            false,
+            "SEC common-share economic rights statement",
+        )?;
+        if !parity.location.starts_with("sec-inline:")
+            || parity.members.len() < 2
+            || parity.members.iter().any(|member| {
+                !classes
+                    .iter()
+                    .any(|class| &class.member == member && class.is_common)
+            })
+        {
+            return Err(Error::Integrity(
+                "SEC economic rights proof must cite distinct filed common-share classes".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_current_inline_evidence(
+    balance: &crate::model::SecCurrentBalance,
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let mut hashes = std::collections::BTreeSet::new();
+    for location in balance
+        .fields
+        .values()
+        .flat_map(|fact| &fact.locations)
+        .chain(
+            balance
+                .cover_classes
+                .iter()
+                .flat_map(|class| &class.locations),
+        )
+        .chain(
+            balance
+                .same_economic_claim
+                .iter()
+                .map(|proof| &proof.location),
+        )
+    {
+        let Some(locator) = location.strip_prefix("sec-inline:") else {
+            continue;
+        };
+        let Some((hash, id)) = locator.split_once('#') else {
+            return Err(Error::Integrity(
+                "inline balance locator lacks a filing hash and element ID".into(),
+            ));
+        };
+        if id.is_empty()
+            || id.len() > 120
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(Error::Integrity("invalid inline balance element ID".into()));
+        }
+        validate_hash(hash)?;
+        hashes.insert(hash);
+    }
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let cik = issuer
+        .cik
+        .as_deref()
+        .ok_or_else(|| Error::Integrity("inline balance requires verified issuer CIK".into()))?;
+    let filing = issuer
+        .filings
+        .iter()
+        .find(|filing| filing.accession == balance.accession)
+        .ok_or_else(|| Error::Integrity("inline balance lacks an indexed filing".into()))?;
+    let dataset = match filing.form.as_str() {
+        "10-Q" | "10-Q/A" => Dataset::QuarterlyReport,
+        "10-K/A" | "20-F/A" | "40-F/A" => Dataset::AnnualReportAmendment,
+        _ => Dataset::AnnualReport,
+    };
+    let source = format!(
+        "sec/Archives/edgar/data/{}/{}/{}",
+        cik.trim_start_matches('0'),
+        balance.accession.replace('-', ""),
+        filing.primary_document
+    );
+    for hash in hashes {
+        if !snapshot.payloads.iter().any(|reference| {
+            reference.hash == hash
+                && reference.dataset == dataset
+                && reference.subject.as_deref() == Some(&issuer.id)
+                && reference
+                    .source
+                    .strip_prefix("synthetic:")
+                    .map_or(reference.source.as_str(), |value| value)
+                    == source
+                && snapshot.attempts.iter().any(|attempt| {
+                    attempt.state == AttemptState::Success
+                        && attempt.dataset == dataset
+                        && attempt.subject == reference.subject
+                        && attempt.source == reference.source
+                        && attempt.payload_hash.as_deref() == Some(hash)
+                })
+        }) {
+            return Err(Error::Integrity(
+                "inline balance evidence is not attributed to the exact indexed issuer filing"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sec_fields(
+    fields: &std::collections::BTreeMap<String, crate::model::SecFactValue>,
+) -> Result<()> {
+    bounded(fields.len(), MAX_FIELDS, "SEC statement fields")?;
+    for (field, fact) in fields {
         identifier(field)?;
         text(&fact.unit, 64, false, "SEC fact unit")?;
         match (&fact.state, fact.amount, &fact.reason) {
@@ -1439,7 +1918,6 @@ fn validate_sec_annual(
             date(start)?;
         }
     }
-    validate_same_accession_share_periods(annual, issuer, snapshot)?;
     Ok(())
 }
 
@@ -1718,6 +2196,38 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
     }
     if let Some(override_basis) = &security.share_basis_override {
         validate_share_basis_override(override_basis, security, snapshot)?;
+    }
+    if let Some(history) = &security.price_history {
+        bounded(history.daily_endpoints.len(), 14, "daily timing anchors")?;
+        unique_by(
+            &history.daily_endpoints,
+            |left, right| left.date == right.date,
+            "daily timing anchor date",
+        )?;
+        for anchor in &history.daily_endpoints {
+            date(&anchor.date)?;
+            validate_hash(&anchor.payload_hash)?;
+            if anchor.date > snapshot.as_of
+                || anchor.split_adjusted_close <= rust_decimal::Decimal::ZERO
+                || !history.payload_hashes.contains(&anchor.payload_hash)
+                || !snapshot.payloads.iter().any(|reference| {
+                    reference.hash == anchor.payload_hash
+                        && reference.dataset == Dataset::Prices
+                        && matches!(
+                            reference.source.as_str(),
+                            "alpaca:historical_sip" | "synthetic:alpaca:historical_sip"
+                        )
+                        && reference
+                            .subject
+                            .as_deref()
+                            .is_some_and(|subject| subject.starts_with("daily_endpoint:split:"))
+                })
+            {
+                return Err(Error::Integrity(
+                    "daily timing anchor lacks attributable split-adjusted price evidence".into(),
+                ));
+            }
+        }
     }
     let context = ObservationContext::Price {
         ticker: &security.ticker,
@@ -2164,6 +2674,11 @@ fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err(Error::Integrity("object changed while reading".into()));
     }
     Ok(bytes)
+}
+
+pub(crate) fn read_archived_payload(root: &Path, hash: &str) -> Result<Vec<u8>> {
+    let hash = ContentHash::parse(hash)?;
+    read_object(&root.join("payloads"), &hash, MAX_PAYLOAD_BYTES)
 }
 
 fn read_object(directory: &Path, hash: &ContentHash, limit: u64) -> Result<Vec<u8>> {
@@ -2742,6 +3257,7 @@ fn dataset_label(dataset: &Dataset) -> &'static str {
         Dataset::ShareBasisMetadata => "share_basis_metadata",
         Dataset::AnnualReport => "annual_report",
         Dataset::AnnualReportAmendment => "annual_report_amendment",
+        Dataset::QuarterlyReport => "quarterly_report",
         Dataset::Proxy => "proxy",
     }
 }
@@ -3108,6 +3624,7 @@ mod staging_bound_tests {
         )?;
         let mut stage = StagingStore {
             root: directory.path().to_path_buf(),
+            archive: directory.path().to_path_buf(),
             payloads: BTreeMap::new(),
             unique_bytes: MAX_STAGED_SNAPSHOT_BYTES - 1,
         };
@@ -3116,6 +3633,48 @@ mod staging_bound_tests {
             Err(crate::error::Error::Limit(_))
         ));
         assert!(stage.payloads.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_reuses_verified_archived_bytes_and_keeps_the_original() -> Result<()> {
+        use super::{ContentHash, WriteCapability, write_object};
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir()?;
+        let archive = directory.path().join("payloads");
+        let stage_root = directory.path().join("stage");
+        let objects = stage_root.join("objects");
+        std::fs::create_dir(&archive)?;
+        std::fs::create_dir_all(&objects)?;
+        let raw = RawPayload::new(
+            "synthetic:test",
+            Dataset::Prices,
+            Some("AAA".into()),
+            "2026-12-02T12:00:00Z",
+            b"archived quote".to_vec(),
+        )?;
+        let hash = ContentHash::parse(&raw.reference.hash)?;
+        write_object(&archive, &hash, &raw.bytes, &WriteCapability)?;
+        let original = archive.join(hash.as_str());
+        let mut stage = StagingStore {
+            root: stage_root,
+            archive: directory.path().into(),
+            payloads: BTreeMap::new(),
+            unique_bytes: 0,
+        };
+        let receipt = stage.put_payload(&raw)?;
+        assert_eq!(receipt, raw.reference);
+        let archived = std::fs::metadata(&original)?;
+        let staged = std::fs::metadata(objects.join(hash.as_str()))?;
+        assert_eq!(
+            (archived.dev(), archived.ino()),
+            (staged.dev(), staged.ino())
+        );
+        assert_eq!(stage.read_payload(hash.as_str())?, raw.bytes);
+        drop(stage);
+        assert_eq!(std::fs::read(original)?, raw.bytes);
         Ok(())
     }
 }

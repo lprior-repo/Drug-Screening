@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 use screener::error::Result;
-use screener::filter4::{self, F4Status, Gate, OwnerInputs};
+use screener::filter4::{
+    self, Approval, CertaintyTier, F4Context, F4Status, Gate, MispricingCause, MispricingReview,
+    OwnerInputs, RiskReview, ValuationReview, Verified, VerifiedMarket, VerifiedSecurity,
+};
 use screener::model::{
     AnnualRecord, DatedObservation, Issuer, MacroSeries, MonthlyClose, Observation, PriceHistory,
     Provenance, SCHEMA_VERSION, Security, Snapshot, SnapshotMode, Universe,
@@ -76,11 +79,14 @@ fn annuals(profile: &Profile) -> Vec<AnnualRecord> {
                 ("netIncome", profile.net_income),
                 ("weightedAverageShsOutDil", shares),
                 ("interestExpense", 10),
+                ("interestPaid", 10),
                 ("cashAndCashEquivalents", 100),
                 ("shortTermInvestments", 0),
                 ("totalDebt", 200),
                 ("capitalLeaseObligations", 0),
+                ("financeLeasesOutsideDebt", 0),
                 ("minorityInterest", 0),
+                ("preferredStock", 0),
                 ("totalStockholdersEquity", 800),
                 ("goodwill", 0),
                 ("intangibleAssets", 0),
@@ -109,21 +115,23 @@ fn annuals(profile: &Profile) -> Vec<AnnualRecord> {
 }
 
 fn history(latest: Decimal, year_ago: Decimal) -> PriceHistory {
+    let closes = vec![
+        MonthlyClose {
+            month: "2025-11".into(),
+            close: year_ago,
+        },
+        MonthlyClose {
+            month: "2026-11".into(),
+            close: latest,
+        },
+    ];
     PriceHistory {
         source: "synthetic:alpaca".into(),
         payload_hashes: Vec::new(),
         complete: true,
-        raw_monthly: Vec::new(),
-        split_adjusted_monthly: vec![
-            MonthlyClose {
-                month: "2025-12".into(),
-                close: year_ago,
-            },
-            MonthlyClose {
-                month: "2026-12".into(),
-                close: latest,
-            },
-        ],
+        raw_monthly: closes.clone(),
+        split_adjusted_monthly: closes,
+        daily_endpoints: Vec::new(),
     }
 }
 
@@ -179,13 +187,17 @@ fn snapshot(companies: &[Company]) -> Snapshot {
             value: value(Decimal::from(5), "percent"),
         }],
     };
-    // One CPI reading before every fiscal year: real and nominal are equal.
+    // An observation for every modeled month keeps real and nominal dollars equal.
     let cpi = MacroSeries {
         series_id: "CPIAUCSL".into(),
-        observations: vec![DatedObservation {
-            date: "2015-01-01".into(),
-            value: value(Decimal::from(300), "index_1982_1984_100"),
-        }],
+        observations: (2016..=2026)
+            .flat_map(|year| {
+                (1..=12).map(move |month| DatedObservation {
+                    date: format!("{year}-{month:02}-01"),
+                    value: value(Decimal::from(300), "index_1982_1984_100"),
+                })
+            })
+            .collect(),
     };
     let treasury = MacroSeries {
         series_id: "DGS10".into(),
@@ -214,7 +226,18 @@ fn snapshot(companies: &[Company]) -> Snapshot {
         },
         issuers,
         securities,
-        macro_series: vec![ig, cpi, treasury],
+        macro_series: vec![
+            ig,
+            cpi,
+            treasury,
+            MacroSeries {
+                series_id: "DGS3MO".into(),
+                observations: vec![DatedObservation {
+                    date: "2026-12-03".into(),
+                    value: value(Decimal::from(4), "percent"),
+                }],
+            },
+        ],
         payloads: Vec::new(),
         attempts: Vec::new(),
         gaps: Vec::new(),
@@ -254,6 +277,57 @@ fn run(companies: &[Company], owner: &OwnerInputs) -> Result<filter4::F4Run> {
     filter4::evaluate(&snapshot(companies), "snap", &policy()?, "hash", owner)
 }
 
+fn verified<T>(value: T) -> Verified<T> {
+    Verified {
+        value,
+        reference: "synthetic test working paper".into(),
+    }
+}
+
+fn complete_context() -> F4Context {
+    F4Context {
+        snapshot_id: "snap".into(),
+        policy_hash: "hash".into(),
+        reviewer: "Synthetic test owner".into(),
+        market: VerifiedMarket {
+            as_of: Some(AS_OF.into()),
+            cape: Some(verified(Decimal::from(20))),
+            sp500_earnings_yield: Some(verified(Decimal::new(6, 2))),
+        },
+        securities: BTreeMap::from([(
+            "CHP".into(),
+            VerifiedSecurity {
+                certainty: Some(verified(CertaintyTier::A)),
+                valuation: Some(verified(ValuationReview::default())),
+                risk: Some(verified(RiskReview {
+                    maximum_price_to_value: Decimal::new(66, 2),
+                    preserve_margin_under_shock: false,
+                })),
+                anchors: Some(verified(Approval::Approved)),
+                mispricing: Some(verified(MispricingReview {
+                    cause: MispricingCause::ForcedSelling,
+                    rationale: "A synthetic mandate-driven holder completed a forced sale.".into(),
+                    closing_mechanism:
+                        "Buyers can reprice the quote once the artificial supply clears.".into(),
+                })),
+                alternatives: Some(verified(Approval::Approved)),
+                ..VerifiedSecurity::default()
+            },
+        )]),
+    }
+}
+
+fn run_with_context(snapshot: &Snapshot, context: &F4Context) -> Result<filter4::F4Run> {
+    filter4::evaluate_with_context(
+        snapshot,
+        "snap",
+        &policy()?,
+        "hash",
+        &OwnerInputs::default(),
+        context,
+    )
+}
+
 fn find<'a>(run: &'a filter4::F4Run, ticker: &str) -> Result<&'a filter4::SecurityResult> {
     run.securities
         .iter()
@@ -263,9 +337,9 @@ fn find<'a>(run: &'a filter4::F4Run, ticker: &str) -> Result<&'a filter4::Securi
 
 #[test]
 fn earnings_power_value_matches_hand_calculation() -> Result<()> {
-    let result = run(
-        &universe(quality(Decimal::from(9))),
-        &OwnerInputs::default(),
+    let result = run_with_context(
+        &snapshot(&universe(quality(Decimal::from(9)))),
+        &complete_context(),
     )?;
     let chp = find(&result, "CHP")?;
     // Unlevered FCF = 190 + 10 × 0.75 − min(50, 50) = 147.5; ÷ 0.09 = 1638.88…
@@ -299,16 +373,16 @@ fn earnings_power_value_matches_hand_calculation() -> Result<()> {
         result
             .review_items
             .iter()
-            .any(|item| item.ticker == "CHP" && item.code == "explain_mispricing")
+            .all(|item| item.ticker != "CHP" || !item.blocking)
     );
     Ok(())
 }
 
 #[test]
 fn price_above_trigger_goes_to_the_watchlist() -> Result<()> {
-    let result = run(
-        &universe(quality(Decimal::from(12))),
-        &OwnerInputs::default(),
+    let result = run_with_context(
+        &snapshot(&universe(quality(Decimal::from(12)))),
+        &complete_context(),
     )?;
     assert_eq!(find(&result, "CHP")?.status, F4Status::WatchPrice);
     Ok(())
@@ -318,9 +392,9 @@ fn price_above_trigger_goes_to_the_watchlist() -> Result<()> {
 fn lower_price_never_produces_a_worse_status() -> Result<()> {
     let mut previous: Option<F4Status> = None;
     for cents in [2_000_i64, 1_500, 1_200, 1_000, 900, 700, 500] {
-        let result = run(
-            &universe(quality(Decimal::new(cents, 2))),
-            &OwnerInputs::default(),
+        let result = run_with_context(
+            &snapshot(&universe(quality(Decimal::new(cents, 2)))),
+            &complete_context(),
         )?;
         let status = find(&result, "CHP")?.status;
         if let Some(before) = previous {
@@ -336,7 +410,20 @@ fn lower_price_never_produces_a_worse_status() -> Result<()> {
 fn dilution_without_acquisitions_is_a_value_trap() -> Result<()> {
     let mut company = quality(Decimal::from(9));
     company.profile.shares = vec![70, 74, 78, 82, 86, 90, 94, 100, 106, 112];
-    let result = run(&universe(company), &OwnerInputs::default())?;
+    let mut snap = snapshot(&universe(company));
+    if let Some(issuer) = snap
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == "test:CHP")
+    {
+        for annual in &mut issuer.annuals {
+            annual.fields.insert(
+                "stockConsiderationForBusinessAcquisitions".into(),
+                value(Decimal::ZERO, "USD"),
+            );
+        }
+    }
+    let result = run_with_context(&snap, &complete_context())?;
     let chp = find(&result, "CHP")?;
     assert!(
         matches!(chp.gates.dilution, Gate::Fail(_)),
@@ -360,7 +447,7 @@ fn dilution_with_material_acquisitions_needs_review() -> Result<()> {
         result
             .review_items
             .iter()
-            .any(|item| item.id == "CHP:gate_dilution" && item.blocking)
+            .any(|item| item.id == "CHP:dilution" && item.blocking)
     );
     Ok(())
 }
@@ -380,7 +467,7 @@ fn missing_price_is_data_incomplete() -> Result<()> {
 fn weak_trend_waits_on_the_watchlist() -> Result<()> {
     let mut company = quality(Decimal::from(9));
     company.trend = Some((Decimal::from(60), Decimal::from(100)));
-    let result = run(&universe(company), &OwnerInputs::default())?;
+    let result = run_with_context(&snapshot(&universe(company)), &complete_context())?;
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.trend.bottom_fifth, Some(true));
     assert_eq!(chp.status, F4Status::WatchTrend);
@@ -388,14 +475,19 @@ fn weak_trend_waits_on_the_watchlist() -> Result<()> {
 }
 
 #[test]
-fn owner_cape_above_limit_makes_the_market_defensive() -> Result<()> {
+fn owner_cape_without_dated_provenance_is_diagnostic() -> Result<()> {
     let owner = OwnerInputs {
         cape: Some(Decimal::from(38)),
         cape_source: Some("test".into()),
     };
     let result = run(&universe(quality(Decimal::from(9))), &owner)?;
-    assert_eq!(result.market.defensive, Some(true));
-    assert_eq!(result.market.cape_used, Some(Decimal::from(38)));
+    assert_eq!(result.market.defensive, None);
+    assert_eq!(result.market.owner_cape, Some(Decimal::from(38)));
+    let mut context = complete_context();
+    context.market.cape = Some(verified(Decimal::from(38)));
+    let reviewed = run_with_context(&snapshot(&universe(quality(Decimal::from(9)))), &context)?;
+    assert_eq!(reviewed.market.defensive, Some(true));
+    assert_eq!(reviewed.market.cape_used, Some(Decimal::from(38)));
     Ok(())
 }
 
@@ -431,17 +523,19 @@ fn too_small_a_universe_is_data_incomplete_not_a_pass() -> Result<()> {
 #[test]
 fn weekly_report_lists_passes_questions_and_answers() -> Result<()> {
     use screener::weekly::{self, Confidence, ReviewAnswer, ReviewAnswers, Verdict};
-    let result = run(
-        &universe(quality(Decimal::from(9))),
-        &OwnerInputs::default(),
-    )?;
+    let mut context = complete_context();
+    if let Some(evidence) = context.securities.get_mut("CHP") {
+        evidence.mispricing = None;
+    }
+    let snap = snapshot(&universe(quality(Decimal::from(9))));
+    let result = run_with_context(&snap, &context)?;
     let bytes = serde_json::to_vec_pretty(&result)?;
     let hash = screener::model::sha256(&bytes);
     let report = weekly::render(&result, None, None)?;
-    assert!(report.contains("## Passes Filter 4"));
-    assert!(report.contains("| CHP |"));
+    assert!(!report.contains("## Passes Filter 4"));
     assert!(report.contains("explain_mispricing"));
     assert!(report.contains("AI: not answered yet"));
+    assert!(report.contains("| Status | Listings |"));
 
     let answer = ReviewAnswer {
         id: "CHP:explain_mispricing".into(),
@@ -458,6 +552,10 @@ fn weekly_report_lists_passes_questions_and_answers() -> Result<()> {
     weekly::validate_answers(&result, &hash, &good)?;
     let rendered = weekly::render(&result, None, Some(&good))?;
     assert!(rendered.contains("Synthetic company; no evidence exists."));
+    assert!(!rendered.contains("## Passes Filter 4"));
+    assert_eq!(find(&result, "CHP")?.status, F4Status::ReviewRequired);
+    let cleared = run_with_context(&snap, &complete_context())?;
+    assert!(weekly::render(&cleared, None, None)?.contains("## Passes Filter 4"));
 
     let stale = ReviewAnswers {
         f4_sha256: "f".repeat(64),
@@ -477,13 +575,14 @@ fn weekly_report_lists_passes_questions_and_answers() -> Result<()> {
 
 #[test]
 fn report_names_status_changes_since_last_week() -> Result<()> {
-    let last_week = run(
-        &universe(quality(Decimal::from(12))),
-        &OwnerInputs::default(),
+    let mut last_week = run_with_context(
+        &snapshot(&universe(quality(Decimal::from(12)))),
+        &complete_context(),
     )?;
-    let this_week = run(
-        &universe(quality(Decimal::from(9))),
-        &OwnerInputs::default(),
+    last_week.as_of = "2026-11-27".into();
+    let this_week = run_with_context(
+        &snapshot(&universe(quality(Decimal::from(9)))),
+        &complete_context(),
     )?;
     let report = screener::weekly::render(&this_week, Some(&last_week), None)?;
     assert!(report.contains("- CHP: watch_price → pass"), "{report}");
@@ -492,9 +591,9 @@ fn report_names_status_changes_since_last_week() -> Result<()> {
 
 #[test]
 fn flat_revenue_gets_no_growth_credit() -> Result<()> {
-    let result = run(
-        &universe(quality(Decimal::from(9))),
-        &OwnerInputs::default(),
+    let result = run_with_context(
+        &snapshot(&universe(quality(Decimal::from(9)))),
+        &complete_context(),
     )?;
     let chp = find(&result, "CHP")?;
     // Flat revenue: no growth credit, value rests on earnings power alone.
@@ -504,18 +603,23 @@ fn flat_revenue_gets_no_growth_credit() -> Result<()> {
 }
 
 #[test]
-fn weak_earnings_yield_is_flagged_not_blocking() -> Result<()> {
+fn weak_earnings_yield_is_recorded_and_needs_anchor_disposition() -> Result<()> {
     let mut company = quality(Decimal::from(9));
     // Earnings yield 20 / 900 ≈ 2.2%, below the 5% IG yield; cash flow still strong.
     company.profile.net_income = 20;
-    let result = run(&universe(company), &OwnerInputs::default())?;
+    let mut context = complete_context();
+    if let Some(evidence) = context.securities.get_mut("CHP") {
+        evidence.anchors = None;
+    }
+    let result = run_with_context(&snapshot(&universe(company)), &context)?;
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.anchors.earnings_yield_passes, Some(false));
-    assert_eq!(chp.status, F4Status::Pass, "{:?}", chp.reasons);
+    assert_ne!(chp.status, F4Status::Pass, "{:?}", chp.reasons);
     assert!(
-        chp.caveats
+        result
+            .review_items
             .iter()
-            .any(|caveat| caveat.starts_with("earnings yield anchor not met"))
+            .any(|item| item.ticker == chp.ticker && item.blocking && item.code == "anchors")
     );
     Ok(())
 }
@@ -549,43 +653,31 @@ fn an_uncomputable_value_trap_gate_is_not_a_pass() -> Result<()> {
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.status, F4Status::DataIncomplete, "{:?}", chp.reasons);
-    assert!(
-        chp.reasons
-            .iter()
-            .any(|r| r.contains("value-trap gate not computable"))
-    );
+    assert!(chp.reasons.iter().any(|r| r.contains("total assets")));
     Ok(())
 }
 
 #[test]
-fn lower_price_is_never_worse_in_a_normal_market_with_a_high_pe() -> Result<()> {
-    // Owner CAPE 20 and a 1% 10-year keep the market non-defensive, so the
-    // P/E quality-exception path is reachable. Net income 40 puts P/E at
-    // 22.5 at $9 and 17.5 at $7.
-    let owner = OwnerInputs {
-        cape: Some(Decimal::from(20)),
-        cape_source: Some("test".into()),
-    };
-    let mut previous: Option<F4Status> = None;
-    for price in [12_i64, 9, 8, 7, 6] {
-        let mut company = quality(Decimal::from(price));
-        company.profile.net_income = 40;
-        let mut snap = snapshot(&universe(company));
-        for series in &mut snap.macro_series {
-            if series.series_id == "DGS10" {
-                for observation in &mut series.observations {
-                    observation.value = value(Decimal::ONE, "percent");
-                }
-            }
-        }
-        let result = run_snapshot(&snap, &owner)?;
-        assert_eq!(result.market.defensive, Some(false));
-        let status = find(&result, "CHP")?.status;
-        if let Some(before) = previous {
-            assert!(status <= before, "{before:?} -> {status:?} at {price}");
-        }
-        previous = Some(status);
+fn high_pe_needs_verified_filters_one_and_two_to_use_the_exception() -> Result<()> {
+    use screener::filter4::QualityReview;
+    let mut company = quality(Decimal::from(7));
+    company.profile.net_income = 40;
+    let snap = snapshot(&universe(company));
+    let mut context = complete_context();
+    let unverified = run_with_context(&snap, &context)?;
+    assert_eq!(unverified.market.defensive, Some(false));
+    assert_eq!(
+        find(&unverified, "CHP")?.anchors.pe_limit_applied,
+        Some(Decimal::from(15))
+    );
+    if let Some(evidence) = context.securities.get_mut("CHP") {
+        evidence.quality = Some(verified(QualityReview::BothStrong));
     }
+    let reviewed = run_with_context(&snap, &context)?;
+    assert_eq!(
+        find(&reviewed, "CHP")?.anchors.pe_limit_applied,
+        Some(Decimal::from(20))
+    );
     Ok(())
 }
 
@@ -633,6 +725,7 @@ fn split_between_year_end_and_filing_is_not_applied_twice() -> Result<()> {
                     })
                     .collect(),
                 same_accession_share_periods: Vec::new(),
+                current_balance: None,
             })
             .collect();
     }
@@ -660,23 +753,19 @@ fn missing_cpi_is_data_incomplete_not_nominal() -> Result<()> {
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let chp = find(&result, "CHP")?;
     assert_eq!(chp.status, F4Status::DataIncomplete);
-    assert!(
-        chp.reasons
-            .iter()
-            .any(|reason| reason.starts_with("CPI unavailable"))
-    );
+    assert_eq!(chp.metrics.normalized_earnings_yield, None);
     Ok(())
 }
 
 /// Price history for CHP: November 2025 raw and split-adjusted closes, a
-/// December 2026 bar with no later split, and optional recorded splits.
+/// same-session December 2026 daily anchor, and optional recorded splits.
 fn with_split_history(
     snap: &mut Snapshot,
     raw_nov_2025: i64,
     adjusted_nov_2025: i64,
     splits: &[&str],
 ) {
-    use screener::model::Split;
+    use screener::model::{DailyPriceAnchor, Split};
     for security in &mut snap.securities {
         if security.ticker != "CHP" {
             continue;
@@ -688,17 +777,29 @@ fn with_split_history(
                     close: Decimal::from(raw_nov_2025),
                 },
                 MonthlyClose {
-                    month: "2026-12".into(),
+                    month: "2026-11".into(),
                     close: Decimal::from(115),
                 },
             ];
-            history.split_adjusted_monthly.insert(
-                0,
+            history.split_adjusted_monthly = vec![
                 MonthlyClose {
                     month: "2025-11".into(),
                     close: Decimal::from(adjusted_nov_2025),
                 },
-            );
+                MonthlyClose {
+                    month: "2026-11".into(),
+                    close: Decimal::from(115),
+                },
+            ];
+            if let Some(price) = security.price.amount() {
+                let payload_hash = "0".repeat(64);
+                history.payload_hashes = vec![payload_hash.clone()];
+                history.daily_endpoints = vec![DailyPriceAnchor {
+                    date: AS_OF.into(),
+                    split_adjusted_close: price,
+                    payload_hash,
+                }];
+            }
         }
         security.splits = splits
             .iter()
@@ -787,8 +888,11 @@ fn dilution_with_untagged_acquisitions_goes_to_review() -> Result<()> {
 }
 
 #[test]
-fn an_uncomputable_gate_is_data_incomplete_at_any_price() -> Result<()> {
-    for price in [60_i64, 9] {
+fn a_missing_trap_metric_holds_eligible_candidates_and_cannot_publish_a_trigger() -> Result<()> {
+    for (price, expected) in [
+        (60_i64, F4Status::ScreenedOut),
+        (9, F4Status::DataIncomplete),
+    ] {
         let mut snap = snapshot(&universe(quality(Decimal::from(price))));
         for issuer in &mut snap.issuers {
             if issuer.id == "test:CHP" {
@@ -798,11 +902,315 @@ fn an_uncomputable_gate_is_data_incomplete_at_any_price() -> Result<()> {
             }
         }
         let result = run_snapshot(&snap, &OwnerInputs::default())?;
-        assert_eq!(
-            find(&result, "CHP")?.status,
-            F4Status::DataIncomplete,
-            "at {price}"
-        );
+        let chp = find(&result, "CHP")?;
+        assert_eq!(chp.status, expected, "at {price}");
+        assert!(chp.valuation.trigger_price.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn policy_caps_cannot_exceed_the_rule_ceiling() -> Result<()> {
+    let mut policy = policy()?;
+    policy.validate_filter4()?;
+    policy.margin.tier_a = Decimal::new(67, 2);
+    assert!(policy.validate_filter4().is_err());
+    policy.margin.tier_a = Decimal::new(66, 2);
+    policy.margin.provisional_cap = Decimal::new(67, 2);
+    assert!(policy.validate_filter4().is_err());
+    policy.margin.provisional_cap = Decimal::new(66, 2);
+    policy.margin.value_shock = Decimal::new(24, 2);
+    assert!(policy.validate_filter4().is_err());
+    Ok(())
+}
+
+#[test]
+fn snapshot_and_policy_approvals_cannot_move_to_another_run() -> Result<()> {
+    let snap = snapshot(&universe(quality(Decimal::from(9))));
+    let mut context = complete_context();
+    context.snapshot_id = "other snapshot".into();
+    assert!(run_with_context(&snap, &context).is_err());
+    context.snapshot_id = "snap".into();
+    context.policy_hash = "other policy".into();
+    assert!(run_with_context(&snap, &context).is_err());
+    Ok(())
+}
+
+#[test]
+fn stale_daily_quotes_and_stale_ig_cannot_clear_filter_four() -> Result<()> {
+    let mut snap = snapshot(&universe(quality(Decimal::from(9))));
+    if let Some(chp) = snap
+        .securities
+        .iter_mut()
+        .find(|security| security.ticker == "CHP")
+    {
+        chp.price_date = Some("2026-11-10".into());
+    }
+    let result = run_with_context(&snap, &complete_context())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.status, F4Status::DataIncomplete);
+    assert!(chp.valuation.trigger_price.is_none());
+    assert!(
+        chp.reasons
+            .iter()
+            .any(|reason| reason.contains("sessions old"))
+    );
+    for series in snap
+        .macro_series
+        .iter_mut()
+        .filter(|series| series.series_id == "BAMLC0A0CMEY")
+    {
+        for row in &mut series.observations {
+            row.date = "2026-11-10".into();
+        }
+    }
+    let result = run_with_context(&snap, &complete_context())?;
+    assert_eq!(result.market.ig_yield_date.as_deref(), Some("2026-11-10"));
+    assert!(result.market.ig_yield.is_none());
+    assert!(
+        result
+            .securities
+            .iter()
+            .all(|row| row.status != F4Status::Pass)
+    );
+    Ok(())
+}
+
+#[test]
+fn watch_report_explains_conflicting_cross_checks() -> Result<()> {
+    let snap = snapshot(&universe(quality(Decimal::from(12))));
+    let mut result = run_with_context(&snap, &complete_context())?;
+    let Some(chp) = result.securities.iter_mut().find(|row| row.ticker == "CHP") else {
+        return Err(screener::error::Error::Integrity(
+            "missing synthetic subject".into(),
+        ));
+    };
+    assert_eq!(chp.status, F4Status::WatchPrice);
+    chp.anchors.normalized_pe = Some(Decimal::new(4894, 2));
+    chp.anchors.pe_passes = Some(false);
+    chp.anchors.earnings_yield_passes = Some(false);
+    chp.anchors.ev_to_ebit_own_years = 0;
+    let report = screener::weekly::render(&result, None, None)?;
+    assert!(report.contains("## Watchlist"));
+    assert!(report.contains("P/E 48.94 (limit 15, fails)"));
+    assert!(report.contains("0 fiscal closes"));
+    assert!(report.contains("Discount after 25% value shock"));
+    Ok(())
+}
+
+#[test]
+fn strict_bond_anchor_holds_when_normalized_earnings_are_missing() -> Result<()> {
+    let mut bank = quality(Decimal::from(9));
+    bank.industry = Some("Banks - Regional".into());
+    let mut snap = snapshot(&universe(bank));
+    if let Some(issuer) = snap
+        .issuers
+        .iter_mut()
+        .find(|issuer| issuer.id == "test:CHP")
+    {
+        for annual in &mut issuer.annuals {
+            annual.fields.remove("netIncome");
+        }
+    }
+    let mut context = complete_context();
+    if let Some(evidence) = context.securities.get_mut("CHP") {
+        evidence.financial_valuation = Some(verified(filter4::FinancialValuation {
+            intrinsic_value_per_share: Decimal::from(20),
+            comparable_cash_yield: Decimal::new(15, 2),
+            passed_sector_precheck: true,
+            passed_sector_value_traps: true,
+        }));
+    }
+    let mut policy = policy()?;
+    policy.filter4.earnings_yield_anchor_blocks = true;
+    let result = filter4::evaluate_with_context(
+        &snap,
+        "snap",
+        &policy,
+        "hash",
+        &OwnerInputs::default(),
+        &context,
+    )?;
+    assert_eq!(find(&result, "CHP")?.status, F4Status::ReviewRequired);
+    assert!(
+        result
+            .review_items
+            .iter()
+            .any(|item| item.id == "CHP:earnings_yield_anchor" && item.blocking)
+    );
+    Ok(())
+}
+
+#[test]
+fn cash_conversion_rejection_keeps_the_explanation() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    company.profile.net_income = 300;
+    let result = run(&universe(company), &OwnerInputs::default())?;
+    let chp = find(&result, "CHP")?;
+    assert_eq!(chp.status, F4Status::ValueTrap);
+    assert_eq!(chp.valuation.trigger_price, None);
+    assert!(
+        result
+            .review_items
+            .iter()
+            .any(|item| item.id == "CHP:explain_fcf_gap"
+                && item.evidence.contains_key("fcf_to_net_income"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_known_cash_yield_failure_rejects_even_without_a_composite() -> Result<()> {
+    let mut snap = snapshot(&universe(quality(Decimal::from(80))));
+    for annual in snap
+        .issuers
+        .iter_mut()
+        .filter(|issuer| issuer.id == "test:CHP")
+        .flat_map(|issuer| &mut issuer.annuals)
+    {
+        annual.fields.remove("shareIssuanceProceeds");
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert!(stock.ranking.position.is_none());
+    assert!(matches!(stock.fcf_gate, Gate::Fail(_)));
+    assert_eq!(stock.status, F4Status::ScreenedOut);
+    assert!(stock.valuation.trigger_price.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_known_trap_gate_rejects_before_an_incomplete_composite() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    company.profile.net_income = 300;
+    let mut snap = snapshot(&universe(company));
+    for annual in snap
+        .issuers
+        .iter_mut()
+        .filter(|issuer| issuer.id == "test:CHP")
+        .flat_map(|issuer| &mut issuer.annuals)
+    {
+        annual.fields.remove("shareIssuanceProceeds");
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert!(stock.ranking.position.is_none());
+    assert!(matches!(stock.fcf_gate, Gate::Pass(_)));
+    assert!(matches!(stock.gates.cash_conversion, Gate::Fail(_)));
+    assert_eq!(stock.status, F4Status::ScreenedOut);
+    assert!(
+        stock
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("Independent value-trap rejection"))
+    );
+    assert!(stock.valuation.trigger_price.is_none());
+    Ok(())
+}
+
+#[test]
+fn optimistic_fcf_ceiling_only_proves_rejection() -> Result<()> {
+    for (price, expected) in [
+        (80_i64, F4Status::ScreenedOut),
+        (9, F4Status::DataIncomplete),
+    ] {
+        let mut snap = snapshot(&universe(quality(Decimal::from(price))));
+        for annual in snap
+            .issuers
+            .iter_mut()
+            .filter(|issuer| issuer.id == "test:CHP")
+            .flat_map(|issuer| &mut issuer.annuals)
+        {
+            annual.fields.remove("capitalExpenditure");
+        }
+        let result = run_snapshot(&snap, &OwnerInputs::default())?;
+        let stock = find(&result, "CHP")?;
+        assert!(stock.metrics.normalized_fcf_yield.is_none());
+        assert!(stock.metrics.fcf_yield_upper_bound.is_some());
+        assert!(stock.ranking.position.is_none());
+        assert_eq!(stock.status, expected);
+        assert!(stock.valuation.trigger_price.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn relative_gate_failure_does_not_make_an_incomplete_composite_decisive() -> Result<()> {
+    let mut company = quality(Decimal::from(5));
+    company.profile.ocf = 100;
+    company.profile.net_income = 50;
+    let mut companies = universe(company);
+    companies.extend((0..40_i64).map(|index| Company {
+        ticker: format!("U{index:02}"),
+        industry: Some("Widgets".into()),
+        profile: Profile::filler(index),
+        price: Some(Decimal::from(100)),
+        trend: None,
+    }));
+    let mut snap = snapshot(&companies);
+    for annual in snap
+        .issuers
+        .iter_mut()
+        .filter(|issuer| issuer.id.starts_with("test:U"))
+        .flat_map(|issuer| &mut issuer.annuals)
+    {
+        annual.fields.remove("interestPaid");
+    }
+    for annual in snap
+        .issuers
+        .iter_mut()
+        .filter(|issuer| issuer.id == "test:CHP")
+        .flat_map(|issuer| &mut issuer.annuals)
+    {
+        annual.fields.remove("shareIssuanceProceeds");
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert!(stock.ranking.position.is_none());
+    assert!(matches!(stock.fcf_gate, Gate::Pass(_)));
+    assert!(matches!(stock.gates.cash_profitability, Gate::Fail(_)));
+    assert!(matches!(stock.gates.cash_conversion, Gate::Pass(_)));
+    assert_eq!(stock.status, F4Status::DataIncomplete);
+    Ok(())
+}
+
+#[test]
+fn independently_proved_relative_failure_survives_a_missing_quote() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    company.profile.ocf = 100;
+    company.profile.net_income = 25;
+    company.price = None;
+    let result = run_snapshot(&snapshot(&universe(company)), &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert_eq!(stock.status, F4Status::ScreenedOut);
+    assert!(stock.ranking.position.is_none());
+    assert!(stock.reasons.iter().any(|reason| {
+        reason.contains("Independent value-trap rejection (cash_profitability)")
+    }));
+    Ok(())
+}
+
+#[test]
+fn verified_statements_can_reject_even_if_capex_and_quote_are_missing() -> Result<()> {
+    let mut company = quality(Decimal::from(9));
+    company.profile.net_income = 400;
+    company.price = None;
+    let mut snap = snapshot(&universe(company));
+    for annual in snap
+        .issuers
+        .iter_mut()
+        .filter(|issuer| issuer.id == "test:CHP")
+        .flat_map(|issuer| &mut issuer.annuals)
+    {
+        annual.fields.remove("capitalExpenditure");
+    }
+    let result = run_snapshot(&snap, &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert_eq!(stock.status, F4Status::ScreenedOut);
+    assert!(stock.valuation.fcf_to_net_income.is_none());
+    assert!(
+        matches!(&stock.gates.cash_conversion, Gate::Fail(reason) if reason.contains("highest possible"))
+    );
+    assert!(stock.valuation.trigger_price.is_none());
     Ok(())
 }

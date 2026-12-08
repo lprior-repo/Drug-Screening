@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -17,7 +18,9 @@ use crate::error::{Error, Result};
 use crate::model::{Dataset, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, validate_timestamp};
 use crate::policy::Policy;
 
-use super::{DurableRequestControl, MarketProvider};
+use super::{
+    DurableRequestControl, MarketProvider, filing_cache::FilingCache, request_pacing::RequestPacing,
+};
 
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
@@ -142,6 +145,7 @@ pub(super) struct Received {
 }
 
 pub(super) enum Delivery {
+    Cached(Received),
     Received {
         body: Received,
         status: u16,
@@ -182,6 +186,19 @@ impl Provider {
 
     pub fn live_free(policy: &Policy) -> Self {
         Self::Live(Box::new(LiveProvider::new(policy, false)))
+    }
+
+    pub fn use_filing_cache(&mut self, cache: FilingCache) {
+        if let Self::Live(provider) = self {
+            provider.filing_cache = Some(Arc::new(cache));
+        }
+    }
+
+    pub fn worker(&self) -> Option<Self> {
+        match self {
+            Self::Live(provider) => Some(Self::Live(provider.clone())),
+            Self::Fixture(_) => None,
+        }
     }
 
     /// Live provider set used only by the explicit market-evidence command.
@@ -397,6 +414,7 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Credentials {
     fmp: Option<String>,
     twelve_data: Option<String>,
@@ -588,17 +606,18 @@ mod keys_file_tests {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct LiveProvider {
     agent: ureq::Agent,
     credentials: Credentials,
     feed_spacing: Duration,
-    sec_spacing: Duration,
-    alpaca_spacing: Duration,
+    sec_pacing: Arc<RequestPacing>,
+    filing_cache: Option<Arc<FilingCache>>,
+    alpaca_pacing: Arc<RequestPacing>,
+    fred_pacing: Arc<RequestPacing>,
     last_feed: Option<Instant>,
     last_twelve_data: Option<Instant>,
     last_eodhd: Option<Instant>,
-    last_sec: Option<Instant>,
-    last_alpaca: Option<Instant>,
     cooldowns: BTreeMap<Service, Option<Instant>>,
     allow_demo: bool,
     selected_market: Option<BTreeSet<MarketProvider>>,
@@ -649,13 +668,19 @@ impl LiveProvider {
             agent: config.into(),
             credentials,
             feed_spacing: Duration::from_millis(policy.data.feed_spacing_ms),
-            sec_spacing: Duration::from_millis(policy.data.sec_spacing_ms),
-            alpaca_spacing: Duration::from_millis(300),
+            sec_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
+                policy.data.sec_spacing_ms,
+            ))),
+            filing_cache: None,
+            alpaca_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
+                policy.data.feed_spacing_ms.max(305),
+            ))),
+            fred_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
+                policy.data.feed_spacing_ms.max(505),
+            ))),
             last_feed: None,
             last_twelve_data: None,
             last_eodhd: None,
-            last_sec: None,
-            last_alpaca: None,
             cooldowns: BTreeMap::new(),
             allow_demo,
             selected_market,
@@ -667,6 +692,16 @@ impl LiveProvider {
         request: &Request,
         mut durable_control: Option<&mut dyn DurableRequestControl>,
     ) -> Result<Delivery> {
+        if let Some(cache) = &self.filing_cache
+            && let Some(body) = cache.find(request)?
+        {
+            return Ok(Delivery::Cached(body));
+        }
+        if let Some(pacing) = self.pacing(request.service)
+            && let Some(detail) = pacing.active_cooldown()?
+        {
+            return Ok(Delivery::Throttled { detail });
+        }
         if let Some(cooldown) = self.cooldowns.get(&request.service).copied() {
             let detail = match cooldown {
                 None => Some("provider disabled for the remainder of this refresh after an unrepresentable Retry-After".into()),
@@ -733,7 +768,13 @@ impl LiveProvider {
         } else {
             None
         };
-        self.throttle(request.service);
+        if let Some(pacing) = self.pacing(request.service) {
+            if let Some(detail) = pacing.reserve()? {
+                return Ok(Delivery::Throttled { detail });
+            }
+        } else {
+            self.throttle(request.service);
+        }
         let response = self.call(request);
         let result = (|| {
             let timestamp = time::OffsetDateTime::now_utc()
@@ -749,7 +790,7 @@ impl LiveProvider {
                         .map(str::to_owned);
                     let mut cooldown = if status == 429 {
                         let cooldown =
-                            self.register_cooldown(request.service, retry_after.as_deref());
+                            self.register_cooldown(request.service, retry_after.as_deref())?;
                         if let (Some(provider), Some(control)) =
                             (reserved_provider, durable_control.as_deref_mut())
                         {
@@ -763,9 +804,11 @@ impl LiveProvider {
                     let api_rate_limited = status == 200
                         && market_provider(request.service).is_some()
                         && provider_body_is_rate_limited(request.service, &read.bytes);
-                    if api_rate_limited && cooldown.is_none() {
+                    let sec_rate_limited =
+                        request.service == Service::Sec && sec_rate_limit_page(status, &read.bytes);
+                    if (api_rate_limited || sec_rate_limited) && cooldown.is_none() {
                         let retry_after = retry_after.as_deref();
-                        let duration = self.register_cooldown(request.service, retry_after);
+                        let duration = self.register_cooldown(request.service, retry_after)?;
                         if let (Some(provider), Some(control)) =
                             (reserved_provider, durable_control.as_deref_mut())
                         {
@@ -773,7 +816,14 @@ impl LiveProvider {
                         }
                         cooldown = Some(duration);
                     }
-                    let mut delivery = if api_rate_limited {
+                    let mut delivery = if sec_rate_limited {
+                        Delivery::Failed {
+                            body: None,
+                            code: "rate_limited",
+                            detail: "HTTP 403; SEC request rate threshold exceeded".into(),
+                            retry: Retry::Stop,
+                        }
+                    } else if api_rate_limited {
                         Delivery::Failed {
                             body: None,
                             code: "rate_limited",
@@ -837,11 +887,15 @@ impl LiveProvider {
         &mut self,
         service: Service,
         retry_after: Option<&str>,
-    ) -> Option<Duration> {
+    ) -> Result<Option<Duration>> {
         let cooldown = cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
         let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
-        self.cooldowns.insert(service, until);
-        cooldown
+        if let Some(pacing) = self.pacing(service) {
+            pacing.apply_cooldown(until)?;
+        } else {
+            self.cooldowns.insert(service, until);
+        }
+        Ok(cooldown)
     }
 
     fn call(
@@ -904,6 +958,15 @@ impl LiveProvider {
         builder.call()
     }
 
+    fn pacing(&self, service: Service) -> Option<&RequestPacing> {
+        match service {
+            Service::Sec => Some(&self.sec_pacing),
+            Service::Alpaca => Some(&self.alpaca_pacing),
+            Service::Fred => Some(&self.fred_pacing),
+            _ => None,
+        }
+    }
+
     fn throttle(&mut self, service: Service) {
         let (last, spacing) = if service == Service::TwelveData {
             (&mut self.last_twelve_data, TWELVE_DATA_FREE_SPACING)
@@ -913,13 +976,6 @@ impl LiveProvider {
             (
                 &mut self.last_feed,
                 self.feed_spacing.max(Duration::from_secs(1)),
-            )
-        } else if service == Service::Sec {
-            (&mut self.last_sec, self.sec_spacing)
-        } else if service == Service::Alpaca {
-            (
-                &mut self.last_alpaca,
-                self.alpaca_spacing.max(self.feed_spacing),
             )
         } else {
             (&mut self.last_feed, self.feed_spacing)
@@ -931,6 +987,14 @@ impl LiveProvider {
         }
         *last = Some(Instant::now());
     }
+}
+
+fn sec_rate_limit_page(status: u16, body: &[u8]) -> bool {
+    const THRESHOLD: &[u8] = b"request rate threshold exceeded";
+    status == 403
+        && body
+            .windows(THRESHOLD.len())
+            .any(|part| part.eq_ignore_ascii_case(THRESHOLD))
 }
 
 fn demo_request_allowed(request: &Request) -> bool {
@@ -1377,13 +1441,13 @@ mod tests {
                 alpaca_secret: None,
             },
             feed_spacing: Duration::ZERO,
-            sec_spacing: Duration::ZERO,
-            alpaca_spacing: Duration::from_millis(300),
+            sec_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            filing_cache: None,
+            alpaca_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            fred_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
             last_feed: None,
             last_twelve_data: None,
             last_eodhd: None,
-            last_sec: None,
-            last_alpaca: None,
             cooldowns: std::collections::BTreeMap::new(),
             allow_demo: false,
             selected_market: None,
@@ -1550,15 +1614,16 @@ mod tests {
     fn alpaca_cooldown_blocks_bars_and_actions_through_one_service()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut provider = offline_live_provider();
+        let mut worker = provider.clone();
         assert_eq!(
-            provider.register_cooldown(Service::Alpaca, Some("90")),
+            provider.register_cooldown(Service::Alpaca, Some("90"))?,
             Some(Duration::from_secs(90))
         );
         for (dataset, endpoint) in [
             (Dataset::Prices, "v2/stocks/bars"),
             (Dataset::Splits, "v1/corporate-actions"),
         ] {
-            let response = provider.fetch(
+            let response = worker.fetch(
                 &Request {
                     dataset,
                     subject: None,

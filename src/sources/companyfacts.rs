@@ -1,20 +1,8 @@
-//! Deterministic, source-separated SEC Company Facts annual statement mapping.
+//! Deterministic, source-separated SEC Company Facts statement mapping.
 //!
-//! This mapper only accepts facts filed in an indexed annual filing for the
-//! exact fiscal period. It does not use comparative facts from later filings,
-//! infer zero, convert currency, or reconcile the result against feed data.
-//! Revenue is limited to `Revenues`; contract revenue and net sales are not
-//! interchangeable with total revenue. Net income is `NetIncomeLoss`. Only
-//! when that is absent is it derived as `ProfitLoss` minus
-//! `NetIncomeLossAttributableToNoncontrollingInterest`, both from the same
-//! accession and period, with a named gap; `ProfitLoss` alone (which includes
-//! noncontrolling interests) is never used as net income. Interest
-//! expense uses the standalone `InterestExpense` concept (SEC definition:
-//! “Amount of the cost of borrowed funds accounted for as interest expense”);
-//! operating-only, non-operating-only, debt-only and combined interest/debt
-//! tags are not treated as aliases. Preferred stock remains an explicit
-//! unsupported mapping. Capital lease obligations use only agreeing direct
-//! total concepts, never maturity buckets or component sums.
+//! Annual facts bind to an indexed accession, form, filing date and economic
+//! period. Comparative corrections require accession-bound filing evidence.
+//! Every mapped amount retains its original row locations or a named gap.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
@@ -27,6 +15,22 @@ use crate::model::{
 };
 
 use super::parse;
+
+mod annual_cashflow;
+mod balance;
+mod balance_html;
+mod balance_notes;
+mod capital_financing;
+mod cover_shares;
+mod current;
+mod documents;
+mod normalized;
+mod successor;
+
+pub use successor::{
+    XOM_PREDECESSOR_CIK, XOM_SUCCESSION_DATE, XOM_SUCCESSOR_CIK, XOM_SUCCESSOR_QUARTER_PATH,
+    XomPredecessorEvidence, map_xom_successor_history,
+};
 
 const MAX_ANNUAL_FILINGS: usize = 2_000;
 
@@ -54,6 +58,7 @@ enum PeriodKind {
 enum UnitKind {
     Currency,
     Shares,
+    PerShare,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,12 +79,20 @@ const SUPPLEMENTAL_FIELDS: &[&str] = &[
     "dividendPayments",
     "shareRepurchasePayments",
     "shareIssuanceProceeds",
+    "interestPaid",
+    "earningsPerShareDiluted",
+    "commonNetIncome",
+    "continuingOperatingCashFlow",
+    "continuingCapitalExpenditure",
+    "discontinuedOperatingCashFlow",
+    "continuingNetIncome",
+    "discontinuedNetIncome",
 ];
 
 #[derive(Clone, Copy)]
-struct FieldSpec {
+struct FieldSpec<'a> {
     name: &'static str,
-    concepts: &'static [&'static str],
+    concepts: &'a [&'a str],
     unit: UnitKind,
     period: PeriodKind,
     combine: Combine,
@@ -91,6 +104,20 @@ struct FilingChoice {
     filing_date: String,
     form: String,
     accession: String,
+}
+
+impl From<&FilingEvidence> for FilingChoice {
+    fn from(filing: &FilingEvidence) -> Self {
+        Self {
+            accession: filing.accession.clone(),
+            filing_date: filing.filing_date.clone(),
+            form: filing.form.clone(),
+        }
+    }
+}
+
+fn field_spec(name: &str) -> Option<&'static FieldSpec<'static>> {
+    FIELD_SPECS.iter().find(|spec| spec.name == name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +137,7 @@ struct FieldValue {
     amount: Decimal,
     unit: String,
     values: Vec<FactValue>,
+    transformations: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,10 +154,14 @@ enum FieldFailure {
     Invalid(&'static str),
 }
 
-const FIELD_SPECS: &[FieldSpec] = &[
+const FIELD_SPECS: &[FieldSpec<'_>] = &[
     FieldSpec {
         name: "revenue",
-        concepts: &["Revenues"],
+        concepts: &[
+            "Revenues",
+            "SalesRevenueNet",
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+        ],
         unit: UnitKind::Currency,
         period: PeriodKind::Duration,
         combine: Combine::AgreeingAliases,
@@ -161,10 +193,14 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "interestExpense",
-        concepts: &["InterestExpense"],
+        concepts: &[
+            "InterestExpense",
+            "InterestExpenseNonoperating",
+            "InterestExpenseBorrowings",
+        ],
         unit: UnitKind::Currency,
         period: PeriodKind::Duration,
-        combine: Combine::AgreeingAliases,
+        combine: Combine::FirstPresent,
         unsupported: None,
     },
     FieldSpec {
@@ -205,13 +241,14 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "preferredStock",
-        concepts: &[],
+        concepts: &[
+            "PreferredStockRedemptionValue",
+            "PreferredStockLiquidationPreferenceValue",
+        ],
         unit: UnitKind::Currency,
         period: PeriodKind::Instant,
         combine: Combine::AgreeingAliases,
-        unsupported: Some(
-            "unsupported: PreferredStockValue is par or stated value, not the outstanding preferred equity claim",
-        ),
+        unsupported: None,
     },
     FieldSpec {
         name: "minorityInterest",
@@ -278,6 +315,14 @@ const FIELD_SPECS: &[FieldSpec] = &[
         unsupported: None,
     },
     FieldSpec {
+        name: "continuingCapitalExpenditure",
+        concepts: &[],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
         name: "acquisitionsNet",
         concepts: &["PaymentsToAcquireBusinessesNetOfCashAcquired"],
         unit: UnitKind::Currency,
@@ -295,13 +340,66 @@ const FIELD_SPECS: &[FieldSpec] = &[
     },
     FieldSpec {
         name: "operatingCashFlow",
-        concepts: &[
-            "NetCashProvidedByUsedInOperatingActivities",
-            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-        ],
+        concepts: &["NetCashProvidedByUsedInOperatingActivities"],
         unit: UnitKind::Currency,
         period: PeriodKind::Duration,
-        combine: Combine::FirstPresent,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "earningsPerShareDiluted",
+        concepts: &[],
+        unit: UnitKind::PerShare,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "interestPaid",
+        concepts: &["InterestPaidNet"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "continuingOperatingCashFlow",
+        concepts: &["NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "discontinuedOperatingCashFlow",
+        concepts: &["CashProvidedByUsedInOperatingActivitiesDiscontinuedOperations"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "continuingNetIncome",
+        concepts: &["IncomeLossFromContinuingOperations"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "discontinuedNetIncome",
+        concepts: &["IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "financeLeasesOutsideDebt",
+        concepts: &[],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
         unsupported: None,
     },
     FieldSpec {
@@ -309,6 +407,14 @@ const FIELD_SPECS: &[FieldSpec] = &[
         concepts: &["Assets"],
         unit: UnitKind::Currency,
         period: PeriodKind::Instant,
+        combine: Combine::AgreeingAliases,
+        unsupported: None,
+    },
+    FieldSpec {
+        name: "commonNetIncome",
+        concepts: &["NetIncomeLossAvailableToCommonStockholdersBasic"],
+        unit: UnitKind::Currency,
+        period: PeriodKind::Duration,
         combine: Combine::AgreeingAliases,
         unsupported: None,
     },
@@ -347,6 +453,16 @@ pub fn map_companyfacts_annual(
     filings: &[FilingEvidence],
     as_of: &str,
 ) -> Result<CompanyFactsAnnualMappings> {
+    map_companyfacts_annual_with_documents(payload, expected_cik, filings, &[], as_of)
+}
+
+pub fn map_companyfacts_annual_with_documents(
+    payload: &RawPayload,
+    expected_cik: &str,
+    filings: &[FilingEvidence],
+    documents: &[RawPayload],
+    as_of: &str,
+) -> Result<CompanyFactsAnnualMappings> {
     validate_date(as_of)?;
     if payload.reference.dataset != Dataset::SecCompanyFacts {
         return Err(Error::Invalid(
@@ -379,7 +495,15 @@ pub fn map_companyfacts_annual(
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Source("SEC Company Facts facts object absent".into()))?;
     let gaap = fact_root.get("us-gaap").and_then(Value::as_object);
+    let dei = fact_root.get("dei").and_then(Value::as_object);
+    let documents =
+        documents::filing_documents(&expected_cik, &expected_subject, filings, documents, as_of);
     let filings_by_period = eligible_annual_filings(filings, as_of)?;
+    let annual_cash = annual_cashflow::AnnualCashFlowEvidence::collect(
+        &documents,
+        &expected_cik,
+        &filings_by_period.keys().map(String::as_str).collect(),
+    );
     let latest_period_end = filings_by_period.keys().next_back().cloned();
     let mut result = CompanyFactsAnnualMappings {
         sec_annuals: Vec::new(),
@@ -389,7 +513,25 @@ pub fn map_companyfacts_annual(
         return Err(Error::Limit("SEC annual period count".into()));
     }
     for (period_end, candidates) in filings_by_period {
-        let chosen = choose_annual_filing(&candidates);
+        let scope_amendments = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.form.ends_with("/A")
+                    && documents
+                        .get(&candidate.accession)
+                        .is_some_and(|document| document.leaves_financial_statements_unchanged())
+                    && !gaap.is_some_and(|taxonomy| {
+                        financial_anchor_present(taxonomy, candidate, &period_end, as_of)
+                    })
+            })
+            .map(|candidate| candidate.accession.as_str())
+            .collect::<BTreeSet<_>>();
+        let eligible = candidates
+            .iter()
+            .filter(|candidate| !scope_amendments.contains(candidate.accession.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let chosen = choose_annual_filing(&eligible);
         if chosen.len() != 1 {
             let latest_filing_date = candidates
                 .first()
@@ -413,9 +555,39 @@ pub fn map_companyfacts_annual(
             }
             continue;
         }
-        let filing = chosen
+        let original = chosen
             .first()
             .ok_or_else(|| Error::Integrity("selected annual filing disappeared".into()))?;
+        let restatement = documents::restatement(&documents, filings, original, &period_end, as_of);
+        let revised = restatement.map(|(filing, _)| FilingChoice::from(filing));
+        let filing = revised.as_ref().map_or(original, |record| record);
+        let report_date = restatement
+            .and_then(|(filing, _)| filing.report_date.as_deref())
+            .map_or(period_end.as_str(), |date| date);
+        let unbound_non_reliance = filings.iter().any(|notice| {
+            notice.non_reliance
+                && notice.filing_date > filing.filing_date
+                && notice.filing_date.as_str() <= as_of
+                && !documents::resolved_notice(&documents, filings, notice)
+        });
+        if unbound_non_reliance {
+            result.gaps.push(CompanyFactsMappingGap {
+                period_end: period_end.clone(), field: "__period__".into(),
+                code: "sec_companyfacts_non_reliance_scope_unresolved".into(),
+                reason: "a later non-reliance filing lacks verified period scope; historical values are held pending proof".into(),
+            });
+        }
+        if !scope_amendments.is_empty() {
+            result.gaps.push(CompanyFactsMappingGap {
+                period_end: period_end.clone(),
+                field: "__period__".into(),
+                code: "sec_companyfacts_nonfinancial_amendment".into(),
+                reason: format!(
+                    "Filed amendment scope explicitly leaves the issuer financial statements unchanged: {}",
+                    scope_amendments.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            });
+        }
         let fiscal_year = gaap.map_or(
             FiscalYear {
                 value: None,
@@ -423,6 +595,21 @@ pub fn map_companyfacts_annual(
             },
             |taxonomy| infer_fiscal_year(taxonomy, filing, &period_end, as_of),
         );
+        let fiscal_year = match fiscal_year {
+            FiscalYear {
+                value: None,
+                ambiguous: false,
+            } if report_date == period_end => {
+                let value = documents
+                    .get(&filing.accession)
+                    .and_then(|document| document.filed_fiscal_year(&period_end));
+                FiscalYear {
+                    value,
+                    ambiguous: false,
+                }
+            }
+            known => known,
+        };
         if fiscal_year.value.is_none() {
             result.gaps.push(CompanyFactsMappingGap {
                 period_end: period_end.clone(),
@@ -440,13 +627,18 @@ pub fn map_companyfacts_annual(
             });
         }
         let mut fields = BTreeMap::new();
-        let currency =
-            gaap.and_then(|taxonomy| infer_currency(taxonomy, filing, &period_end, as_of));
+        let currency = gaap
+            .and_then(|taxonomy| infer_currency(taxonomy, filing, &period_end, as_of))
+            .or_else(|| annual_cash.currency(filing, &period_end));
         let duration_starts = gaap.map_or_else(BTreeSet::new, |taxonomy| {
             period_duration_starts(taxonomy, filing, &period_end, currency.as_deref(), as_of)
         });
         for spec in FIELD_SPECS {
-            let failure = if fiscal_year.ambiguous {
+            let failure = if unbound_non_reliance {
+                Some(FieldFailure::Invalid(
+                    "a later withdrawal event lacks verified scope for this annual statement",
+                ))
+            } else if fiscal_year.ambiguous {
                 Some(FieldFailure::Ambiguous(
                     "selected annual accession has conflicting fiscal-year labels",
                     Vec::new(),
@@ -467,54 +659,59 @@ pub fn map_companyfacts_annual(
             } else {
                 None
             };
-            let mapped = if let Some(failure) = failure {
-                Err(failure)
-            } else if let Some(taxonomy) = gaap {
-                map_field(
-                    taxonomy,
-                    spec,
-                    filing,
-                    &period_end,
-                    currency.as_deref(),
-                    as_of,
-                )
+            let scope = gaap.map(|taxonomy| normalized::Scope {
+                gaap: taxonomy,
+                filing,
+                end: &period_end,
+                currency: currency.as_deref(),
+                as_of,
+                documents: Some(&documents),
+            });
+            let mapped = if let Some(failure) = failure.as_ref() {
+                Err(failure.clone())
             } else {
-                Err(FieldFailure::Missing)
+                scope
+                    .as_ref()
+                    .map_or(Err(FieldFailure::Missing), |scope| scope.map(spec))
             };
-            let mut derived_net_income = false;
-            let mapped = match (mapped, gaap) {
-                (
-                    Err(failure @ (FieldFailure::Missing | FieldFailure::Unsupported(_))),
-                    Some(taxonomy),
-                ) if spec.name == "netIncome"
-                    && !fiscal_year.ambiguous
-                    && duration_starts.len() <= 1 =>
-                {
-                    match net_income_from_profit_loss(
-                        taxonomy,
-                        filing,
+            let can_use_primary_statement = matches!(
+                mapped,
+                Err(FieldFailure::Missing
+                    | FieldFailure::Ambiguous(
+                        "software and other intangibles may overlap; distinct investing statement cash rows are unavailable"
+                            | "productive-asset payments are smaller than an individually reported capex component",
+                        _
+                    ))
+            );
+            let mapped = if can_use_primary_statement
+                && failure.is_none()
+                && spec.period == PeriodKind::Duration
+            {
+                let anchor = annual_cashflow::AnnualFlowAnchor {
+                    filing,
+                    currency: currency.as_deref(),
+                    start: duration_starts.iter().next().map(String::as_str),
+                    continuing_operating_cash: (spec.name == "continuingCapitalExpenditure")
+                        .then(|| {
+                            scope
+                                .as_ref()?
+                                .continuing_cash()
+                                .ok()
+                                .map(|cash| cash.amount)
+                        })
+                        .flatten(),
+                };
+                annual_cash
+                    .field(
+                        spec.name,
                         &period_end,
-                        currency.as_deref(),
-                        as_of,
-                        &duration_starts,
-                    ) {
-                        Some(value) => {
-                            derived_net_income = true;
-                            Ok(value)
-                        }
-                        None => Err(failure),
-                    }
-                }
-                (other, _) => other,
+                        &anchor,
+                        matches!(mapped, Err(FieldFailure::Missing)),
+                    )
+                    .map_or(mapped, Ok)
+            } else {
+                mapped
             };
-            if derived_net_income {
-                result.gaps.push(CompanyFactsMappingGap {
-                    period_end: period_end.clone(),
-                    field: spec.name.into(),
-                    code: "sec_companyfacts_net_income_derived".into(),
-                    reason: "NetIncomeLoss is not reported; net income derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest from the same accession and period".into(),
-                });
-            }
             let mapped = match mapped {
                 Ok(value)
                     if SUPPLEMENTAL_FIELDS.contains(&spec.name)
@@ -533,7 +730,25 @@ pub fn map_companyfacts_annual(
                 other => other,
             };
             let observation = match mapped {
-                Ok(value) => sec_value(spec, value),
+                Ok(mut value) => {
+                    if spec.name == "netIncome"
+                        && let Some(reason) = value
+                            .transformations
+                            .iter()
+                            .find(|transformation| transformation.contains("ProfitLoss"))
+                    {
+                        result.gaps.push(CompanyFactsMappingGap {
+                            period_end: period_end.clone(),
+                            field: spec.name.into(),
+                            code: "sec_companyfacts_net_income_derived".into(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    if let Some((_, document)) = restatement {
+                        value.transformations.push(format!("comparative financial statements explicitly restated in accession {}; explanatory-note payload {}", filing.accession, document.hash));
+                    }
+                    sec_value(spec, value)
+                }
                 Err(failure) => {
                     let (code, reason) = if filing.form.ends_with("/A")
                         && failure == FieldFailure::Missing
@@ -554,19 +769,6 @@ pub fn map_companyfacts_annual(
                     sec_missing_value(spec, failure, reason)
                 }
             };
-            if spec.name == "capitalLeaseObligations"
-                && observation.state == SecFactState::Value
-                && observation
-                    .amount
-                    .is_some_and(|amount| amount > Decimal::ZERO)
-            {
-                result.gaps.push(CompanyFactsMappingGap {
-                    period_end: period_end.clone(),
-                    field: spec.name.into(),
-                    code: "sec_companyfacts_lease_bridge_scope_unverified".into(),
-                    reason: "positive finance lease liability is reported, but its overlap with total debt is not established; no financeLeasesOutsideDebt amount is inferred".into(),
-                });
-            }
             fields.insert(spec.name.to_owned(), observation);
         }
         let mut record = SecAnnualRecord {
@@ -576,14 +778,18 @@ pub fn map_companyfacts_annual(
             accession: filing.accession.clone(),
             form: filing.form.clone(),
             filing_date: filing.filing_date.clone(),
-            report_date: period_end,
+            report_date: report_date.into(),
             payload_hash: payload.reference.hash.clone(),
             source: payload.reference.source.clone(),
             retrieved_at: payload.reference.retrieved_at.clone(),
             fields,
             same_accession_share_periods: Vec::new(),
+            current_balance: None,
         };
         if latest_period_end.as_deref() == Some(record.period_end.as_str()) {
+            record.current_balance = gaap.and_then(|taxonomy| {
+                current::current_balance(taxonomy, dei, filings, &documents, &expected_cik, as_of)
+            });
             record.same_accession_share_periods = same_accession_share_periods(
                 gaap,
                 filing,
@@ -591,6 +797,7 @@ pub fn map_companyfacts_annual(
                 &result.sec_annuals,
                 filings,
                 as_of,
+                &documents,
             );
             if record.same_accession_share_periods.is_empty() {
                 result.gaps.push(CompanyFactsMappingGap {
@@ -617,6 +824,7 @@ fn same_accession_share_periods(
     prior_records: &[SecAnnualRecord],
     issuer_filings: &[FilingEvidence],
     as_of: &str,
+    documents: &BTreeMap<String, documents::FilingDocument<'_>>,
 ) -> Vec<SecSharePeriod> {
     let Some(gaap) = gaap else {
         return Vec::new();
@@ -659,7 +867,15 @@ fn same_accession_share_periods(
         Some(spec) => spec,
         None => return Vec::new(),
     };
-    let Ok(prior_values) = map_field(gaap, spec, filing, &prior.period_end, None, as_of) else {
+    let scope = normalized::Scope {
+        gaap,
+        filing,
+        end: &prior.period_end,
+        currency: Some(&current.currency),
+        as_of,
+        documents: Some(documents),
+    };
+    let Ok(prior_values) = scope.map(spec) else {
         return Vec::new();
     };
     let prior_fact = sec_value(spec, prior_values);
@@ -794,6 +1010,7 @@ fn infer_fiscal_year(
         let units: &[&str] = match spec.unit {
             UnitKind::Currency => &[],
             UnitKind::Shares => &["shares"],
+            UnitKind::PerShare => &[],
         };
         for concept in spec.concepts {
             let Some(unit_map) = gaap
@@ -807,6 +1024,7 @@ fn infer_fiscal_year(
                 if match spec.unit {
                     UnitKind::Currency => !valid_currency(unit),
                     UnitKind::Shares => !units.contains(&unit.as_str()),
+                    UnitKind::PerShare => true,
                 } {
                     continue;
                 }
@@ -834,7 +1052,21 @@ fn infer_fiscal_year(
             }
         }
     }
+    let Ok(date) = parse_date(period_end) else {
+        return FiscalYear {
+            value: None,
+            ambiguous: true,
+        };
+    };
+    let year = date.year();
+    let early_year = matches!(date.month(), time::Month::January | time::Month::February);
+    let had_label = !years.is_empty();
+    years.retain(|label| *label == year || (early_year && label.checked_add(1) == Some(year)));
     match years.len() {
+        0 if had_label && !early_year => FiscalYear {
+            value: Some(year),
+            ambiguous: false,
+        },
         0 => FiscalYear {
             value: None,
             ambiguous: false,
@@ -864,15 +1096,55 @@ fn choose_annual_filing(candidates: &[FilingChoice]) -> Vec<FilingChoice> {
         .collect()
 }
 
+fn financial_anchor_present(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> bool {
+    !primary_currencies(gaap, filing, period_end, as_of).is_empty()
+}
+
 fn infer_currency(
     gaap: &Map<String, Value>,
     filing: &FilingChoice,
     period_end: &str,
     as_of: &str,
 ) -> Option<String> {
+    let units = primary_currencies(gaap, filing, period_end, as_of);
+    if units.len() == 1 {
+        units.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn primary_currencies(
+    gaap: &Map<String, Value>,
+    filing: &FilingChoice,
+    period_end: &str,
+    as_of: &str,
+) -> BTreeSet<String> {
     let mut units = BTreeSet::new();
-    for concept in gaap.values() {
-        let Some(unit_map) = concept.get("units").and_then(Value::as_object) else {
+    for tag in [
+        "Assets",
+        "Liabilities",
+        "StockholdersEquity",
+        "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+        "CashAndCashEquivalentsAtCarryingValue",
+        "NetIncomeLoss",
+        "ProfitLoss",
+        "OperatingIncomeLoss",
+        "NetCashProvidedByUsedInOperatingActivities",
+        "Revenues",
+        "SalesRevenueNet",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+    ] {
+        let Some(unit_map) = gaap
+            .get(tag)
+            .and_then(|concept| concept.get("units"))
+            .and_then(Value::as_object)
+        else {
             continue;
         };
         for (unit, rows) in unit_map {
@@ -884,82 +1156,16 @@ fn infer_currency(
             };
             if rows.iter().any(|row| {
                 row_matches_filing(row, filing, period_end, as_of)
-                    && row.get("fp").and_then(Value::as_str) == Some("FY")
+                    && row
+                        .get("start")
+                        .and_then(Value::as_str)
+                        .is_none_or(|start| valid_duration(start, period_end))
             }) {
                 units.insert(unit.clone());
             }
         }
     }
-    if units.len() == 1 {
-        units.into_iter().next()
-    } else {
-        None
-    }
-}
-
-const PROFIT_LOSS_SPEC: FieldSpec = FieldSpec {
-    name: "profitLoss",
-    concepts: &["ProfitLoss"],
-    unit: UnitKind::Currency,
-    period: PeriodKind::Duration,
-    combine: Combine::AgreeingAliases,
-    unsupported: None,
-};
-
-const NONCONTROLLING_SPEC: FieldSpec = FieldSpec {
-    name: "noncontrollingInterestIncome",
-    concepts: &["NetIncomeLossAttributableToNoncontrollingInterest"],
-    unit: UnitKind::Currency,
-    period: PeriodKind::Duration,
-    combine: Combine::AgreeingAliases,
-    unsupported: None,
-};
-
-/// Net income attributable to the parent when `NetIncomeLoss` is absent:
-/// `ProfitLoss` − `NetIncomeLossAttributableToNoncontrollingInterest`. Both
-/// must be present for the exact accession and period and share the anchor
-/// period start; otherwise nothing is derived.
-fn net_income_from_profit_loss(
-    gaap: &Map<String, Value>,
-    filing: &FilingChoice,
-    period_end: &str,
-    currency: Option<&str>,
-    as_of: &str,
-    anchor_starts: &BTreeSet<String>,
-) -> Option<FieldValue> {
-    let profit = map_field(gaap, &PROFIT_LOSS_SPEC, filing, period_end, currency, as_of).ok()?;
-    let minority = map_field(
-        gaap,
-        &NONCONTROLLING_SPEC,
-        filing,
-        period_end,
-        currency,
-        as_of,
-    )
-    .ok()?;
-    if profit.unit != minority.unit
-        || !supplemental_start_matches(&profit, anchor_starts)
-        || !supplemental_start_matches(&minority, anchor_starts)
-    {
-        return None;
-    }
-    let starts: BTreeSet<&str> = profit
-        .values
-        .iter()
-        .chain(minority.values.iter())
-        .filter_map(|fact| fact.start.as_deref())
-        .collect();
-    if starts.len() > 1 {
-        return None;
-    }
-    let amount = profit.amount.checked_sub(minority.amount)?;
-    let mut values = profit.values;
-    values.extend(minority.values);
-    Some(FieldValue {
-        amount,
-        unit: profit.unit,
-        values,
-    })
+    units
 }
 
 /// A supplemental duration field must use the single anchor start when one is
@@ -1039,6 +1245,7 @@ fn map_field(
             "reporting currency is absent or ambiguous",
         ))?,
         UnitKind::Shares => "shares",
+        UnitKind::PerShare => return Err(FieldFailure::Missing),
     };
     let mut fact_values = Vec::new();
     let mut has_absent_tag = false;
@@ -1105,6 +1312,7 @@ fn map_field(
             amount,
             unit: unit.into(),
             values: fact_values,
+            transformations: Vec::new(),
         });
     }
     let starts: BTreeSet<&str> = fact_values
@@ -1134,6 +1342,7 @@ fn map_field(
         amount: sum,
         unit: unit.into(),
         values: fact_values,
+        transformations: Vec::new(),
     })
 }
 
@@ -1170,9 +1379,7 @@ fn concept_value(
     let mut invalid_value = false;
     let mut invalid_period = false;
     for (index, row) in rows.iter().enumerate() {
-        if !row_matches_filing(row, filing, period_end, as_of)
-            || row.get("fp").and_then(Value::as_str) != Some("FY")
-        {
+        if !row_matches_filing(row, filing, period_end, as_of) {
             continue;
         }
         let start = match period_kind {
@@ -1257,7 +1464,13 @@ fn row_matches_filing(row: &Value, filing: &FilingChoice, period_end: &str, as_o
     };
     row.get("end").and_then(Value::as_str) == Some(period_end)
         && row.get("form").and_then(Value::as_str) == Some(filing.form.as_str())
-        && row.get("fp").and_then(Value::as_str) == Some("FY")
+        && match filing.form.as_str() {
+            "10-Q" | "10-Q/A" => matches!(
+                row.get("fp").and_then(Value::as_str),
+                Some("Q1" | "Q2" | "Q3" | "Q4")
+            ),
+            _ => row.get("fp").and_then(Value::as_str) == Some("FY"),
+        }
         && filed == filing.filing_date
         && filed <= as_of
         && canonical_accession(accession).ok().as_deref()
@@ -1423,13 +1636,18 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
             )
         })
         .collect();
-    if spec.combine == Combine::SumComponents {
+    transformations.extend(value.transformations);
+    if spec.combine == Combine::SumComponents && transformations.len() == value.values.len() {
         transformations.push(
             "sum listed concepts once each; same accession, currency, report date, and period"
                 .into(),
         );
     }
-    if spec.name == "netIncome" && concepts.iter().any(|concept| concept == "ProfitLoss") {
+    if spec.name == "netIncome"
+        && concepts
+            .iter()
+            .any(|concept| concept == "NetIncomeLossAttributableToNoncontrollingInterest")
+    {
         transformations.push(
             "NetIncomeLoss not reported: derived as ProfitLoss minus NetIncomeLossAttributableToNoncontrollingInterest"
                 .into(),
@@ -1441,15 +1659,18 @@ fn sec_value(spec: &FieldSpec, value: FieldValue) -> SecFactValue {
                 .into(),
         );
     }
-    if concepts.len() > 1 && spec.combine == Combine::AgreeingAliases {
+    if concepts.len() > 1
+        && spec.combine == Combine::AgreeingAliases
+        && transformations.len() == value.values.len()
+    {
         transformations.push(
             "equivalent concepts agreed exactly; retained all concept and row locations".into(),
         );
     }
     match spec.name {
-        "capitalExpenditure" => transformations.push(
-            "negated positive PP&E payment to store cash outflow as a negative amount".into(),
-        ),
+        "capitalExpenditure" => {
+            transformations.push("store the investing cash outflow as a negative amount".into())
+        }
         "acquisitionsNet" => transformations
             .push("negated acquisition payment to store cash outflow as a negative amount".into()),
         _ => {}
@@ -1482,6 +1703,7 @@ fn sec_missing_value(spec: &FieldSpec, failure: FieldFailure, reason: String) ->
         unit: match spec.unit {
             UnitKind::Currency => "UNKNOWN".into(),
             UnitKind::Shares => "shares".into(),
+            UnitKind::PerShare => "currency_per_share".into(),
         },
         concepts: spec
             .concepts
@@ -1623,26 +1845,793 @@ mod tests {
             .get(field)
     }
 
+    fn archived_annual(filing: &FilingEvidence, body: String) -> crate::error::Result<RawPayload> {
+        let dataset = if filing.amended_annual {
+            Dataset::AnnualReportAmendment
+        } else {
+            Dataset::AnnualReport
+        };
+        RawPayload::new(
+            &format!(
+                "sec/Archives/edgar/data/1/{}/annual.htm",
+                filing.accession.replace('-', "")
+            ),
+            dataset,
+            Some(format!("cik:{CIK}")),
+            "2026-03-01T00:00:00Z",
+            body.into_bytes(),
+        )
+    }
+
     #[test]
-    fn matrix_covers_all_statement_fields_with_explicit_unsupported_rows() {
+    fn presentation_scale_requires_exact_consolidated_context_and_eps_agreement()
+    -> crate::error::Result<()> {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2025, Some(START));
+        let facts = payload(
+            vec![
+                (
+                    "NetIncomeLoss",
+                    "USD",
+                    vec![duration(json!(8_563_000_000_i64))],
+                ),
+                (
+                    "EarningsPerShareDiluted",
+                    "USD/shares",
+                    vec![duration(json!(11.95))],
+                ),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "shares",
+                    vec![duration(json!(716.4))],
+                ),
+            ],
+            json!(1),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let mapped = map_companyfacts_annual(&facts, CIK, &filings, "2025-03-02")?;
+        let unverified = value(&mapped, PERIOD, "weightedAverageShsOutDil").ok_or_else(|| {
+            crate::error::Error::Integrity("share conflict record is missing".into())
+        })?;
+        assert_eq!(unverified.state, SecFactState::Conflict);
+        let html = format!(
+            r#"<xbrli:context id="context"><xbrli:entity><xbrli:identifier>1</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:startDate>{START}</xbrli:startDate><xbrli:endDate>{PERIOD}</xbrli:endDate></xbrli:period></xbrli:context>
+                <h1>Consolidated Statement of Income</h1><table><tr><td>In millions, except per share data</td></tr>
+                <tr><td>Weighted-average shares outstanding diluted</td><td><ix:nonFraction name="us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding" contextRef="context" scale="0" id="shares">716.4</ix:nonFraction></td></tr></table>"#
+        );
+        let [annual] = &filings;
+        let correct = archived_annual(annual, html.clone())?;
+        let documents = [correct.clone()];
+        let verified = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &documents,
+            "2025-03-02",
+        )?;
+        let normalized = value(&verified, PERIOD, "weightedAverageShsOutDil").ok_or_else(|| {
+            crate::error::Error::Integrity("verified share record is missing".into())
+        })?;
+        assert_eq!(normalized.amount, Some(Decimal::from(716_400_000)));
+        assert!(
+            normalized
+                .transformations
+                .iter()
+                .any(|step| step.contains(&correct.reference.hash))
+        );
+        assert!(normalized.locations.iter().any(|location| {
+            location.starts_with("/facts/us-gaap/WeightedAverageNumberOfDilutedSharesOutstanding/")
+        }));
+        let wrong = archived_annual(annual, html.replace(PERIOD, "2024-01-31"))?;
+        let rejected = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[wrong],
+            "2025-03-02",
+        )?;
+        assert_eq!(
+            value(&rejected, PERIOD, "weightedAverageShsOutDil").map(|fact| &fact.state),
+            Some(&SecFactState::Conflict)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonfinancial_amendment_requires_exact_archived_filing_scope() -> crate::error::Result<()> {
+        let facts = payload(
+            vec![(
+                "NetIncomeLoss",
+                "USD",
+                vec![fact(
+                    json!(400),
+                    ACCESSION,
+                    "10-K",
+                    FILED,
+                    PERIOD,
+                    2025,
+                    Some(START),
+                )],
+            )],
+            json!(1),
+        );
+        let amendment = filing("10-K/A", "0000000001-25-000002", "2025-03-15", PERIOD);
+        let text = "<h1>Explanatory Note</h1><p>The amendment is being filed solely to amend Part III. This Amendment does not otherwise change or update any of the disclosures set forth in the Original Form 10-K.</p>";
+        let document = archived_annual(&amendment, text.into())?;
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD), amendment];
+        let map = |documents| {
+            super::map_companyfacts_annual_with_documents(
+                &facts,
+                CIK,
+                &filings,
+                documents,
+                "2025-03-31",
+            )
+        };
+        assert_eq!(
+            value(&map(&[])?, PERIOD, "netIncome").and_then(|fact| fact.amount),
+            None
+        );
+        let mapped = map(&[document])?;
+        assert_eq!(
+            value(&mapped, PERIOD, "netIncome").and_then(|fact| fact.amount),
+            Some(Decimal::from(400))
+        );
+        assert!(
+            mapped
+                .gaps
+                .iter()
+                .any(|gap| gap.code == "sec_companyfacts_nonfinancial_amendment")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_day_narrative_only_amendment_preserves_financial_facts() -> crate::error::Result<()> {
+        let facts = payload(
+            vec![(
+                "NetIncomeLoss",
+                "USD",
+                vec![fact(
+                    json!(400),
+                    ACCESSION,
+                    "10-K",
+                    FILED,
+                    PERIOD,
+                    2025,
+                    Some(START),
+                )],
+            )],
+            json!(1),
+        );
+        let amendment = filing("10-K/A", "0000000001-25-000002", FILED, PERIOD);
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD), amendment.clone()];
+        let text = "<h1>Explanatory Note</h1><p>We are filing this amendment solely for the purpose of correcting a numerical disclosure in management’s discussion and analysis. It does not amend, update or change any other disclosures.</p>";
+        let cases = [
+            (text.to_owned(), Some(Decimal::from(400))),
+            (
+                format!("{text}<p>It supplies restated consolidated financial statements.</p>"),
+                None,
+            ),
+        ];
+        for (html, expected) in cases {
+            let evidence = archived_annual(&amendment, html)?;
+            let mapped = super::map_companyfacts_annual_with_documents(
+                &facts,
+                CIK,
+                &filings,
+                &[evidence],
+                "2025-03-31",
+            )?;
+            assert_eq!(
+                value(&mapped, PERIOD, "netIncome").and_then(|fact| fact.amount),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_comparative_restatement_changes_historical_facts() -> crate::error::Result<()>
+    {
+        let recent = "0000000001-26-000002";
+        let original_end = "2024-12-31";
+        let original = filing("10-K", ACCESSION, FILED, original_end);
+        let later = filing("10-K", recent, "2026-02-18", "2025-12-31");
+        let mut notice = filing("8-K", "0000000001-26-000001", "2026-02-18", "2026-02-18");
+        notice.non_reliance = true;
+        let facts = payload(
+            vec![(
+                "NetIncomeLoss",
+                "USD",
+                vec![
+                    fact(
+                        json!(200),
+                        ACCESSION,
+                        "10-K",
+                        FILED,
+                        original_end,
+                        2024,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(170),
+                        recent,
+                        "10-K",
+                        "2026-02-18",
+                        original_end,
+                        2025,
+                        Some("2024-01-01"),
+                    ),
+                    fact(
+                        json!(210),
+                        recent,
+                        "10-K",
+                        "2026-02-18",
+                        "2025-12-31",
+                        2025,
+                        Some("2025-01-01"),
+                    ),
+                ],
+            )],
+            json!(1),
+        );
+        let document = archived_annual(&later, "<h1>Explanatory Note</h1><p>Previously issued statements for the year ended December 31, 2024 should no longer be relied upon. This report includes restated consolidated financial statements as of and for the year ended December 31, 2024.</p>".into())?;
+        let filings = [original, later, notice];
+        let documents = [document];
+        let early = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &documents,
+            "2026-02-17",
+        )?;
+        assert_eq!(
+            value(&early, original_end, "netIncome").and_then(|fact| fact.amount),
+            Some(Decimal::from(200))
+        );
+        let unavailable = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[],
+            "2026-02-19",
+        )?;
+        assert_eq!(
+            value(&unavailable, original_end, "netIncome").and_then(|fact| fact.amount),
+            None
+        );
+        let updated = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &documents,
+            "2026-02-19",
+        )?;
+        assert_eq!(
+            value(&updated, original_end, "netIncome").and_then(|fact| fact.amount),
+            Some(Decimal::from(170))
+        );
+        assert_eq!(
+            updated
+                .sec_annuals
+                .first()
+                .map(|annual| annual.report_date.as_str()),
+            Some("2025-12-31")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capex_adds_disjoint_software_without_using_foreign_currency_footnotes()
+    -> crate::error::Result<()> {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2025, Some(START));
+        let facts = payload(
+            vec![
+                ("NetIncomeLoss", "USD", vec![duration(json!(700))]),
+                (
+                    "ForeignEarningsRepatriated",
+                    "JPY",
+                    vec![duration(json!(42_000))],
+                ),
+                (
+                    "PaymentsToAcquirePropertyPlantAndEquipment",
+                    "USD",
+                    vec![duration(json!(154))],
+                ),
+                ("PaymentsForSoftware", "USD", vec![duration(json!(835))]),
+            ],
+            json!(1),
+        );
+        let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
+        let mapped = map_companyfacts_annual(&facts, CIK, &filings, "2025-03-02")?;
+        assert_eq!(
+            mapped
+                .sec_annuals
+                .first()
+                .map(|annual| annual.currency.as_str()),
+            Some("USD")
+        );
+        assert_eq!(
+            value(&mapped, PERIOD, "capitalExpenditure").and_then(|fact| fact.amount),
+            Some(Decimal::from(-989))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quarterly_claims_and_cover_shares_bind_to_separate_exact_dates() -> crate::error::Result<()>
+    {
+        let accession = "0000000001-25-000007";
+        let quarter_end = "2025-09-30";
+        let cover_date = "2025-10-31";
+        let filed = "2025-11-04";
+        let quarterly = |amount, end| {
+            let mut row = fact(json!(amount), accession, "10-Q", filed, end, 2025, None);
+            row["fp"] = json!("Q3");
+            row
+        };
+        let annual = fact(
+            json!(100),
+            ACCESSION,
+            "10-K",
+            FILED,
+            PERIOD,
+            2025,
+            Some(START),
+        );
+        let facts = payload(
+            vec![
+                ("NetIncomeLoss", "USD", vec![annual]),
+                ("Assets", "USD", vec![quarterly(2000, quarter_end)]),
+                (
+                    "CashAndCashEquivalentsAtCarryingValue",
+                    "USD",
+                    vec![quarterly(75, quarter_end)],
+                ),
+                (
+                    "LongTermDebtAndCapitalLeaseObligationsCurrent",
+                    "USD",
+                    vec![quarterly(50, quarter_end)],
+                ),
+                (
+                    "LongTermDebtAndCapitalLeaseObligations",
+                    "USD",
+                    vec![quarterly(100, quarter_end)],
+                ),
+                (
+                    "ShortTermBorrowings",
+                    "USD",
+                    vec![quarterly(25, quarter_end)],
+                ),
+            ],
+            json!(1),
+        );
+        let mut body: Value = serde_json::from_slice(&facts.bytes)?;
+        body["facts"]["dei"] = json!({"EntityCommonStockSharesOutstanding":{"units":{"shares":[
+            quarterly(399, quarter_end), quarterly(400, cover_date), quarterly(900, "2025-11-05")
+        ]}}});
+        let facts = RawPayload::new(
+            "sec",
+            Dataset::SecCompanyFacts,
+            Some(format!("cik:{CIK}")),
+            "2026-03-01T00:00:00Z",
+            serde_json::to_vec(&body)?,
+        )?;
+        let filings = [
+            filing("10-K", ACCESSION, FILED, PERIOD),
+            filing("10-Q", accession, filed, quarter_end),
+        ];
+        let before = map_companyfacts_annual(&facts, CIK, &filings, "2025-11-03")?;
+        assert_eq!(
+            before
+                .sec_annuals
+                .first()
+                .and_then(|annual| annual.current_balance.as_ref())
+                .map(|balance| balance.period_end.as_str()),
+            Some(PERIOD)
+        );
+        let after = map_companyfacts_annual(&facts, CIK, &filings, "2025-11-05")?;
+        let current = after
+            .sec_annuals
+            .first()
+            .and_then(|annual| annual.current_balance.as_ref())
+            .ok_or_else(|| crate::error::Error::Integrity("current filing missing".into()))?;
+        assert_eq!(current.period_end, quarter_end);
+        assert_eq!(current.shares_as_of.as_deref(), Some(cover_date));
+        assert_eq!(
+            current
+                .fields
+                .get("commonStockSharesOutstanding")
+                .and_then(|fact| fact.amount),
+            Some(Decimal::from(400))
+        );
+        assert_eq!(
+            current.fields.get("totalDebt").and_then(|fact| fact.amount),
+            Some(Decimal::from(175))
+        );
+        assert_eq!(
+            current
+                .fields
+                .get("financeLeasesOutsideDebt")
+                .and_then(|fact| fact.amount),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(
+            current
+                .fields
+                .get("shortTermInvestments")
+                .and_then(|fact| fact.amount),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn continuing_capex_requires_filing_table_scope() -> crate::error::Result<()> {
+        let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2025, Some(START));
+        let facts = payload(
+            vec![
+                ("NetIncomeLoss", "USD", vec![duration(json!(700))]),
+                (
+                    "PaymentsToAcquirePropertyPlantAndEquipment",
+                    "USD",
+                    vec![duration(json!(154))],
+                ),
+                ("PaymentsForSoftware", "USD", vec![duration(json!(835))]),
+            ],
+            json!(1),
+        );
+        let html = format!(
+            r#"<xbrli:context id="ctx"><xbrli:entity><xbrli:identifier>1</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:startDate>{START}</xbrli:startDate><xbrli:endDate>{PERIOD}</xbrli:endDate></xbrli:period></xbrli:context>
+            <h1>Consolidated Statements of Cash Flows</h1><table><tr><td>Cash flows from investing activities from continuing operations</td></tr>
+            <tr><td>Additions to property and equipment</td><td><ix:nonFraction name="us-gaap:PaymentsToAcquirePropertyPlantAndEquipment" contextRef="ctx" id="ppe">154</ix:nonFraction></td></tr>
+            <tr><td>Additions to software</td><td><ix:nonFraction name="us-gaap:PaymentsForSoftware" contextRef="ctx" id="software">835</ix:nonFraction></td></tr></table>"#
+        );
+        let annual = filing("10-K", ACCESSION, FILED, PERIOD);
+        let documents = [archived_annual(&annual, html.clone())?];
+        let wrong_documents = [archived_annual(
+            &annual,
+            html.replace("from continuing operations", "from discontinued operations"),
+        )?];
+        let filings = [annual];
+        let verified = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &documents,
+            "2025-03-02",
+        )?;
+        assert_eq!(
+            value(&verified, PERIOD, "continuingCapitalExpenditure").and_then(|fact| fact.amount),
+            Some(Decimal::from(-989))
+        );
+        let rejected = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &wrong_documents,
+            "2025-03-02",
+        )?;
+        assert_eq!(
+            value(&rejected, PERIOD, "continuingCapitalExpenditure").and_then(|fact| fact.amount),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_quarter_restores_coherent_claims_and_cover_with_filing_locations()
+    -> crate::error::Result<()> {
+        let accession = "0000000001-25-000015";
+        let report = "2025-09-30";
+        let filed = "2025-11-05";
+        let cover = "2025-10-31";
+        let facts = payload(
+            vec![(
+                "NetIncomeLoss",
+                "USD",
+                vec![fact(
+                    json!(400),
+                    ACCESSION,
+                    "10-K",
+                    FILED,
+                    PERIOD,
+                    2025,
+                    Some(START),
+                )],
+            )],
+            json!(1),
+        );
+        let rows = [
+            (
+                "Cash and cash equivalents",
+                "CashAndCashEquivalentsAtCarryingValue",
+                60,
+            ),
+            ("Short-term investments", "ShortTermInvestments", 0),
+            ("Total current assets", "AssetsCurrent", 60),
+            ("Total assets", "Assets", 300),
+            ("Accounts payable", "AccountsPayableCurrent", 30),
+            ("Current debt", "DebtCurrent", 50),
+            (
+                "Current finance lease liabilities",
+                "FinanceLeaseLiabilityCurrent",
+                10,
+            ),
+            ("Total current liabilities", "LiabilitiesCurrent", 90),
+            ("Long-term debt", "LongTermDebtNoncurrent", 100),
+            (
+                "Noncurrent finance lease liabilities",
+                "FinanceLeaseLiabilityNoncurrent",
+                30,
+            ),
+            ("Total liabilities", "Liabilities", 220),
+            (
+                "Preferred stock, no shares issued and outstanding",
+                "PreferredStockValue",
+                0,
+            ),
+            ("Total stockholders' equity", "StockholdersEquity", 80),
+            (
+                "Total liabilities and stockholders' equity",
+                "LiabilitiesAndStockholdersEquity",
+                300,
+            ),
+        ];
+        let rendered = rows.iter().enumerate().map(|(index, (label, tag, amount))| format!(r#"<tr><td>{label}</td><td><ix:nonFraction name="us-gaap:{tag}" unitRef="USD" contextRef="Q" id="f-{index}">{amount}</ix:nonFraction></td></tr>"#)).collect::<Vec<_>>().join("");
+        let context = |key, instant| {
+            format!(
+                r#"<xbrli:context id="{key}"><xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">{CIK}</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>{instant}</xbrli:instant></xbrli:period></xbrli:context>"#
+            )
+        };
+        let html = format!(
+            r#"<xbrli:unit id="USD"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+            <xbrli:unit id="Shares"><xbrli:measure>xbrli:shares</xbrli:measure></xbrli:unit>{}{}
+            <ix:nonFraction name="dei:EntityCommonStockSharesOutstanding" unitRef="Shares" contextRef="Cover" id="cover">410</ix:nonFraction><table>{rendered}</table>"#,
+            context("Q", report),
+            context("Cover", cover)
+        );
+        let filing = filing("10-Q", accession, filed, report);
+        let source = format!(
+            "sec/Archives/edgar/data/1/{}/annual.htm",
+            accession.replace('-', "")
+        );
+        let quarterly = |content: String| {
+            RawPayload::new(
+                &source,
+                Dataset::QuarterlyReport,
+                Some(format!("cik:{CIK}")),
+                "2026-01-01T00:00:00Z",
+                content.into_bytes(),
+            )
+        };
+        let doc = quarterly(html.clone())?;
+        let filings = [self::filing("10-K", ACCESSION, FILED, PERIOD), filing];
+        let mapped = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[doc.clone()],
+            "2025-12-01",
+        )?;
+        let current = mapped
+            .sec_annuals
+            .first()
+            .and_then(|record| record.current_balance.as_ref())
+            .ok_or_else(|| {
+                crate::error::Error::Integrity("filed quarterly evidence absent".into())
+            })?;
+        for (field, expected) in [
+            ("cashAndCashEquivalents", 60),
+            ("shortTermInvestments", 0),
+            ("totalDebt", 150),
+            ("financeLeasesOutsideDebt", 40),
+            ("preferredStock", 0),
+            ("minorityInterest", 0),
+            ("commonStockSharesOutstanding", 410),
+        ] {
+            let fact = current.fields.get(field).ok_or_else(|| {
+                crate::error::Error::Integrity(format!("missing claimed field {field}"))
+            })?;
+            assert_eq!(fact.amount, Some(Decimal::from(expected)), "{field}");
+            assert!(fact.locations.iter().all(|location| {
+                location.starts_with(&format!("sec-inline:{}#", doc.reference.hash))
+            }));
+        }
+        assert_eq!(current.shares_as_of.as_deref(), Some(cover));
+        let row = |label: &str, tag: &str, id: &str, amount: i64| {
+            format!(
+                r#"<tr><td>{label}</td><td><ix:nonFraction name="us-gaap:{tag}" unitRef="USD" contextRef="Q" id="{id}">{amount}</ix:nonFraction></td></tr>"#
+            )
+        };
+        let published_liquidity = row("Short-term investments", "ShortTermInvestments", "f-1", 0);
+        let subtotal = row("Total current assets", "AssetsCurrent", "f-2", 60);
+        let asset_only = html
+            .replace(
+                &published_liquidity,
+                &row(
+                    "Marketable debt securities (Note 3)",
+                    "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+                    "f-1",
+                    25,
+                ),
+            )
+            .replace(
+                &subtotal,
+                &row("Total current assets", "AssetsCurrent", "f-2", 85),
+            );
+        let asset_only = asset_only.replace(
+            "name=\"us-gaap:LiabilitiesAndStockholdersEquity\" unitRef=\"USD\" contextRef=\"Q\"",
+            "name=\"us-gaap:LiabilitiesAndStockholdersEquity\" unitRef=\"USD\" contextRef=\"OtherIssuer\"",
+        );
+        let asset_only = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[quarterly(asset_only)?],
+            "2025-12-01",
+        )?;
+        let liquid = asset_only
+            .sec_annuals
+            .first()
+            .and_then(|annual| annual.current_balance.as_ref())
+            .and_then(|balance| balance.fields.get("shortTermInvestments"))
+            .and_then(|value| value.amount);
+        assert_eq!(liquid, Some(Decimal::from(25)));
+        let named_in_note = html
+            .replace(
+                &published_liquidity,
+                &row("Investments", "Investments", "f-1", 25),
+            )
+            .replace(
+                &subtotal,
+                &row("Total current assets", "AssetsCurrent", "f-2", 85),
+            )
+            .replace(
+                r#"unitRef="USD" contextRef="Q""#,
+                r#"unitRef="USD" contextRef="Q" scale="3""#,
+            );
+        let named_in_note = format!(
+            "{named_in_note}<p>Cash equivalents consist of deposits and excludes $ 0.025 million and $ 0.100 million of short-term investments as of September 30, 2025 and December 31, 2024, respectively.</p>"
+        );
+        let named_in_note = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[quarterly(named_in_note)?],
+            "2025-12-01",
+        )?;
+        let amount = named_in_note
+            .sec_annuals
+            .first()
+            .and_then(|annual| annual.current_balance.as_ref())
+            .and_then(|balance| balance.fields.get("shortTermInvestments"))
+            .and_then(|value| value.amount);
+        assert_eq!(amount, Some(Decimal::from(25_000)));
+        let marketable = row(
+            "Marketable securities",
+            "MarketableSecuritiesNoncurrent",
+            "marketable",
+            51,
+        );
+        let noncurrent = html
+            .replace(
+                &published_liquidity,
+                &row("Other current assets", "OtherAssetsCurrent", "f-1", 5),
+            )
+            .replace(
+                &subtotal,
+                &format!(
+                    "{}{marketable}",
+                    row("Total current assets", "AssetsCurrent", "f-2", 65)
+                ),
+            );
+        let noncurrent = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[quarterly(noncurrent)?],
+            "2025-12-01",
+        )?;
+        let current = noncurrent
+            .sec_annuals
+            .first()
+            .and_then(|annual| annual.current_balance.as_ref())
+            .ok_or_else(|| {
+                crate::error::Error::Integrity(
+                    "missing balance for noncurrent investments regression".into(),
+                )
+            })?;
+        assert_eq!(
+            current
+                .fields
+                .get("shortTermInvestments")
+                .and_then(|fact| fact.amount),
+            None
+        );
+        assert_eq!(
+            current
+                .fields
+                .get("cashAndCashEquivalents")
+                .and_then(|fact| fact.amount),
+            Some(Decimal::from(60))
+        );
+        let restricted = html
+            .replace(
+                &published_liquidity,
+                &row(
+                    "Marketable securities held in trusts",
+                    "MarketableSecuritiesCurrent",
+                    "f-1",
+                    20,
+                ),
+            )
+            .replace(
+                &subtotal,
+                &row("Total current assets", "AssetsCurrent", "f-2", 80),
+            );
+        let restricted = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[quarterly(restricted)?],
+            "2025-12-01",
+        )?;
+        let current = restricted
+            .sec_annuals
+            .first()
+            .and_then(|annual| annual.current_balance.as_ref())
+            .ok_or_else(|| {
+                crate::error::Error::Integrity(
+                    "missing balance for restricted investments regression".into(),
+                )
+            })?;
+        assert_eq!(
+            current
+                .fields
+                .get("shortTermInvestments")
+                .map(|fact| &fact.state),
+            Some(&SecFactState::Conflict)
+        );
+        let wrong = quarterly(html.replace(CIK, "0000000002"))?;
+        let mapped = super::map_companyfacts_annual_with_documents(
+            &facts,
+            CIK,
+            &filings,
+            &[wrong],
+            "2025-12-01",
+        )?;
+        assert!(
+            mapped
+                .sec_annuals
+                .first()
+                .is_some_and(|record| record.current_balance.is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn matrix_covers_each_source_mapping_once() {
         let names: BTreeSet<&str> = FIELD_SPECS.iter().map(|spec| spec.name).collect();
-        // Twenty original statement fields plus the five Filter 4 cash fields.
-        assert_eq!(FIELD_SPECS.len(), 25);
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), FIELD_SPECS.len());
         assert!(
             super::SUPPLEMENTAL_FIELDS
                 .iter()
                 .all(|name| names.contains(name))
         );
-        assert!(
-            FIELD_SPECS
-                .iter()
-                .all(|spec| { !spec.concepts.is_empty() || spec.unsupported.is_some() })
-        );
+        assert!(FIELD_SPECS.iter().all(|spec| {
+            !spec.concepts.is_empty()
+                || matches!(
+                    spec.name,
+                    "earningsPerShareDiluted"
+                        | "financeLeasesOutsideDebt"
+                        | "continuingCapitalExpenditure"
+                )
+        }));
     }
 
     #[test]
-    fn operating_cash_flow_prefers_the_total_and_falls_back_to_continuing() {
+    fn operating_cash_flow_requires_consolidated_scope() {
         let duration = |amount| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
         let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
         let both = payload(
@@ -1683,7 +2672,11 @@ mod tests {
             return;
         };
         let ocf = value(&mapped, PERIOD, "operatingCashFlow").unwrap();
-        assert_eq!(ocf.amount, Some(Decimal::from(38)));
+        assert_eq!(ocf.state, SecFactState::Missing);
+        assert_eq!(
+            value(&mapped, PERIOD, "continuingOperatingCashFlow").and_then(|fact| fact.amount),
+            Some(Decimal::from(38))
+        );
     }
 
     #[test]
@@ -1749,11 +2742,12 @@ mod tests {
         assert_eq!(lease.unit, "USD");
         assert_eq!(lease.concepts, vec!["FinanceLeaseLiability"]);
         assert_eq!(lease.locations.len(), 1);
-        assert!(mapped.gaps.iter().any(|gap| {
-            gap.period_end == PERIOD
-                && gap.field == "capitalLeaseObligations"
-                && gap.code == "sec_companyfacts_lease_bridge_scope_unverified"
-        }));
+        assert!(
+            mapped
+                .gaps
+                .iter()
+                .any(|gap| { gap.period_end == PERIOD && gap.field == "financeLeasesOutsideDebt" })
+        );
 
         // Real explicit-zero control: Ameriprise Financial FY2025 filing
         // accession 0000820027-26-000016 (Company Facts SHA
@@ -1967,7 +2961,7 @@ mod tests {
         assert!(capex.is_some_and(|fact| {
             fact.transformations
                 .iter()
-                .any(|text| text.contains("negated positive PP&E payment"))
+                .any(|text| text.contains("store the investing cash outflow as a negative amount"))
         }));
     }
 
@@ -2166,6 +3160,7 @@ mod tests {
         let instant = |amount| fact(json!(amount), ACCESSION, "10-K", FILED, PERIOD, 2024, None);
         let payload_data = payload(
             vec![
+                ("Assets", "USD", vec![instant(100)]),
                 ("LongTermDebtCurrent", "USD", vec![instant(2), instant(2)]),
                 ("LongTermDebtNoncurrent", "USD", vec![instant(3)]),
                 ("ShortTermBorrowings", "USD", vec![instant(4)]),
@@ -2183,6 +3178,7 @@ mod tests {
 
         let conflict_payload = payload(
             vec![
+                ("Assets", "USD", vec![instant(100)]),
                 ("LongTermDebtCurrent", "USD", vec![instant(2), instant(7)]),
                 ("LongTermDebtNoncurrent", "USD", vec![instant(3)]),
                 ("ShortTermBorrowings", "USD", vec![instant(4)]),
@@ -2273,7 +3269,7 @@ mod tests {
     }
 
     #[test]
-    fn revenue_and_earnings_non_equivalent_tags_are_not_aliases() {
+    fn corroborated_net_sales_map_but_standalone_profit_does_not() {
         let duration = |amount| {
             fact(
                 json!(amount),
@@ -2302,19 +3298,19 @@ mod tests {
             return;
         };
         assert_eq!(
-            value(&mapped, PERIOD, "revenue").map(|v| &v.state),
-            Some(&SecFactState::Missing)
+            value(&mapped, PERIOD, "revenue").and_then(|v| v.amount),
+            Some(Decimal::from(10))
         );
         assert_eq!(
             value(&mapped, PERIOD, "netIncome").map(|v| &v.state),
             Some(&SecFactState::Missing)
         );
-        assert!(mapped.gaps.iter().any(
-            |gap| gap.field == "revenue" && gap.code == "sec_companyfacts_mapping_unsupported"
-        ));
+
         assert!(
-            mapped.gaps.iter().any(|gap| gap.field == "netIncome"
-                && gap.code == "sec_companyfacts_mapping_unsupported")
+            mapped
+                .gaps
+                .iter()
+                .any(|gap| gap.field == "netIncome" && gap.code == "sec_companyfacts_fact_absent")
         );
     }
 
@@ -2375,7 +3371,10 @@ mod tests {
             |amount: Value| fact(amount, ACCESSION, "10-K", FILED, PERIOD, 2024, Some(START));
         let filings = [filing("10-K", ACCESSION, FILED, PERIOD)];
         let native = payload(
-            vec![("InterestExpense", "USD", vec![duration(json!("12.50"))])],
+            vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
+                ("InterestExpense", "USD", vec![duration(json!("12.50"))]),
+            ],
             json!(1),
         );
         let Some(mapped) = map(&native, &filings, "2025-03-02") else {
@@ -2391,6 +3390,7 @@ mod tests {
 
         let native_with_subtotal = payload(
             vec![
+                ("Revenues", "USD", vec![duration(json!(100))]),
                 ("InterestExpense", "USD", vec![duration(json!(12))]),
                 ("InterestExpenseDebt", "USD", vec![duration(json!(9))]),
             ],
@@ -2413,7 +3413,10 @@ mod tests {
             "InterestAndDebtExpense",
         ] {
             let unsupported = payload(
-                vec![(unsupported_tag, "USD", vec![duration(json!(9))])],
+                vec![
+                    ("Revenues", "USD", vec![duration(json!(100))]),
+                    (unsupported_tag, "USD", vec![duration(json!(9))]),
+                ],
                 json!(1),
             );
             let Some(mapped) = map(&unsupported, &filings, "2025-03-02") else {

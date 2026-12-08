@@ -104,6 +104,16 @@ pub(super) struct Document {
     filing_date: String,
 }
 
+impl From<&FilingEvidence> for Document {
+    fn from(filing: &FilingEvidence) -> Self {
+        Self {
+            accession: filing.accession.clone(),
+            primary: filing.primary_document.clone(),
+            filing_date: filing.filing_date.clone(),
+        }
+    }
+}
+
 pub(super) struct Documents {
     pub annual: Option<Document>,
     pub annual_amendments: Vec<Document>,
@@ -283,6 +293,20 @@ pub(super) fn merge(target: &mut Documents, newer: Documents) {
     select_annual(target);
 }
 
+/// Recover indexed 10-Q rows from the issuer's archived submissions response.
+pub fn companyfacts_quarterly_filings(
+    payload: &RawPayload,
+    cik: &str,
+    as_of: &str,
+) -> Result<Vec<FilingEvidence>> {
+    let documents = index(payload, cik, as_of, as_of)?;
+    Ok(documents
+        .filings
+        .into_iter()
+        .filter(|filing| matches!(filing.form.as_str(), "10-Q" | "10-Q/A"))
+        .collect())
+}
+
 fn parse_filing_rows(
     rows: &Value,
     as_of: &str,
@@ -336,6 +360,7 @@ fn parse_filing_rows(
         let items = column_optional_text(rows, "items", forms.len(), index)?;
         let annual = annual_form_base(form).is_some();
         let proxy = form == "DEF 14A";
+        let quarterly = matches!(form, "10-Q" | "10-Q/A");
         let current_report = matches!(form, "8-K" | "8-K/A");
         if current_report
             && notice_start.is_none_or(|cutoff| filing_date >= cutoff)
@@ -347,14 +372,14 @@ fn parse_filing_rows(
             && items
                 .as_deref()
                 .is_some_and(|value| value.split(',').any(|item| item.trim() == "4.02"));
-        if !(annual || proxy || non_reliance) {
+        if !(annual || quarterly || proxy || non_reliance) {
             continue;
         }
         if let Some(report_date) = report_date.as_deref().filter(|value| !value.is_empty()) {
             validate_date(report_date)?;
-            if annual && report_date > filing_date {
+            if (annual || quarterly) && report_date > filing_date {
                 return Err(Error::Source(
-                    "SEC annual report date is later than its filing date".into(),
+                    "SEC report date is later than its filing date".into(),
                 ));
             }
         }

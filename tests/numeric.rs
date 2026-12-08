@@ -74,6 +74,7 @@ fn sec_record_from_annual(annual: &AnnualRecord, currency: &str) -> SecAnnualRec
         retrieved_at: "2026-12-03T00:00:00Z".into(),
         fields,
         same_accession_share_periods: Vec::new(),
+        current_balance: None,
     }
 }
 
@@ -388,10 +389,15 @@ fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
             .iter()
             .any(|path| path == "/macro_series/CPIAUCSL")
     );
-    let version_022 = screener::numeric::screen_0_2_2(&snapshot, &policy)?;
+    // Historical replay embeds the snapshot's policy identity, even when the
+    // current capture policy changes transport settings.
+    let frozen_snapshot = screener::model::Snapshot {
+        policy_hash: "fb2e520d005b7b3e7c63734dea57940cd26f22d0ade7cbb1c725d4047a7d3d8a".into(),
+        ..snapshot
+    };
+    let version_022 = screener::numeric::screen_0_2_2(&frozen_snapshot, &policy)?;
     assert_eq!(
         sha256(&serde_json::to_vec(&version_022)?),
-        // Fixture snapshot embeds the policy.toml hash; updated when [filter4] was added.
         "413a57ea0ec892e8a3088eeab806bfa5b0da8dcb73239be75f9f5db26301dd2a"
     );
     let version_022_full = version_022
@@ -401,7 +407,7 @@ fn effective_policy_hash_is_used_only_by_current_derivations() -> TestResult {
     assert!(version_022_full.derivations.iter().all(|item| {
         item.source_paths
             .iter()
-            .any(|path| path == &format!("/policy/{}", snapshot.policy_hash))
+            .any(|path| path == &format!("/policy/{}", frozen_snapshot.policy_hash))
     }));
     let version_022_sector = version_022_full
         .derivations

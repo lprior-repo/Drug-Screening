@@ -265,6 +265,57 @@ pub fn load(path: &Path) -> Result<(Policy, Vec<u8>)> {
 }
 
 impl Policy {
+    /// Validate the December 2026 Filter 4 rules while keeping legacy runs replayable.
+    pub fn validate_filter4(&self) -> Result<()> {
+        self.validate()?;
+        let f4 = &self.filter4;
+        f4.validate()?;
+        let caps = [
+            self.margin.tier_a,
+            self.margin.tier_b,
+            self.margin.tier_c,
+            self.margin.provisional_cap,
+        ];
+        if caps
+            .iter()
+            .any(|cap| *cap <= Decimal::ZERO || *cap > Decimal::new(66, 2))
+        {
+            return Err(Error::Invalid(
+                "Filter 4 purchase caps must be positive and at most 66% of intrinsic value".into(),
+            ));
+        }
+        if self.margin.value_shock != Decimal::new(25, 2) {
+            return Err(Error::Invalid(
+                "Filter 4 requires a 25% intrinsic-value stress".into(),
+            ));
+        }
+        if f4.precheck_fraction > Decimal::new(333_333, 6)
+            || f4.fcf_weight != Decimal::TWO
+            || f4.min_fcf_yield < Decimal::new(6, 2)
+            || f4.fcf_spread_over_ig < Decimal::new(15, 3)
+            || f4.normalized_fcf_years != 5
+            || f4.earnings_min_years < 5
+            || f4.epv_min_years < 7
+            || f4.cash_profitability_keep_fraction > Decimal::new(5, 1)
+            || f4.fcf_to_net_income_min < Decimal::new(8, 1)
+            || f4.fcf_ni_years != 3
+            || f4.accruals_worst_fraction < Decimal::new(333_333, 6)
+            || f4.share_growth_max > Decimal::new(2, 2)
+            || f4.share_growth_years != 3
+            || f4.asset_growth_worst_fraction < Decimal::new(2, 1)
+            || f4.defensive_cape > Decimal::from(30)
+            || f4.pe_max > Decimal::from(15)
+            || f4.pe_quality_max > Decimal::from(20)
+            || f4.quality_min_fcf_yield < Decimal::new(5, 2)
+            || f4.trend_bottom_fraction < Decimal::new(2, 1)
+        {
+            return Err(Error::Invalid(
+                "Filter 4 policy weakens a December 2026 rule floor or ceiling".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn sector_group(&self, id: &str, industry: Option<&str>) -> Option<&str> {
         self.issuer_sector_groups
             .get(id)
@@ -335,7 +386,7 @@ impl Policy {
         }
         if !(1..=3).contains(&data.max_attempts)
             || !(1..=60).contains(&data.timeout_seconds)
-            || !(200..=10_000).contains(&data.sec_spacing_ms)
+            || !(105..=10_000).contains(&data.sec_spacing_ms)
             || !(200..=10_000).contains(&data.feed_spacing_ms)
         {
             return Err(Error::Invalid(

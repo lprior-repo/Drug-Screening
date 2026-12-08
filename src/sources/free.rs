@@ -1,9 +1,11 @@
 //! Explicit free SEC/FRED live refresh route. This module never calls FMP.
 
+use std::thread;
+
 use crate::{
     error::{Error, Result},
     model::{
-        Dataset, FailedRefresh, Snapshot, SnapshotMode, validate_date, validate_hash,
+        Dataset, FailedRefresh, MacroSeries, Snapshot, SnapshotMode, validate_date, validate_hash,
         validate_timestamp,
     },
     policy::Policy,
@@ -15,6 +17,8 @@ use super::{
     alpaca::{self, ParsedMarketData},
     collect::Collector,
     enrich, entities,
+    filing_cache::FilingCache,
+    parallel,
     parse::add_gap,
     price_history,
     transport::Provider,
@@ -34,13 +38,11 @@ pub fn refresh_free_sec_into(
     if options.fixture.is_some() {
         return Err(Error::Invalid("free SEC refresh is a live-only route; fixtures are available only to the offline source harness".into()));
     }
-    refresh_free_with_provider(
-        options,
-        policy,
-        policy_hash,
-        stage,
-        Provider::live_free(policy),
-    )
+    let mut provider = Provider::live_free(policy);
+    if options.sec_text == super::SecTextMode::Fetch {
+        provider.use_filing_cache(FilingCache::open(stage.archive_root())?);
+    }
+    refresh_free_with_provider(options, policy, policy_hash, stage, provider)
 }
 
 fn refresh_free_with_provider(
@@ -91,9 +93,8 @@ fn acquire(
     let mut members = membership.members;
     entities::resolve_missing_ciks(&mut members, provider, collector)?;
     let mut entities = entities::collect_free(members, collector)?;
-    acquire_market_data(options, policy, provider, collector, &mut entities)?;
-    enrich::free_entities(options, policy, provider, collector, &mut entities)?;
-    let mut macro_series = enrich::free_macro_series(options, policy, provider, collector)?;
+    let mut macro_series =
+        capture_live_inputs(options, policy, provider, collector, &mut entities)?;
     add_gap(
         &mut collector.gaps,
         None,
@@ -143,15 +144,61 @@ fn acquire(
     })
 }
 
-fn acquire_market_data(
+fn capture_live_inputs(
     options: &RefreshOptions,
     policy: &Policy,
     provider: &mut Provider,
     collector: &mut Collector,
     entities: &mut entities::Entities,
+) -> Result<Vec<MacroSeries>> {
+    let (Some(mut prices), Some(mut macro_data)) = (provider.worker(), provider.worker()) else {
+        acquire_market_data(
+            options,
+            policy,
+            provider,
+            collector,
+            &mut entities.securities,
+        )?;
+        enrich::free_entities(options, policy, provider, collector, &mut entities.issuers)?;
+        return enrich::free_macro_series(options, policy, provider, collector);
+    };
+    let (prices, macro_data, sec) = thread::scope(|scope| {
+        let securities = &mut entities.securities;
+        let prices = thread::Builder::new()
+            .name("alpaca".into())
+            .spawn_scoped(scope, move || {
+                let mut evidence = Collector::new(policy.data.max_attempts, None);
+                let result =
+                    acquire_market_data(options, policy, &mut prices, &mut evidence, securities);
+                (evidence, result)
+            });
+        let macro_data =
+            thread::Builder::new()
+                .name("fred".into())
+                .spawn_scoped(scope, move || {
+                    let mut evidence = Collector::new(policy.data.max_attempts, None);
+                    let result =
+                        enrich::free_macro_series(options, policy, &mut macro_data, &mut evidence);
+                    (evidence, result)
+                });
+        let sec =
+            enrich::free_entities(options, policy, provider, collector, &mut entities.issuers);
+        (parallel::join(prices), parallel::join(macro_data), sec)
+    });
+    let prices = prices.and_then(|(evidence, result)| collector.merge(evidence).and(result));
+    let macro_data =
+        macro_data.and_then(|(evidence, result)| collector.merge(evidence).and(result));
+    sec.and(prices).and(macro_data)
+}
+
+fn acquire_market_data(
+    options: &RefreshOptions,
+    policy: &Policy,
+    provider: &mut Provider,
+    collector: &mut Collector,
+    securities: &mut [entities::SecurityWork],
 ) -> Result<()> {
-    let tickers: Vec<String> = entities
-        .securities
+    let tickers: Vec<String> = securities
         .iter()
         .map(|work| work.security.ticker.clone())
         .collect();
@@ -164,15 +211,28 @@ fn acquire_market_data(
         .checked_mul(366)
         .ok_or_else(|| Error::Limit("split-history range".into()))?;
     let split_start = offset_date(&options.as_of, split_days)?;
-    let mut data = alpaca::acquire_free_market_data(
+    let batches = parallel::collect(
         provider,
         collector,
-        &tickers,
-        &price_start,
-        &split_start,
-        &options.as_of,
+        8,
+        policy.data.max_attempts,
+        tickers.chunks(alpaca::MAX_SYMBOLS_PER_BAR_QUERY),
+        |symbols, provider, collector| {
+            alpaca::acquire_free_market_data(
+                provider,
+                collector,
+                symbols,
+                &price_start,
+                &split_start,
+                &options.as_of,
+            )
+        },
     )?;
-    for work in &mut entities.securities {
+    let mut data = batches
+        .into_iter()
+        .flatten()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for work in securities.iter_mut() {
         let ticker = &work.security.ticker;
         match data.remove(ticker) {
             Some(ParsedMarketData {
@@ -233,9 +293,14 @@ fn acquire_market_data(
             }
         }
     }
-    let mut history =
-        price_history::acquire_monthly_history(provider, collector, &tickers, &options.as_of)?;
-    for work in &mut entities.securities {
+    let mut history = price_history::acquire_monthly_history(
+        provider,
+        collector,
+        &tickers,
+        &options.as_of,
+        policy.data.max_attempts,
+    )?;
+    for work in securities {
         work.security.price_history = history.remove(&work.security.ticker);
     }
     Ok(())

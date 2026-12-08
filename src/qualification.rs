@@ -280,7 +280,7 @@ pub fn qualify(
                 )));
             };
             group.attempts = group.attempts.saturating_add(1);
-            let docs = load_documents(store, data, issuer.id.as_str())?;
+            let docs = load_documents(store, data, issuer)?;
             let filing = docs.annual.as_ref().and_then(|doc| {
                 annual_filing_for_source(&doc.source, &issuer.filings, issuer.cik.as_deref())
             });
@@ -767,22 +767,47 @@ struct Documents {
     annual: Option<Document>,
     proxy: Option<Document>,
 }
-fn load_documents(store: &Store, data: &Snapshot, issuer_id: &str) -> Result<Documents> {
+fn load_documents(
+    store: &Store,
+    data: &Snapshot,
+    issuer: &crate::model::Issuer,
+) -> Result<Documents> {
     let mut docs = Documents::default();
+    let latest_annual_period = issuer
+        .filings
+        .iter()
+        .filter(|filing| {
+            !filing.amended_annual
+                && annual_form_base(&filing.form).is_some()
+                && filing.filing_date <= data.as_of
+        })
+        .filter_map(|filing| filing.report_date.as_deref())
+        .max();
     for dataset in [Dataset::AnnualReport, Dataset::Proxy] {
         let reference = data
             .payloads
             .iter()
             .filter(|payload| {
                 payload.dataset == dataset
-                    && payload.subject.as_deref() == Some(issuer_id)
+                    && payload.subject.as_deref() == Some(issuer.id.as_str())
                     && successful_attribution(
                         data,
                         payload.dataset.clone(),
-                        issuer_id,
+                        &issuer.id,
                         &payload.hash,
                         &payload.source,
                     )
+                    && (dataset != Dataset::AnnualReport
+                        || annual_filing_for_source(
+                            &payload.source,
+                            &issuer.filings,
+                            issuer.cik.as_deref(),
+                        )
+                        .is_some_and(|filing| {
+                            !filing.amended_annual
+                                && latest_annual_period.is_some()
+                                && filing.report_date.as_deref() == latest_annual_period
+                        }))
             })
             .max_by(|a, b| a.retrieved_at.cmp(&b.retrieved_at));
         if let Some(reference) = reference {
@@ -832,13 +857,6 @@ fn load_annual_amendments(
         return Err(Error::NotFound(
             "latest indexed annual period is unresolved; no annual source can be advanced".into(),
         ));
-    }
-    let attempts_present = data.attempts.iter().any(|attempt| {
-        attempt.dataset == Dataset::AnnualReportAmendment
-            && attempt.subject.as_deref() == Some(issuer.id.as_str())
-    });
-    if !attempts_present {
-        return Ok(Vec::new());
     }
     let Some(cik) = issuer.cik.as_deref() else {
         return Err(Error::NotFound(
@@ -891,11 +909,27 @@ fn load_annual_amendments(
             "selected annual body has a nonannual form".into(),
         ));
     };
+    let unindexed_attempt = data.attempts.iter().any(|attempt| {
+        attempt.dataset == Dataset::AnnualReportAmendment
+            && attempt.subject.as_deref() == Some(issuer.id.as_str())
+            && !issuer.filings.iter().any(|filing| {
+                filing.amended_annual
+                    && filing.filing_date <= data.as_of
+                    && archive_source_matches(&attempt.source, cik, filing)
+            })
+    });
+    if unindexed_attempt {
+        return Err(Error::Integrity(format!(
+            "annual amendment attempt for {} has no indexed amendment source",
+            issuer.id
+        )));
+    }
     let mut applicable: Vec<&FilingEvidence> = issuer
         .filings
         .iter()
         .filter(|filing| {
             filing.amended_annual
+                && filing.filing_date <= data.as_of
                 && annual_form_base(&filing.form) == Some(base_form)
                 && filing.report_date.as_deref() == Some(period)
         })
@@ -903,11 +937,6 @@ fn load_annual_amendments(
     applicable.sort_by(|left, right| {
         (&left.filing_date, &left.accession).cmp(&(&right.filing_date, &right.accession))
     });
-    if applicable.is_empty() {
-        return Err(Error::Integrity(
-            "annual amendment attempt has no exact-period index row".into(),
-        ));
-    }
     if applicable.len() > 4 {
         return Err(Error::Limit(
             "same-period annual amendments exceed the qualification bound".into(),

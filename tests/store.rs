@@ -269,6 +269,75 @@ fn staged_snapshot_publishes_with_the_original_canonical_identity() -> Result<()
 }
 
 #[test]
+fn quarterly_supplement_preserves_frozen_inputs_and_checks_exact_accession() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut parent = draft()?;
+    parent
+        .snapshot
+        .issuers
+        .first_mut()
+        .ok_or_else(|| Error::Integrity("missing test issuer".into()))?
+        .filings
+        .push(FilingEvidence {
+            form: "10-Q".into(),
+            accession: "0000000001-26-000001".into(),
+            filing_date: "2026-11-01".into(),
+            report_date: Some("2026-09-30".into()),
+            primary_document: "quarter.htm".into(),
+            items: None,
+            amended_annual: false,
+            non_reliance: false,
+        });
+    let id = store.publish(parent)?;
+    let original = store.verify(&id)?;
+    let number = |source| {
+        RawPayload::new(
+            source,
+            Dataset::QuarterlyReport,
+            Some(ISSUER.into()),
+            CAPTURE,
+            b"<html>test body</html>".to_vec(),
+        )
+    };
+    let mut stage = store.begin_stage()?;
+    let wrong = number("sec/Archives/edgar/data/1/000000000126000099/quarter.htm")?;
+    let mut invalid = original.clone();
+    invalid.payloads.push(stage.put_payload(&wrong)?);
+    invalid.attempts.push(attempt(&wrong));
+    assert!(
+        store
+            .publish_sec_filing_supplement(&id, invalid, &stage)
+            .is_err()
+    );
+    assert!(store.payload_bytes(&wrong.reference.hash).is_err());
+
+    let right = number("sec/Archives/edgar/data/1/000000000126000001/quarter.htm")?;
+    let mut candidate = original.clone();
+    candidate.payloads.push(stage.put_payload(&right)?);
+    candidate.attempts.push(attempt(&right));
+    let mut wrong_roster = candidate.clone();
+    wrong_roster.universe.membership_complete = true;
+    assert!(
+        store
+            .publish_sec_filing_supplement(&id, wrong_roster, &stage)
+            .is_err()
+    );
+    let result = store.publish_sec_filing_supplement(&id, candidate, &stage)?;
+    let published = store.verify(&result)?;
+    assert_eq!(
+        published.derived_from_snapshot.as_deref(),
+        Some(id.as_str())
+    );
+    assert_eq!(published.securities, original.securities);
+    assert_eq!(published.macro_series, original.macro_series);
+    assert_eq!(published.policy_hash, original.policy_hash);
+    assert_eq!(store.payload_bytes(&right.reference.hash)?, right.bytes);
+    assert_eq!(store.verify(&id)?, original);
+    Ok(())
+}
+
+#[test]
 fn same_accession_share_comparison_is_preserved_and_validated_in_manifest() -> Result<()> {
     let mut candidate = draft()?;
     let facts = raw(
@@ -338,6 +407,7 @@ fn same_accession_share_comparison_is_preserved_and_validated_in_manifest() -> R
             retrieved_at: CAPTURE.into(),
             fields: BTreeMap::from([("weightedAverageShsOutDil".into(), prior_fact)]),
             same_accession_share_periods: Vec::new(),
+            current_balance: None,
         },
         SecAnnualRecord {
             fiscal_year: Some(2025),
@@ -363,6 +433,7 @@ fn same_accession_share_comparison_is_preserved_and_validated_in_manifest() -> R
                     fact: current_fact,
                 },
             ],
+            current_balance: None,
         },
     ];
 
@@ -475,6 +546,7 @@ fn sec_derived_snapshot_reuses_raw_objects_and_indexes_exact_queryable_rows() ->
         source: companyfacts.reference.source.clone(),
         retrieved_at: CAPTURE.into(),
         same_accession_share_periods: Vec::new(),
+        current_balance: None,
         fields: BTreeMap::from([
             (
                 "revenue".into(),

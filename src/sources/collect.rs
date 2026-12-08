@@ -74,6 +74,18 @@ impl<'a> Collector<'a> {
                 None => provider.fetch(request)?,
             };
             match delivery {
+                Delivery::Cached(body) => {
+                    let index = self.keep(request, &source, body)?;
+                    let hash = self.payload(index)?.reference.hash.clone();
+                    self.attempt(
+                        request,
+                        &source,
+                        AttemptState::Success,
+                        Some(hash),
+                        "SEC filing cache hit; original retrieval retained".into(),
+                    )?;
+                    return Ok(Some(index));
+                }
                 Delivery::Received { body, status } => {
                     let index = self.keep(request, &source, body)?;
                     let hash = self.payload(index)?.reference.hash.clone();
@@ -237,6 +249,67 @@ impl<'a> Collector<'a> {
         Ok((payload, &mut self.gaps))
     }
 
+    /// Commit a completed worker's evidence in capture order.
+    pub fn merge(&mut self, other: Collector<'_>) -> Result<()> {
+        self.attempts
+            .len()
+            .checked_add(other.attempts.len())
+            .filter(|count| *count < MAX_ATTEMPTS_RECORDED)
+            .ok_or_else(|| Error::Limit("recorded fetch-attempt count".into()))?;
+        self.attempts
+            .try_reserve(other.attempts.len())
+            .map_err(|_| Error::Limit("attempt allocation".into()))?;
+        self.gaps
+            .try_reserve(other.gaps.len())
+            .map_err(|_| Error::Limit("gap allocation".into()))?;
+        other
+            .payloads
+            .into_iter()
+            .try_for_each(|payload| self.record_payload(payload).map(|_| ()))?;
+        self.attempts.extend(other.attempts);
+        self.gaps.extend(other.gaps);
+        Ok(())
+    }
+
+    /// Records a symbol present in a parsed batch without another HTTP call.
+    pub fn attribute_batch_subject(&mut self, batch: &RawPayload, ticker: &str) -> Result<()> {
+        self.preflight()?;
+        self.references
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("batch payload reference allocation".into()))?;
+        self.attempts
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("batch attribution attempt allocation".into()))?;
+
+        let mut reference = batch.reference.clone();
+        reference.subject = Some(ticker.into());
+        if let Some(stage) = self.staging.as_deref_mut() {
+            stage.attribute_batch_subject(&batch.reference, &reference)?;
+        } else {
+            self.payloads
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch payload allocation".into()))?;
+            self.bytes = self
+                .bytes
+                .checked_add(reference.bytes)
+                .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
+            self.payloads.push(RawPayload {
+                reference: reference.clone(),
+                bytes: batch.bytes.clone(),
+            });
+        }
+        self.attempts.push(FetchAttempt {
+            source: reference.source.clone(),
+            dataset: reference.dataset.clone(),
+            subject: reference.subject.clone(),
+            state: AttemptState::Success,
+            payload_hash: Some(reference.hash.clone()),
+            detail: "Symbol observed in the archived batch response".into(),
+        });
+        self.references.push(reference);
+        Ok(())
+    }
+
     pub fn parse_gap(&mut self, request: &Request, error: &Error) -> Result<()> {
         let code = match error {
             Error::Source(detail) if detail.starts_with("provider error object") => {
@@ -322,6 +395,10 @@ impl<'a> Collector<'a> {
             &body.retrieved_at,
             body.bytes,
         )?;
+        self.record_payload(payload)
+    }
+
+    fn record_payload(&mut self, payload: RawPayload) -> Result<usize> {
         let bytes = self
             .bytes
             .checked_add(payload.reference.bytes)

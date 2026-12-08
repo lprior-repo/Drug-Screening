@@ -56,6 +56,15 @@ struct Frozen {
     answers: Vec<ArtifactRef>,
     owners: Vec<ArtifactRef>,
     extraction: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter4: Option<FrozenFilter4>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FrozenFilter4 {
+    context: Option<screener::filter4::F4Context>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior: Option<ArtifactRef>,
 }
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -343,6 +352,7 @@ struct RunOptions<'a> {
     framework: Option<&'a Path>,
     note: Option<String>,
     cycle_path: Option<&'a Path>,
+    f4_context: Option<&'a Path>,
 }
 fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
     let RunOptions {
@@ -352,6 +362,7 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
         framework,
         note,
         cycle_path,
+        f4_context,
     } = options;
     let snap = store.verify(id)?;
     let policy = match policy_path {
@@ -360,6 +371,12 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
             .map_err(|_| Error::Integrity("policy must be UTF-8".into()))?,
     };
     let registry = text_file(registry_path, 1024 * 1024)?;
+    let f4_context = f4_context
+        .map(|path| -> Result<screener::filter4::F4Context> {
+            Ok(serde_json::from_slice(&super::read_bounded(path)?)?)
+        })
+        .transpose()?;
+    let run_revised_filter4 = f4_context.is_some() || snap.mode == model::SnapshotMode::Live;
     let reg = if let Some(path) = framework {
         QuestionRegistry::from_toml_with_framework(&registry, &text_file(path, 1024 * 1024)?)?
     } else {
@@ -383,6 +400,30 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
         owner_text(value)?;
     }
     let mut archive = Archive::open(root)?;
+    let filter4 = if run_revised_filter4 {
+        let policy_hash = model::sha256(policy.as_bytes());
+        let prior = super::previous_week(&root.join("weekly"), &snap.as_of, &policy_hash)?
+            .map(|prior| {
+                if store.verify_manifest(&prior.snapshot_id)?.as_of != prior.as_of {
+                    return Err(Error::Integrity(
+                        "prior Filter 4 date differs from its archived snapshot".into(),
+                    ));
+                }
+                archive.put(
+                    ArtifactKind::Note,
+                    &format!("f4/prior/{}", prior.snapshot_id),
+                    Some(&prior.snapshot_id),
+                    &serde_json::to_vec(&prior)?,
+                )
+            })
+            .transpose()?;
+        Some(FrozenFilter4 {
+            context: f4_context,
+            prior,
+        })
+    } else {
+        None
+    };
     let mut answers = Vec::new();
     let mut owners = Vec::new();
     let registry_hash = reg.canonical_hash()?;
@@ -407,6 +448,7 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
         answers,
         owners,
         extraction,
+        filter4,
     };
     let result = engine::compute(store, &archive, &snap, &inputs)?;
     let previous = archive.current(ArtifactKind::Run, "reports")?;
@@ -450,6 +492,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
             framework,
             cycle_note,
             cycle_answers,
+            f4_context,
         } => freeze(
             root,
             store,
@@ -460,6 +503,7 @@ pub(super) fn execute(root: &Path, store: &Store, cmd: Command) -> Result<()> {
                 framework: framework.as_deref(),
                 note: cycle_note,
                 cycle_path: cycle_answers.as_deref(),
+                f4_context: f4_context.as_deref(),
             },
         ),
         Command::Pack {
@@ -566,6 +610,12 @@ fn log_decision(root: &Path, run: &str, ticker: &str, action: Action, reason: &s
         ));
     }
     if matches!(action, Action::Accept) {
+        if saved.result.mode == model::SnapshotMode::Live && saved.inputs.filter4.is_none() {
+            return Err(Error::Invalid(
+                "freeze a new run with revised Filter 4 evidence before accepting a live security"
+                    .into(),
+            ));
+        }
         let registry = QuestionRegistry::from_frozen_toml(&saved.inputs.registry)?;
         if registry.questions.iter().any(|q| {
             q.answer_required && q.run_level && !saved.inputs.cycle_answers.contains_key(&q.id)

@@ -1349,6 +1349,107 @@ fn status_name(s: &Status) -> &'static str {
     }
 }
 
+/// The revised price screen is an additional condition for owner readiness.
+/// Legacy price/split, research and reconciliation requirements still apply.
+pub fn require_revised_filter4(
+    run: &mut RunResult,
+    price_screen: &crate::filter4::F4Run,
+    policy: &Policy,
+) -> Result<()> {
+    use crate::filter4::{F4_SCHEMA_VERSION, F4Status};
+
+    if price_screen.schema_version != F4_SCHEMA_VERSION
+        || price_screen.snapshot_id != run.snapshot_id
+        || price_screen.policy_hash != run.policy_hash
+        || price_screen.as_of != run.as_of
+    {
+        return Err(Error::Integrity(
+            "Filter 4 belongs to a different frozen run".into(),
+        ));
+    }
+    let prices = price_screen
+        .securities
+        .iter()
+        .map(|item| ((item.ticker.as_str(), item.issuer_id.as_str()), item))
+        .collect::<BTreeMap<_, _>>();
+    let blocked = price_screen
+        .review_items
+        .iter()
+        .filter(|item| item.blocking)
+        .map(|item| item.ticker.as_str())
+        .collect::<BTreeSet<_>>();
+    for company in &mut run.companies {
+        let item = prices
+            .get(&(company.ticker.as_str(), company.issuer_id.as_str()))
+            .ok_or_else(|| Error::Integrity("security missing from revised Filter 4".into()))?;
+        let revised_trigger = item
+            .valuation
+            .trigger_price
+            .filter(|trigger| *trigger > Decimal::ZERO);
+        let approved = item.status == F4Status::Pass
+            && !blocked.contains(company.ticker.as_str())
+            && item.price.is_some()
+            && item.price == company.price.amount()
+            && item
+                .price
+                .zip(revised_trigger)
+                .is_some_and(|(price, trigger)| price <= trigger);
+        if let Some(revised_trigger) = revised_trigger {
+            let research_limit = revised_trigger
+                .checked_mul(policy.margin.research_band)
+                .ok_or_else(|| Error::Invalid("revised research-price range overflow".into()))?;
+            if let NumericValue::Amount(legacy_trigger) = &mut company.trigger {
+                *legacy_trigger = (*legacy_trigger).min(revised_trigger);
+            }
+            if let NumericValue::Amount(legacy_limit) = &mut company.research_price {
+                *legacy_limit = (*legacy_limit).min(research_limit);
+            }
+            company.distance_to_trigger =
+                signed_distance(company.price.amount(), company.trigger.amount());
+            for choice in &mut company.choices {
+                choice.trigger = choice.trigger.min(revised_trigger);
+                choice.research_price = choice.research_price.min(research_limit);
+            }
+        }
+        for choice in &mut company.choices {
+            choice.eligible = choice.eligible && approved;
+        }
+        if approved {
+            continue;
+        }
+        company.reasons.push(format!(
+            "Revised Filter 4 is not cleared for purchase ({})",
+            item.status.label()
+        ));
+        company.provisional_trigger = company.trigger.amount().is_some();
+        if company.status == Status::ReadyForDecision {
+            company.status = Status::DeepReview;
+        }
+    }
+    run.status_counts.clear();
+    for company in &run.companies {
+        let count = run
+            .status_counts
+            .entry(status_name(&company.status).into())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    run.members_at_or_below_trigger = run
+        .companies
+        .iter()
+        .filter(|company| company.choices.iter().any(|choice| choice.eligible))
+        .count();
+    Ok(())
+}
+
+fn trigger_label(company: &CompanyResult) -> &'static str {
+    match (company.trigger.amount(), company.provisional_trigger) {
+        (Some(_), false) => " (confirmed)",
+        (Some(_), true) => " (provisional)",
+        (None, _) => "",
+    }
+}
+
 pub fn summary(run: &RunResult) -> Result<String> {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1361,22 +1462,35 @@ pub fn summary(run: &RunResult) -> Result<String> {
             "LIVE"
         }
     ));
+    let ready = run
+        .companies
+        .iter()
+        .filter(|x| x.status == Status::ReadyForDecision)
+        .map(|x| x.ticker.as_str())
+        .collect::<Vec<_>>();
     lines.push(format!(
         "Ready for decision: {}",
-        run.companies
-            .iter()
-            .filter(|x| x.status == Status::ReadyForDecision)
-            .map(|x| x.ticker.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        if ready.is_empty() {
+            "none".into()
+        } else {
+            ready.join(", ")
+        }
     ));
-    lines.push("Nearest trigger:".into());
-    let mut ranked: Vec<_> = run.companies.iter().collect();
+    let mut ranked: Vec<_> = run
+        .companies
+        .iter()
+        .filter(|company| company.distance_to_trigger.amount().is_some())
+        .collect();
     ranked.sort_by(|a, b| {
         distance_sort(&a.distance_to_trigger)
             .cmp(&distance_sort(&b.distance_to_trigger))
             .then(a.ticker.cmp(&b.ticker))
     });
+    if ranked.is_empty() {
+        lines.push("No comparable entry thresholds.".into());
+    } else {
+        lines.push("Nearest trigger:".into());
+    }
     for x in ranked.iter().take(20) {
         let lens_label = x.chosen_lens.as_deref().unwrap_or("none");
         let sector_label = if x.metrics.simple_sector_value {
@@ -1385,16 +1499,12 @@ pub fn summary(run: &RunResult) -> Result<String> {
             ""
         };
         lines.push(format!(
-            "  {} | {} | price {} trigger {} {} | lens {}{} | distance {}",
+            "  {} | {} | price {} trigger {}{} | lens {}{} | distance {}",
             x.ticker,
             status_name(&x.status),
             display(&x.price),
             display(&x.trigger),
-            if x.provisional_trigger {
-                "(provisional)"
-            } else {
-                "(confirmed)"
-            },
+            trigger_label(x),
             lens_label,
             sector_label,
             distance_display(&x.distance_to_trigger)
@@ -1435,14 +1545,10 @@ pub fn explain(run: &RunResult, ticker: &str) -> Result<String> {
     let mut out = vec![
         format!("{} | {}", x.ticker, status_name(&x.status)),
         format!(
-            "Price {} | trigger {} {} | distance {} | research band {} | lens {}",
+            "Price {} | trigger {}{} | distance {} | research band {} | lens {}",
             display(&x.price),
             display(&x.trigger),
-            if x.provisional_trigger {
-                "(provisional)"
-            } else {
-                "(confirmed)"
-            },
+            trigger_label(x),
             distance_display(&x.distance_to_trigger),
             display(&x.research_price),
             x.chosen_lens.as_deref().unwrap_or("none")

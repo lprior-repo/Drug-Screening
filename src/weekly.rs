@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
-    filter4::{F4Run, F4Status, Gate, SecurityResult},
+    filter4::{F4Run, F4Status, Gate, SecurityResult, TimingState},
 };
 
 pub const ANSWERS_SCHEMA_VERSION: u32 = 1;
@@ -125,7 +125,15 @@ fn dated(value: Option<Decimal>, date: Option<&str>) -> String {
     match (value, date) {
         (Some(v), Some(d)) => format!("{}% ({d})", v.round_dp(2)),
         (Some(v), None) => format!("{}%", v.round_dp(2)),
-        _ => "missing (set FRED_API_KEY)".into(),
+        (None, Some(date)) => format!("stale (latest {date})"),
+        (None, None) => "missing".into(),
+    }
+}
+
+fn label<'a>(value: Option<&'a str>, absent: &'a str) -> &'a str {
+    match value {
+        Some(value) => value,
+        None => absent,
     }
 }
 
@@ -159,6 +167,115 @@ fn failed_gates(item: &SecurityResult) -> String {
         .join(", ")
 }
 
+fn outcome(pass: Option<bool>) -> &'static str {
+    match pass {
+        Some(true) => "passes",
+        Some(false) => "fails",
+        None => "unverified",
+    }
+}
+
+fn timing(item: &SecurityResult) -> &'static str {
+    match item.trend.state {
+        Some(TimingState::Confirmed) => "confirmed",
+        Some(TimingState::Weak) => "weak trend",
+        Some(TimingState::WaitForStabilization) => {
+            "waiting for stabilization at a lower entry price"
+        }
+        Some(TimingState::Unverified) | None => "unverified",
+    }
+}
+
+fn candidate_evidence(item: &SecurityResult, blockers: &[&str]) -> String {
+    let anchor = &item.anchors;
+    let alternatives = &item.alternatives;
+    let mut facts = vec![
+        format!(
+            "P/E {} (limit {}, {}), bond spread {} ({}), EV/EBIT {} (own range {}–{}, {} fiscal closes, peer median {}, {} peers)",
+            plain(anchor.normalized_pe, 2),
+            plain(anchor.pe_limit_applied, 2),
+            outcome(anchor.pe_passes),
+            percent(anchor.earnings_yield_spread),
+            outcome(anchor.earnings_yield_passes),
+            plain(anchor.ev_to_ebit, 2),
+            plain(anchor.ev_to_ebit_own_min, 2),
+            plain(anchor.ev_to_ebit_own_max, 2),
+            anchor.ev_to_ebit_own_years,
+            plain(anchor.ev_to_ebit_peer_median, 2),
+            anchor.ev_to_ebit_peers,
+        ),
+        format!(
+            "FCF yield spreads over IG {}, 3-month Treasury {}, other qualifying issuers {} ({} comparisons)",
+            percent(alternatives.fcf_spread_over_ig),
+            percent(alternatives.fcf_spread_over_tbill),
+            percent(alternatives.fcf_spread_over_median_passer),
+            alternatives.comparable_issuers,
+        ),
+        format!(
+            "Discount after 25% value shock {}, stressed value {}, stressed trigger {}, timing {}",
+            percent(item.valuation.stress_discount),
+            money(item.valuation.stressed_intrinsic_value_per_share),
+            money(item.valuation.stress_trigger_price),
+            timing(item),
+        ),
+    ];
+    facts.extend(item.reasons.iter().chain(&item.caveats).cloned());
+    if !blockers.is_empty() {
+        facts.push(format!("Open blockers ({})", blockers.join(", ")));
+    }
+    cell(&facts.join(". "))
+}
+
+fn render_factor_coverage(out: &mut String, run: &F4Run) -> Result<()> {
+    let factors = [
+        "Normalized free-cash-flow yield",
+        "Operating cash-flow yield",
+        "EBITDA / enterprise value",
+        "Normalized earnings yield",
+        "Net payout yield",
+        "Book / price (diagnostic)",
+    ];
+    let mut covered: [BTreeSet<&str>; 6] = std::array::from_fn(|_| BTreeSet::new());
+    let mut complete = BTreeSet::new();
+    let mut standard = BTreeSet::new();
+    for item in run
+        .securities
+        .iter()
+        .filter(|item| item.sector_group == "standard")
+    {
+        standard.insert(&item.issuer_id);
+        let metrics = &item.metrics;
+        let values = [
+            metrics.normalized_fcf_yield,
+            metrics.operating_cash_flow_yield,
+            metrics.ebitda_to_ev,
+            metrics.normalized_earnings_yield,
+            metrics.net_payout_yield,
+            metrics.book_to_price,
+        ];
+        for (value, issuers) in values.iter().zip(&mut covered) {
+            if value.is_some() {
+                issuers.insert(&item.issuer_id);
+            }
+        }
+        if values.iter().take(5).all(Option::is_some) {
+            complete.insert(&item.issuer_id);
+        }
+    }
+    writeln!(
+        out,
+        "\n| Factor coverage | Standard issuers ({} total) |\n|---|---:|",
+        standard.len()
+    )
+    .map_err(|_| Error::Invalid("report formatting".into()))?;
+    for (factor, issuers) in factors.iter().zip(covered) {
+        writeln!(out, "| {factor} | {} |", issuers.len())
+            .map_err(|_| Error::Invalid("report formatting".into()))?;
+    }
+    writeln!(out, "| All five ranking factors | {} |", complete.len())
+        .map_err(|_| Error::Invalid("report formatting".into()))
+}
+
 /// Render the weekly report. `previous` is last week's run, if any.
 pub fn render(
     run: &F4Run,
@@ -186,19 +303,59 @@ pub fn render(
     )?;
 
     w(&mut out, "## Bottom line\n\n".into())?;
+    let mut blockers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for item in run.review_items.iter().filter(|item| item.blocking) {
+        blockers.entry(&item.ticker).or_default().push(&item.code);
+    }
     let passes: Vec<&SecurityResult> = run
         .securities
         .iter()
-        .filter(|item| item.status == F4Status::Pass)
+        .filter(|item| {
+            item.status == F4Status::Pass && !blockers.contains_key(item.ticker.as_str())
+        })
         .collect();
     let blocking = run.review_items.iter().filter(|item| item.blocking).count();
-    if let Some(cash) = &run.cash_recommendation {
+    let issuers = run
+        .securities
+        .iter()
+        .map(|item| &item.issuer_id)
+        .collect::<BTreeSet<_>>();
+    let ranked = run
+        .securities
+        .iter()
+        .fold(0, |count, item| count.max(item.ranking.ranked));
+    w(
+        &mut out,
+        format!(
+            "{} listings across {} issuers. {ranked} issuers ranked.\n\n",
+            run.securities.len(),
+            issuers.len()
+        ),
+    )?;
+    if let Some(source) = &run.roster_source {
+        let status = if run.roster_membership_complete == Some(true) {
+            "membership verified"
+        } else {
+            "membership provisional"
+        };
+        w(&mut out, format!("Roster {} ({status}).\n\n", cell(source)))?;
+    }
+    if let Some(cash) = run
+        .cash_recommendation
+        .as_deref()
+        .filter(|_| passes.is_empty())
+    {
         w(&mut out, format!("{cash}\n\n"))?;
+    } else if passes.is_empty() {
+        w(
+            &mut out,
+            "No verified Filter 4 passes. See coverage and open evidence below.\n\n".into(),
+        )?;
     } else {
         w(
             &mut out,
             format!(
-                "{} {} Filter 4 at today's price. Each still needs Filters 5 and 7 (and Filters 1–3 cards) before any purchase.\n\n",
+                "{} {} Filter 4 at the recorded close. Before a purchase, verify all seven filters and record the owner decision.\n\n",
                 passes.len(),
                 if passes.len() == 1 {
                     "company passes"
@@ -208,10 +365,21 @@ pub fn render(
             ),
         )?;
     }
+    if let Some(minimum) = run
+        .minimum_ranked_issuers
+        .filter(|minimum| ranked < *minimum)
+    {
+        w(
+            &mut out,
+            format!(
+                "The cheapest-third test requires at least {minimum} comparable issuers. Any positions in the smaller cohort are for research.\n\n"
+            ),
+        )?;
+    }
     w(
         &mut out,
         format!(
-            "{blocking} open question{} block a result; {} more are context for the AI pass.\n\n",
+            "{blocking} open question{} block a result. {} more are research notes.\n\n",
             if blocking == 1 { "" } else { "s" },
             run.review_items.len().saturating_sub(blocking)
         ),
@@ -228,7 +396,7 @@ pub fn render(
     };
     for (label, value) in [
         (
-            "Investment-grade yield",
+            "Investment-grade effective yield (BAMLC0A0CMEY)",
             dated(m.ig_yield, m.ig_yield_date.as_deref()),
         ),
         (
@@ -236,19 +404,19 @@ pub fn render(
             dated(m.treasury_10y, m.treasury_10y_date.as_deref()),
         ),
         (
-            "3-month T-bill",
-            dated(m.tbill_3m, m.tbill_3m_date.as_deref()),
+            "3-month Treasury",
+            format!(
+                "{} ({})",
+                dated(m.tbill_3m, m.tbill_3m_date.as_deref()),
+                label(m.tbill_series.as_deref(), "yield basis unverified"),
+            ),
         ),
         (
             "CAPE used",
             format!(
                 "{} ({})",
                 plain(m.cape_used, 1),
-                if m.owner_cape.is_some() {
-                    m.owner_cape_source.as_deref().unwrap_or("owner")
-                } else {
-                    "computed from the screened companies"
-                }
+                label(m.owner_cape_source.as_deref(), "source unverified")
             ),
         ),
         (
@@ -260,10 +428,24 @@ pub fn render(
             ),
         ),
         (
-            "Index earnings yield (screened companies)",
+            "Screened-universe earnings yield (diagnostic)",
             percent(m.universe_earnings_yield),
         ),
-        ("Market stance", defensive.into()),
+        (
+            "Verified S&P 500 earnings yield",
+            format!(
+                "{} ({})",
+                percent(m.verified_sp500_earnings_yield),
+                label(
+                    m.verified_sp500_earnings_yield_source.as_deref(),
+                    "source missing"
+                ),
+            ),
+        ),
+        (
+            "Market stance",
+            format!("{} ({})", defensive, m.defensive_reason),
+        ),
         ("FCF-yield hurdle", percent(m.fcf_yield_hurdle)),
     ] {
         w(&mut out, format!("| {label} | {} |\n", cell(&value)))?;
@@ -292,36 +474,42 @@ pub fn render(
             )?;
         }
         w(&mut out, "\n".into())?;
+        for item in &passes {
+            w(
+                &mut out,
+                format!("- **{}** {}\n", item.ticker, candidate_evidence(item, &[])),
+            )?;
+        }
+        w(&mut out, "\n".into())?;
     }
 
     let mut watch: Vec<&SecurityResult> = run
         .securities
         .iter()
-        .filter(|item| matches!(item.status, F4Status::WatchPrice | F4Status::WatchTrend))
+        .filter(|item| {
+            matches!(item.status, F4Status::WatchPrice | F4Status::WatchTrend)
+                && above_trigger(item).is_some()
+        })
         .collect();
     watch.sort_by(|a, b| {
         above_trigger(a)
-            .cmp(&above_trigger(b))
+            .map(|distance| distance.abs())
+            .cmp(&above_trigger(b).map(|distance| distance.abs()))
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
     if !watch.is_empty() {
         w(
             &mut out,
             format!(
-                "## Watchlist ({} total, nearest to trigger first)\n\n| Ticker | Company | Price | Trigger | Above trigger | FCF yield | 12-month change | Why waiting |\n|---|---|---:|---:|---:|---:|---:|---|\n",
+                "## Watchlist ({} with entry thresholds)\n\n| Ticker | Company | Price | Trigger | Distance to trigger | FCF yield | 12-month change | Status | Timing |\n|---|---|---:|---:|---:|---:|---:|---|---|\n",
                 watch.len()
             ),
         )?;
         for item in watch.iter().take(WATCHLIST_ROWS) {
-            let why = if item.status == F4Status::WatchTrend {
-                "price passes; trend in weakest fifth"
-            } else {
-                "price above trigger"
-            };
             w(
                 &mut out,
                 format!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                     item.ticker,
                     cell(&item.name),
                     money(item.price),
@@ -329,8 +517,19 @@ pub fn render(
                     percent(above_trigger(item)),
                     percent(item.metrics.normalized_fcf_yield),
                     percent(item.trend.twelve_month_return),
-                    why
+                    item.status.label(),
+                    timing(item)
                 ),
+            )?;
+        }
+        w(&mut out, "\n".into())?;
+        for item in watch.iter().take(WATCHLIST_ROWS) {
+            let open = blockers
+                .get(item.ticker.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            w(
+                &mut out,
+                format!("- **{}** {}\n", item.ticker, candidate_evidence(item, open)),
             )?;
         }
         w(&mut out, "\n".into())?;
@@ -383,15 +582,21 @@ pub fn render(
         w(&mut out, "\n".into())?;
     }
 
-    if let Some(previous) = previous {
-        let before: BTreeMap<&str, F4Status> = previous
+    if let Some(previous) = previous.filter(|previous| {
+        previous.as_of < run.as_of
+            && previous.schema_version == run.schema_version
+            && previous.engine_version == run.engine_version
+            && previous.policy_hash == run.policy_hash
+    }) {
+        let identity = |item: &SecurityResult| (item.ticker.clone(), item.issuer_id.clone());
+        let before: BTreeMap<_, F4Status> = previous
             .securities
             .iter()
-            .map(|item| (item.ticker.as_str(), item.status))
+            .map(|item| (identity(item), item.status))
             .collect();
         let mut changes = Vec::new();
         for item in &run.securities {
-            match before.get(item.ticker.as_str()) {
+            match before.get(&identity(item)) {
                 Some(old) if *old != item.status => changes.push(format!(
                     "- {}: {} → {}",
                     item.ticker,
@@ -402,9 +607,9 @@ pub fn render(
                 _ => {}
             }
         }
-        let current: BTreeSet<&str> = run.securities.iter().map(|i| i.ticker.as_str()).collect();
-        for ticker in before.keys() {
-            if !current.contains(ticker) {
+        let current: BTreeSet<_> = run.securities.iter().map(identity).collect();
+        for (ticker, issuer_id) in before.keys() {
+            if !current.contains(&(ticker.clone(), issuer_id.clone())) {
                 changes.push(format!("- {ticker}: left the screened universe"));
             }
         }
@@ -454,11 +659,23 @@ pub fn render(
 
     w(
         &mut out,
-        "## Coverage\n\n| Status | Companies |\n|---|---:|\n".into(),
+        "## Coverage\n\n| Status | Listings |\n|---|---:|\n".into(),
     )?;
-    for (status, count) in &run.status_counts {
+    let mut counts = BTreeMap::<_, usize>::new();
+    for item in &run.securities {
+        let status = if item.status == F4Status::Pass && blockers.contains_key(item.ticker.as_str())
+        {
+            F4Status::ReviewRequired
+        } else {
+            item.status
+        };
+        let count = counts.entry(status.label()).or_default();
+        *count = count.saturating_add(1);
+    }
+    for (status, count) in counts {
         w(&mut out, format!("| {status} | {count} |\n"))?;
     }
+    render_factor_coverage(&mut out, run)?;
     let mut missing: BTreeMap<String, usize> = BTreeMap::new();
     for item in run
         .securities

@@ -9,7 +9,7 @@
 //! enough for the P/E exception) becomes a named review item for the weekly AI
 //! pass or the owner. Review items never change a status by themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -17,11 +17,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{Error, Result},
-    model::{FinancialBasis, Issuer, Observation, Security, Snapshot},
+    model::{
+        FinancialBasis, Issuer, Observation, SecFactState, Security, ShareCountBasis, Snapshot,
+        SnapshotMode,
+    },
     policy::Policy,
 };
 
-pub const F4_SCHEMA_VERSION: u32 = 1;
+#[cfg(test)]
+mod gates_tests;
+
+mod comparisons;
+mod decision;
+mod review;
+mod share_classes;
+mod timing;
+mod trap_evidence;
+mod valuation;
+pub use review::{
+    Approval, AssetGrowthException, CertaintyTier, CurrentClaims, DilutionException, F4Context,
+    FinancialValuation, GrowthReview, HistoricalEvEbit, MispricingCause, MispricingReview,
+    QualityReview, RiskReview, TrendReview, ValuationReview, Verified, VerifiedMarket,
+    VerifiedSecurity,
+};
+
+pub const F4_SCHEMA_VERSION: u32 = 2;
 const MAX_YEARS: usize = 10;
 
 // ---------------------------------------------------------------------------
@@ -83,6 +103,10 @@ impl Gate {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CheapnessMetrics {
     pub normalized_fcf_yield: Option<Decimal>,
+    /// Optimistic ceiling for a missing normalized FCF yield when all five
+    /// operating cash flows are known and unavailable outlays can only reduce FCF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcf_yield_upper_bound: Option<Decimal>,
     pub operating_cash_flow_yield: Option<Decimal>,
     pub ebitda_to_ev: Option<Decimal>,
     pub normalized_earnings_yield: Option<Decimal>,
@@ -110,6 +134,20 @@ pub struct ValueTrapGates {
     pub asset_growth: Gate,
 }
 
+/// A filed annual cash-flow bridge used in the normalized EPV cycle.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EpvYearEvidence {
+    pub period_end: String,
+    pub continuing_operations: bool,
+    pub reported_operating_cash_flow: Decimal,
+    pub cash_flow_adjustment: Option<Decimal>,
+    pub cash_interest_after_tax: Decimal,
+    pub maintenance_capex: Decimal,
+    pub reported_net_income: Decimal,
+    pub cpi_factor: Decimal,
+    pub real_distributable_operating_cash: Decimal,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Valuation {
     pub ncav_per_share: Option<Decimal>,
@@ -124,11 +162,25 @@ pub struct Valuation {
     pub roic: Option<Decimal>,
     pub fcf_to_net_income: Option<Decimal>,
     pub epv_years: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epv_cycle: Vec<EpvYearEvidence>,
+    #[serde(default)]
+    pub normalized_cycle_net_income: Option<Decimal>,
+    #[serde(default)]
+    pub normalized_cycle_distributable_cash: Option<Decimal>,
     pub margin_cap: Decimal,
     pub trigger_price: Option<Decimal>,
     pub price_to_value: Option<Decimal>,
-    /// Price still at or below value if value were 25% lower.
+    /// True when the current price still meets the full required margin under the value shock.
     pub survives_25pct_error: Option<bool>,
+    #[serde(default)]
+    pub stress_discount: Option<Decimal>,
+    #[serde(default)]
+    pub stressed_intrinsic_value_per_share: Option<Decimal>,
+    #[serde(default)]
+    pub stress_trigger_price: Option<Decimal>,
+    #[serde(default)]
+    pub reproduction_cost_per_share: Option<Decimal>,
     pub net_net: Option<bool>,
 }
 
@@ -141,14 +193,24 @@ pub struct AnchorResults {
     pub pe_passes: Option<bool>,
     pub ev_to_ebit: Option<Decimal>,
     pub ev_to_ebit_own_median: Option<Decimal>,
+    #[serde(default)]
+    pub ev_to_ebit_own_min: Option<Decimal>,
+    #[serde(default)]
+    pub ev_to_ebit_own_max: Option<Decimal>,
+    #[serde(default)]
+    pub ev_to_ebit_own_source: Option<String>,
     pub ev_to_ebit_own_years: usize,
     pub ev_to_ebit_peer_median: Option<Decimal>,
     pub ev_to_ebit_peers: usize,
     pub earnings_yield_spread: Option<Decimal>,
     pub earnings_yield_passes: Option<bool>,
     pub net_payout_positive: Option<bool>,
+    #[serde(default)]
+    pub net_payout_sustainable: Option<bool>,
     pub pe_times_pb: Option<Decimal>,
     pub pe_times_pb_applicable: bool,
+    #[serde(default)]
+    pub pe_times_pb_exemption: Option<String>,
     pub pe_times_pb_passes: Option<bool>,
     pub price_to_tangible_book: Option<Decimal>,
     pub return_on_tangible_equity: Option<Decimal>,
@@ -159,12 +221,27 @@ pub struct Alternatives {
     pub fcf_spread_over_ig: Option<Decimal>,
     pub fcf_spread_over_tbill: Option<Decimal>,
     pub fcf_spread_over_median_passer: Option<Decimal>,
+    #[serde(default)]
+    pub comparable_issuers: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Trend {
     pub twelve_month_return: Option<Decimal>,
     pub bottom_fifth: Option<bool>,
+    #[serde(default)]
+    pub state: Option<TimingState>,
+    #[serde(default)]
+    pub stabilization_required: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingState {
+    Confirmed,
+    Weak,
+    Unverified,
+    WaitForStabilization,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -178,6 +255,8 @@ pub struct SecurityResult {
     pub price: Option<Decimal>,
     pub shares: Option<Decimal>,
     pub market_cap: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_cap_lower_bound: Option<Decimal>,
     pub enterprise_value: Option<Decimal>,
     pub annual_years: usize,
     pub latest_fiscal_period: Option<String>,
@@ -218,6 +297,12 @@ pub struct MarketContext {
     pub owner_cape_source: Option<String>,
     pub cape_used: Option<Decimal>,
     pub universe_earnings_yield: Option<Decimal>,
+    #[serde(default)]
+    pub verified_sp500_earnings_yield: Option<Decimal>,
+    #[serde(default)]
+    pub verified_sp500_earnings_yield_source: Option<String>,
+    #[serde(default)]
+    pub tbill_series: Option<String>,
     pub defensive: Option<bool>,
     pub defensive_reason: String,
     pub fcf_yield_hurdle: Option<Decimal>,
@@ -231,10 +316,20 @@ pub struct F4Run {
     pub as_of: String,
     pub policy_hash: String,
     pub market: MarketContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_membership_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_ranked_issuers: Option<usize>,
     pub status_counts: BTreeMap<String, usize>,
     pub cash_recommendation: Option<String>,
     pub securities: Vec<SecurityResult>,
     pub review_items: Vec<ReviewItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<F4Context>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_timing_snapshot_id: Option<String>,
 }
 
 /// Owner-supplied market inputs that the snapshot does not carry.
@@ -311,22 +406,24 @@ fn fmt(value: Option<Decimal>) -> String {
 
 #[derive(Clone, Debug, Default)]
 struct Year {
-    fiscal_year: i32,
     period_end: String,
     /// Splits on or before this date are already reflected in the reported
     /// share count: the filing date for SEC records (a 10-K restates shares
     /// for splits between year-end and filing), the period end otherwise.
     share_basis_date: String,
-    revenue: Option<Decimal>,
     operating_income: Option<Decimal>,
     net_income: Option<Decimal>,
+    common_net_income: Option<Decimal>,
     shares: Option<Decimal>,
-    interest: Option<Decimal>,
+    diluted_eps: Option<Decimal>,
+    cash_interest: Option<Decimal>,
     cash: Option<Decimal>,
     short_investments: Option<Decimal>,
     debt: Option<Decimal>,
     leases: Option<Decimal>,
+    leases_outside_debt: Option<Decimal>,
     minority: Option<Decimal>,
+    preferred: Option<Decimal>,
     equity: Option<Decimal>,
     goodwill: Option<Decimal>,
     intangibles: Option<Decimal>,
@@ -336,12 +433,19 @@ struct Year {
     depreciation: Option<Decimal>,
     /// Positive magnitude of capital spending.
     capex: Option<Decimal>,
-    /// Positive magnitude of acquisition spending.
-    acquisitions: Option<Decimal>,
+    acquisition_share_consideration: Option<Decimal>,
     operating_cash_flow: Option<Decimal>,
+    continuing_operating_cash_flow: Option<Decimal>,
+    discontinued_operating_cash_flow: Option<Decimal>,
+    continuing_net_income: Option<Decimal>,
+    discontinued_net_income: Option<Decimal>,
+    continuing_capex: Option<Decimal>,
+    continuing_cash_scope_conflict: bool,
     dividends: Option<Decimal>,
     buybacks: Option<Decimal>,
     issuance: Option<Decimal>,
+    current_balance: Option<crate::model::SecCurrentBalance>,
+    verified_current_claims: Option<Decimal>,
 }
 
 impl Year {
@@ -349,23 +453,13 @@ impl Year {
         sub(self.operating_cash_flow?, self.capex?)
     }
 
-    /// Cash, short-term investments and the debt-like claims, as one bridge.
-    /// Missing leases or minority interest count as zero and are named as
-    /// caveats by the caller; missing cash or debt leaves the bridge missing.
-    fn net_claims(&self) -> Option<Decimal> {
-        let claims = add(
-            add(self.debt?, self.leases.unwrap_or(Decimal::ZERO))?,
-            self.minority.unwrap_or(Decimal::ZERO),
-        )?;
-        let liquid = add(self.cash?, self.short_investments.unwrap_or(Decimal::ZERO))?;
-        sub(claims, liquid)
-    }
-
-    fn tangible_equity(&self) -> Option<Decimal> {
-        sub(
-            sub(self.equity?, self.goodwill.unwrap_or(Decimal::ZERO))?,
-            self.intangibles.unwrap_or(Decimal::ZERO),
-        )
+    fn scoped_operating_cash_flow(&self, continuing: bool) -> Option<Decimal> {
+        if continuing {
+            self.continuing_operating_cash_flow
+                .filter(|_| !self.continuing_cash_scope_conflict)
+        } else {
+            self.operating_cash_flow
+        }
     }
 }
 
@@ -380,47 +474,75 @@ fn magnitude(value: Option<Decimal>) -> Option<Decimal> {
 }
 
 fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
-    let records: Vec<(crate::model::AnnualRecord, Option<String>)> =
-        if basis == Some(&FinancialBasis::SecCompanyFacts) {
-            issuer
-                .sec_annuals
-                .iter()
-                .filter_map(|record| {
-                    record
-                        .as_annual_record()
-                        .map(|annual| (annual, Some(record.filing_date.clone())))
-                })
-                .collect()
-        } else {
-            issuer
-                .annuals
-                .iter()
-                .cloned()
-                .map(|annual| (annual, None))
-                .collect()
-        };
+    let records: Vec<_> = if basis == Some(&FinancialBasis::SecCompanyFacts) {
+        issuer
+            .sec_annuals
+            .iter()
+            .filter_map(|record| {
+                let annual = record.as_annual_record().or_else(|| {
+                    // The exact period is usable even when fiscal labels were absent.
+                    let mut dated = record.clone();
+                    dated.fiscal_year = record.period_end.get(..4)?.parse().ok();
+                    dated.as_annual_record()
+                })?;
+                Some((
+                    annual,
+                    Some(record.filing_date.clone()),
+                    record.current_balance.clone(),
+                    [
+                        "continuingOperatingCashFlow",
+                        "continuingCapitalExpenditure",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        record
+                            .fields
+                            .get(*key)
+                            .is_some_and(|fact| fact.state == SecFactState::Conflict)
+                    }),
+                ))
+            })
+            .collect()
+    } else {
+        issuer
+            .annuals
+            .iter()
+            .cloned()
+            .map(|annual| (annual, None, None, false))
+            .collect()
+    };
     let mut by_year = BTreeMap::new();
-    for (record, filed) in records {
+    for (record, filed, current_balance, continuing_cash_scope_conflict) in records {
         if record.currency != "USD" {
             continue;
         }
         let fields = &record.fields;
         let year = Year {
-            fiscal_year: record.fiscal_year,
             period_end: record.period_end.clone(),
-            share_basis_date: filed
-                .filter(|date| date.as_str() >= record.period_end.as_str())
-                .unwrap_or_else(|| record.period_end.clone()),
-            revenue: field(fields, &["revenue"]),
+            share_basis_date: match filed {
+                Some(date) if date.as_str() >= record.period_end.as_str() => date,
+                _ => record.period_end.clone(),
+            },
             operating_income: field(fields, &["operatingIncome"]),
             net_income: field(fields, &["netIncome"]),
+            common_net_income: field(fields, &["commonNetIncome"]),
             shares: field(fields, &["weightedAverageShsOutDil"]),
-            interest: magnitude(field(fields, &["interestExpense"])),
+            diluted_eps: field(
+                fields,
+                &[
+                    "earningsPerShareDiluted",
+                    "dilutedEarningsPerShare",
+                    "epsDiluted",
+                ],
+            ),
+            cash_interest: field(fields, &["interestPaid"]).filter(|value| *value >= Decimal::ZERO),
             cash: field(fields, &["cashAndCashEquivalents"]),
             short_investments: field(fields, &["shortTermInvestments"]),
             debt: field(fields, &["totalDebt"]),
             leases: field(fields, &["capitalLeaseObligations"]),
+            leases_outside_debt: field(fields, &["financeLeasesOutsideDebt"]),
             minority: field(fields, &["minorityInterest"]),
+            preferred: field(fields, &["preferredStock"]),
             equity: field(fields, &["totalStockholdersEquity"]),
             goodwill: field(fields, &["goodwill"]),
             intangibles: field(fields, &["intangibleAssets"]),
@@ -429,8 +551,18 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
             total_assets: field(fields, &["totalAssets"]),
             depreciation: magnitude(field(fields, &["depreciationAndAmortization"])),
             capex: magnitude(field(fields, &["capitalExpenditure"])),
-            acquisitions: magnitude(field(fields, &["acquisitionsNet"])),
+            acquisition_share_consideration: field(
+                fields,
+                &["stockConsiderationForBusinessAcquisitions"],
+            )
+            .filter(|amount| *amount >= Decimal::ZERO),
             operating_cash_flow: field(fields, &["operatingCashFlow"]),
+            continuing_operating_cash_flow: field(fields, &["continuingOperatingCashFlow"]),
+            discontinued_operating_cash_flow: field(fields, &["discontinuedOperatingCashFlow"]),
+            continuing_net_income: field(fields, &["continuingNetIncome"]),
+            discontinued_net_income: field(fields, &["discontinuedNetIncome"]),
+            continuing_capex: magnitude(field(fields, &["continuingCapitalExpenditure"])),
+            continuing_cash_scope_conflict,
             dividends: magnitude(field(fields, &["dividendPayments", "dividendsPaid"])),
             buybacks: magnitude(field(
                 fields,
@@ -440,8 +572,17 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
                 fields,
                 &["shareIssuanceProceeds", "commonStockIssued"],
             )),
+            current_balance,
+            verified_current_claims: None,
         };
-        by_year.insert(record.fiscal_year, year);
+        by_year
+            .entry(record.period_end)
+            .and_modify(|prior: &mut Year| {
+                if year.share_basis_date > prior.share_basis_date {
+                    *prior = year.clone();
+                }
+            })
+            .or_insert(year);
     }
     let mut years: Vec<Year> = by_year.into_values().collect();
     let excess = years.len().saturating_sub(MAX_YEARS);
@@ -452,14 +593,24 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
 /// Product of split ratios with a date strictly after `after` and on or
 /// before `through`. Returns `None` when a ratio is unreadable.
 fn split_factor(security: &Security, after: &str, through: &str) -> Option<Decimal> {
-    let mut factor = Decimal::ONE;
-    for split in &security.splits {
-        if split.date.as_str() > after && split.date.as_str() <= through {
-            let ratio = div(split.numerator.amount()?, split.denominator.amount()?)?;
-            factor = mul(factor, ratio)?;
-        }
+    if after > through {
+        return None;
     }
-    Some(factor)
+    security
+        .splits
+        .iter()
+        .filter(|split| split.date.as_str() > after && split.date.as_str() <= through)
+        .try_fold(Decimal::ONE, |factor, split| {
+            let numerator = split
+                .numerator
+                .amount()
+                .filter(|value| *value > Decimal::ZERO)?;
+            let denominator = split
+                .denominator
+                .amount()
+                .filter(|value| *value > Decimal::ZERO)?;
+            mul(factor, div(numerator, denominator)?)
+        })
 }
 
 /// Sector group from an SEC SIC label (`SIC dddd Name`). Balance-sheet
@@ -481,16 +632,14 @@ enum SplitCheck {
     Unavailable,
 }
 
-/// Cross-check recorded split events against Alpaca's raw and split-adjusted
-/// monthly closes. For any month m, raw ÷ adjusted is the product of splits
-/// after m's end up to when the bars were fetched. So the splits between the
-/// end of the month before the basis month and the end of the price month are
-/// (raw ÷ adjusted at the earlier month) ÷ (raw ÷ adjusted at the price
-/// month); they must match the recorded split events over the same window
-/// within 2% (adjusted closes are rounded). Starting a month early covers a
-/// split later in the filing month; dividing by the price month cancels
-/// splits after the price date on a backdated run.
-fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) -> SplitCheck {
+/// Ratios of raw to split-adjusted closes cancel splits outside their
+/// bracket. Compare with recorded events over that same bracket.
+fn split_cross_check(
+    security: &Security,
+    basis_date: &str,
+    price_date: &str,
+    as_of: &str,
+) -> SplitCheck {
     let Some(history) = security.price_history.as_ref().filter(|h| h.complete) else {
         return SplitCheck::Unavailable;
     };
@@ -499,7 +648,7 @@ fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) ->
         .and_then(month_index)
         .and_then(|index| index.checked_sub(1))
         .and_then(month_label);
-    let (Some(previous), Some(current)) = (previous, price_date.get(..7)) else {
+    let Some(previous) = previous else {
         return SplitCheck::Unavailable;
     };
     let ratio_at = |month: &str| -> Option<Decimal> {
@@ -507,24 +656,45 @@ fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) ->
             bars.iter()
                 .find(|bar| bar.month == month)
                 .map(|bar| bar.close)
+                .filter(|close| *close > Decimal::ZERO)
         };
         div(
             find(&history.raw_monthly)?,
             find(&history.split_adjusted_monthly)?,
         )
     };
-    let Some(implied) = ratio_at(&previous)
-        .zip(ratio_at(current))
-        .and_then(|(earlier, now)| div(earlier, now))
-    else {
+    let Some(previous_session) = month_last_session(&previous) else {
         return SplitCheck::Unavailable;
     };
-    // "-31" sorts after every day of its month.
-    let Some(recorded) = split_factor(
-        security,
-        &format!("{previous}-31"),
-        &format!("{current}-31"),
-    ) else {
+    let daily = (security.price_date.as_deref() == Some(price_date))
+        .then_some(())
+        .and_then(|()| {
+            history
+                .daily_endpoints
+                .iter()
+                .find(|close| close.date == price_date)
+        })
+        .filter(|close| {
+            close.split_adjusted_close > Decimal::ZERO
+                && history.payload_hashes.contains(&close.payload_hash)
+        })
+        .and_then(|close| div(usd_price(security)?, close.split_adjusted_close))
+        .map(|ratio| (ratio, price_date.to_owned()));
+    let endpoint = daily.or_else(|| {
+        let current = price_date.get(..7)?;
+        let last_session = month_last_session(current)?;
+        if last_session.as_str() > as_of {
+            return None;
+        }
+        Some((ratio_at(current)?, last_session))
+    });
+    let Some((endpoint_ratio, endpoint_date)) = endpoint else {
+        return SplitCheck::Unavailable;
+    };
+    let Some(implied) = ratio_at(&previous).and_then(|earlier| div(earlier, endpoint_ratio)) else {
+        return SplitCheck::Unavailable;
+    };
+    let Some(recorded) = split_factor(security, &previous_session, &endpoint_date) else {
         return SplitCheck::Disagrees("a recorded split ratio is unreadable".into());
     };
     let tolerance = Decimal::new(2, 2);
@@ -535,11 +705,16 @@ fn split_cross_check(security: &Security, basis_date: &str, price_date: &str) ->
         SplitCheck::Agrees
     } else {
         SplitCheck::Disagrees(format!(
-            "split records disagree: split-adjusted prices imply {}x from {previous} to {current}, recorded split events give {}x",
+            "split records disagree: split-adjusted prices imply {}x from {previous_session} to {endpoint_date}, recorded split events give {}x",
             implied.round_dp(4),
             recorded.round_dp(4)
         ))
     }
+}
+
+fn month_last_session(month: &str) -> Option<String> {
+    let next_month = month_label(month_index(month)?.checked_add(1)?)?;
+    crate::calendar::last_session_before(&format!("{next_month}-01")).ok()
 }
 
 fn month_label(index: i32) -> Option<String> {
@@ -559,6 +734,25 @@ fn usd_price(security: &Security) -> Option<Decimal> {
     }
 }
 
+fn dated_price(
+    security: &Security,
+    as_of: &str,
+    max_age: u32,
+) -> std::result::Result<Decimal, String> {
+    let date = security
+        .price_date
+        .as_deref()
+        .ok_or_else(|| "verified price date is missing".to_owned())?;
+    let price_age = crate::calendar::price_age(date, as_of)
+        .map_err(|error| format!("price date cannot be used: {error}"))?;
+    if price_age > max_age {
+        return Err(format!(
+            "price is {price_age} market sessions old; maximum age is {max_age}"
+        ));
+    }
+    usd_price(security).ok_or_else(|| "positive verified USD close is missing".to_owned())
+}
+
 fn month_index(month: &str) -> Option<i32> {
     let (year, month) = month.split_once('-')?;
     let year: i32 = year.parse().ok()?;
@@ -566,35 +760,7 @@ fn month_index(month: &str) -> Option<i32> {
     year.checked_mul(12)?.checked_add(month.checked_sub(1)?)
 }
 
-/// 12-month split-adjusted price change. Only a complete history whose last
-/// bar is in the month of the price date counts.
-fn twelve_month_return(security: &Security, as_of: &str) -> Option<Decimal> {
-    let history = security.price_history.as_ref().filter(|h| h.complete)?;
-    let latest = history.split_adjusted_monthly.last()?;
-    let current = security.price_date.as_deref().unwrap_or(as_of).get(..7)?;
-    if latest.month != current {
-        return None;
-    }
-    let target = month_index(&latest.month)?.checked_sub(12)?;
-    let prior = history
-        .split_adjusted_monthly
-        .iter()
-        .find(|bar| month_index(&bar.month) == Some(target))?;
-    sub(div(latest.close, prior.close)?, Decimal::ONE)
-}
-
-fn raw_close_for(security: &Security, period_end: &str) -> Option<Decimal> {
-    let month = period_end.get(..7)?;
-    security
-        .price_history
-        .as_ref()?
-        .raw_monthly
-        .iter()
-        .find(|bar| bar.month == month)
-        .map(|bar| bar.close)
-}
-
-fn latest_macro(snapshot: &Snapshot, id: &str) -> (Option<Decimal>, Option<String>) {
+fn latest_macro(snapshot: &Snapshot, id: &str, max_age: u32) -> (Option<Decimal>, Option<String>) {
     snapshot
         .macro_series
         .iter()
@@ -603,10 +769,20 @@ fn latest_macro(snapshot: &Snapshot, id: &str) -> (Option<Decimal>, Option<Strin
             series
                 .observations
                 .iter()
-                .rev()
-                .find_map(|item| item.value.amount().map(|value| (value, item.date.clone())))
+                .filter(|item| item.date.as_str() <= snapshot.as_of.as_str())
+                .filter_map(|item| match &item.value {
+                    Observation::Value { amount, provenance } if provenance.unit == "percent" => {
+                        Some((item.date.as_str(), *amount))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(date, _)| *date)
         })
-        .map_or((None, None), |(value, date)| (Some(value), Some(date)))
+        .map_or((None, None), |(date, amount)| {
+            let usable =
+                crate::calendar::price_age(date, &snapshot.as_of).is_ok_and(|age| age <= max_age);
+            (usable.then_some(amount), Some(date.to_owned()))
+        })
 }
 
 /// CPI factor that restates a fiscal period into the latest CPI dollars.
@@ -616,18 +792,45 @@ fn cpi_factor(snapshot: &Snapshot, series_id: &str, period_end: &str) -> Option<
         .iter()
         .find(|series| series.series_id == series_id)?;
     let month = period_end.get(..7)?;
-    let latest = series
+    let eligible = series
         .observations
         .iter()
-        .rev()
-        .find_map(|item| item.value.amount())?;
-    let then = series
-        .observations
-        .iter()
-        .rev()
-        .filter(|item| item.date.get(..7).is_some_and(|date| date <= month))
-        .find_map(|item| item.value.amount())?;
+        .filter(|item| item.date.as_str() <= snapshot.as_of.as_str())
+        .filter_map(|item| match &item.value {
+            Observation::Value { amount, provenance }
+                if *amount > Decimal::ZERO && provenance.unit == "index_1982_1984_100" =>
+            {
+                Some((item.date.as_str(), *amount))
+            }
+            _ => None,
+        });
+    let (latest_date, latest) = eligible.clone().max_by_key(|(date, _)| *date)?;
+    if date_days(latest_date, &snapshot.as_of).is_none_or(|days| days > 90) {
+        return None;
+    }
+    let (_, then) = eligible
+        .filter(|(date, _)| date.get(..7) == Some(month))
+        .max_by_key(|(date, _)| *date)?;
     div(latest, then)
+}
+
+fn date_days(earlier: &str, later: &str) -> Option<i32> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    let first = time::Date::parse(earlier, &format).ok()?.to_julian_day();
+    let last = time::Date::parse(later, &format).ok()?.to_julian_day();
+    last.checked_sub(first).filter(|days| *days >= 0)
+}
+
+fn consecutive_years(years: &[Year]) -> bool {
+    years.windows(2).all(|pair| match pair {
+        [earlier, later] => consecutive_periods(&earlier.period_end, &later.period_end),
+        _ => false,
+    })
+}
+
+fn latest_consecutive(years: &[Year], count: usize) -> Option<&[Year]> {
+    let window = years.get(years.len().checked_sub(count)?..)?;
+    consecutive_years(window).then_some(window)
 }
 
 // ---------------------------------------------------------------------------
@@ -641,17 +844,24 @@ struct Work<'a> {
     years: Vec<Year>,
     /// Representative listing for issuer-level ranks (first ticker of the issuer).
     representative: bool,
+    fixture: bool,
+    as_of: &'a str,
+    annual_basis_current: bool,
     result: SecurityResult,
     cash_profitability: Option<Decimal>,
     accruals: Option<Decimal>,
     asset_growth: Option<Decimal>,
     real_net_income_avg: Option<Decimal>,
+    real_net_income_years: usize,
     latest_net_income: Option<Decimal>,
+    net_payout_sustainable: Option<bool>,
+    definitive_cash_profitability_failure: Option<String>,
+    definitive_accruals_failure: Option<String>,
     /// Inputs whose absence or disagreement makes any verdict unreliable.
     blocking_data: Vec<String>,
 }
 
-/// Run the full Filter 4 computation over one snapshot.
+/// Run Filter 4 with research pending wherever verified owner evidence is absent.
 pub fn evaluate(
     snapshot: &Snapshot,
     snapshot_id: &str,
@@ -659,179 +869,289 @@ pub fn evaluate(
     policy_hash: &str,
     owner: &OwnerInputs,
 ) -> Result<F4Run> {
-    policy.validate()?;
-    let p = &policy.filter4;
-    p.validate()?;
+    evaluate_weekly(
+        snapshot,
+        snapshot_id,
+        policy,
+        policy_hash,
+        owner,
+        None,
+        None,
+    )
+}
+
+/// Bind verified owner evidence to this exact snapshot and effective policy.
+pub fn evaluate_with_context(
+    snapshot: &Snapshot,
+    snapshot_id: &str,
+    policy: &Policy,
+    policy_hash: &str,
+    owner: &OwnerInputs,
+    context: &F4Context,
+) -> Result<F4Run> {
+    evaluate_weekly(
+        snapshot,
+        snapshot_id,
+        policy,
+        policy_hash,
+        owner,
+        Some(context),
+        None,
+    )
+}
+
+/// Evaluate a weekly run with an optional prior timing record.
+pub fn evaluate_weekly(
+    snapshot: &Snapshot,
+    snapshot_id: &str,
+    policy: &Policy,
+    policy_hash: &str,
+    owner: &OwnerInputs,
+    context: Option<&F4Context>,
+    prior: Option<&F4Run>,
+) -> Result<F4Run> {
+    policy.validate_filter4()?;
     if snapshot.securities.len() > crate::model::MAX_SECURITIES {
         return Err(Error::Limit("filter 4 security count".into()));
     }
-    let issuers: BTreeMap<&str, &Issuer> = snapshot
-        .issuers
-        .iter()
-        .map(|issuer| (issuer.id.as_str(), issuer))
-        .collect();
-    let mut seen_issuers = BTreeSet::new();
-    let mut securities: Vec<&Security> = snapshot.securities.iter().collect();
-    securities.sort_by(|a, b| a.ticker.cmp(&b.ticker));
-
-    let mut market = MarketContext::default();
-    (market.ig_yield, market.ig_yield_date) = latest_macro(snapshot, "BAMLC0A0CMEY");
-    (market.treasury_10y, market.treasury_10y_date) = latest_macro(snapshot, "DGS10");
-    (market.tbill_3m, market.tbill_3m_date) = latest_macro(snapshot, "DTB3");
-    let ig = market.ig_yield.map(pct);
-    let hurdle = ig
-        .and_then(|ig| add(ig, p.fcf_spread_over_ig))
-        .map(|value| value.max(p.min_fcf_yield));
-    market.fcf_yield_hurdle = hurdle;
-
-    let mut work = Vec::new();
-    for security in securities {
-        let Some(issuer) = issuers.get(security.issuer_id.as_str()).copied() else {
-            return Err(Error::Integrity(format!(
-                "security {} has no issuer",
-                security.ticker
-            )));
-        };
-        let representative = seen_issuers.insert(issuer.id.clone());
-        let group = policy
-            .sector_group(&issuer.id, issuer.industry.as_deref())
-            .map(str::to_owned)
-            .or_else(|| sic_group(issuer.industry.as_deref()).map(str::to_owned))
-            .unwrap_or_else(|| "standard".into());
-        let years = years_for(issuer, snapshot.financial_basis.as_ref());
-        work.push(measure(
-            snapshot,
-            policy,
-            security,
-            issuer,
-            group,
-            years,
-            representative,
-        ));
+    let no_reviews = BTreeMap::new();
+    let absent = VerifiedSecurity::default();
+    if let Some(context) = context {
+        context.validate(snapshot, snapshot_id, policy_hash)?;
     }
-
-    // Universe CAPE and earnings yield from the screener's own data.
-    let mut cap_total = Decimal::ZERO;
-    let mut earnings_total = Decimal::ZERO;
-    let mut latest_total = Decimal::ZERO;
-    let mut cape_count: usize = 0;
-    for item in work
-        .iter()
-        .filter(|item| item.representative && item.blocking_data.is_empty())
-    {
-        if let (Some(cap), Some(avg), Some(latest)) = (
-            item.result.market_cap,
-            item.real_net_income_avg,
-            item.latest_net_income,
-        ) && item.years.len() >= p.epv_min_years
-            && let (Some(c), Some(e), Some(l)) = (
-                add(cap_total, cap),
-                add(earnings_total, avg),
-                add(latest_total, latest),
-            )
-        {
-            cap_total = c;
-            earnings_total = e;
-            latest_total = l;
-            cape_count = cape_count.saturating_add(1);
-        }
+    let reviews = context.map_or(&no_reviews, |input| &input.securities);
+    if prior.is_some_and(|run| {
+        run.schema_version != F4_SCHEMA_VERSION
+            || run.policy_hash != policy_hash
+            || run.as_of > snapshot.as_of
+            || (run.as_of == snapshot.as_of && run.snapshot_id != snapshot_id)
+    }) {
+        return Err(Error::Invalid("Prior Filter 4 timing requires the current report schema and policy and cannot be from a future capture".into()));
     }
-    market.universe_cape_issuers = cape_count;
-    if cape_count >= p.min_universe_for_ranking && earnings_total > Decimal::ZERO {
-        market.universe_cape = div(cap_total, earnings_total);
-        market.universe_earnings_yield = div(latest_total, cap_total);
-    }
-    market.owner_cape = owner.cape;
-    market.owner_cape_source = owner.cape_source.clone();
-    market.cape_used = owner.cape.or(market.universe_cape);
-    let ten_year = market.treasury_10y.map(pct);
-    let cape_high = market.cape_used.map(|cape| cape > p.defensive_cape);
-    let yield_low = match (market.universe_earnings_yield, ten_year) {
-        (Some(ey), Some(ty)) => Some(ey < ty),
-        _ => None,
-    };
-    market.defensive = match (cape_high, yield_low) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
-    };
-    market.defensive_reason = format!(
-        "CAPE {} vs limit {}; index earnings yield {} vs 10-year Treasury {}",
-        fmt(market.cape_used),
-        p.defensive_cape,
-        fmt(market.universe_earnings_yield),
-        fmt(ten_year)
-    );
-
+    let mut work = measure_universe(snapshot, policy, reviews)?;
+    let market = market_context(snapshot, policy, owner, context, &work);
     rank_universe(&mut work, policy);
+    comparisons::peer_ev_ebit(&mut work);
     let mut review_items = Vec::new();
     for item in &mut work {
-        finish(item, snapshot, policy, &market, hurdle, &mut review_items);
+        let evidence = reviews
+            .get(&item.result.ticker)
+            .map_or(&absent, |input| input);
+        decision::finish(item, snapshot, policy, &market, evidence, &mut review_items);
+        if item.result.valuation.intrinsic_value_per_share.is_none() {
+            item.result.anchors = AnchorResults::default();
+        }
     }
-    peer_ev_ebit(&mut work);
-    trend_ranks(&mut work, policy, &snapshot.as_of);
-    let passers: Vec<Decimal> = work
-        .iter()
-        .filter(|item| item.result.status == F4Status::Pass)
-        .filter_map(|item| item.result.metrics.normalized_fcf_yield)
-        .collect();
-    let passer_median = median(&passers);
-    let tbill = market.tbill_3m.map(pct);
-    for item in &mut work {
-        let fcf = item.result.metrics.normalized_fcf_yield;
-        item.result.alternatives = Alternatives {
-            fcf_spread_over_ig: fcf.zip(ig).and_then(|(f, i)| sub(f, i)),
-            fcf_spread_over_tbill: fcf.zip(tbill).and_then(|(f, t)| sub(f, t)),
-            fcf_spread_over_median_passer: fcf.zip(passer_median).and_then(|(f, m)| sub(f, m)),
-        };
-    }
-
-    let mut status_counts = BTreeMap::new();
-    for item in &work {
-        let entry = status_counts
+    comparisons::compare_alternatives(&mut work, &market, reviews, &mut review_items);
+    timing::trend_ranks(&mut work, policy, snapshot, reviews, prior);
+    review_items.sort();
+    review_items.dedup_by(|a, b| a.id == b.id);
+    let status_counts = work.iter().fold(BTreeMap::new(), |mut counts, item| {
+        let entry = counts
             .entry(item.result.status.label().to_owned())
             .or_insert(0_usize);
         *entry = entry.saturating_add(1);
-    }
-    let evaluated = work
-        .iter()
-        .any(|item| item.result.status != F4Status::DataIncomplete);
-    let cash_recommendation = if !evaluated {
-        Some(
-            "No company could be evaluated this week: required data is missing (see Coverage). This is not a signal to buy or to hold cash."
-                .into(),
-        )
-    } else if passers.is_empty()
-        && work
-            .iter()
-            .any(|item| item.result.status == F4Status::WatchTrend)
-    {
-        Some(
-            "No company is actionable this week, but some pass Filter 4 on price and wait only on the 12-month trend (a timing aid, not a veto). See the watchlist; recheck monthly.".into(),
-        )
-    } else if passers.is_empty() {
-        Some(format!(
-            "No company passes Filter 4 at today's prices. Holding cash (SWVXX or a T-bill ladder) is acceptable: 3-month T-bill {}, investment-grade bonds {}. Entry triggers are on the watchlist.",
-            yield_text(market.tbill_3m),
-            yield_text(market.ig_yield)
-        ))
-    } else {
-        None
-    };
-    review_items.sort();
-    review_items.dedup_by(|a, b| a.id == b.id);
+        counts
+    });
     Ok(F4Run {
         schema_version: F4_SCHEMA_VERSION,
         engine_version: crate::ENGINE_VERSION.into(),
         snapshot_id: snapshot_id.into(),
         as_of: snapshot.as_of.clone(),
         policy_hash: policy_hash.into(),
+        roster_source: Some(snapshot.universe.source.clone()),
+        roster_membership_complete: Some(snapshot.universe.membership_complete),
+        minimum_ranked_issuers: Some(policy.filter4.min_universe_for_ranking),
+        cash_recommendation: cash_context(&work, &market, snapshot.universe.membership_complete),
         market,
         status_counts,
-        cash_recommendation,
         securities: work.into_iter().map(|item| item.result).collect(),
         review_items,
+        context: context.cloned(),
+        prior_timing_snapshot_id: prior.map(|run| run.snapshot_id.clone()),
     })
+}
+
+fn measure_universe<'a>(
+    snapshot: &'a Snapshot,
+    policy: &Policy,
+    reviews: &BTreeMap<String, VerifiedSecurity>,
+) -> Result<Vec<Work<'a>>> {
+    let issuers: BTreeMap<&str, &Issuer> = snapshot
+        .issuers
+        .iter()
+        .map(|issuer| (issuer.id.as_str(), issuer))
+        .collect();
+    let mut listings_by_issuer: BTreeMap<&str, Vec<&Security>> = BTreeMap::new();
+    let mut securities: Vec<&Security> = snapshot.securities.iter().collect();
+    securities.sort_unstable_by(|a, b| a.ticker.cmp(&b.ticker));
+    for security in &securities {
+        listings_by_issuer
+            .entry(&security.issuer_id)
+            .or_default()
+            .push(security);
+    }
+    securities
+        .into_iter()
+        .map(|security| {
+            let Some(issuer) = issuers.get(security.issuer_id.as_str()).copied() else {
+                return Err(Error::Integrity(format!(
+                    "security {} has no issuer",
+                    security.ticker
+                )));
+            };
+            let Some(listings) = listings_by_issuer.get(issuer.id.as_str()) else {
+                return Err(Error::Integrity(format!(
+                    "issuer {} has no listing",
+                    issuer.id
+                )));
+            };
+            let group = policy
+                .sector_group(&issuer.id, issuer.industry.as_deref())
+                .or_else(|| sic_group(issuer.industry.as_deref()))
+                .map_or_else(|| "standard".into(), str::to_owned);
+            let mut years = years_for(issuer, snapshot.financial_basis.as_ref());
+            if let Some((year, approved)) = years
+                .iter_mut()
+                .rev()
+                .find(|year| {
+                    year.period_end <= year.share_basis_date
+                        && year.share_basis_date <= snapshot.as_of
+                })
+                .zip(
+                    reviews
+                        .get(&security.ticker)
+                        .and_then(|item| item.current_claims.as_ref()),
+                )
+            {
+                year.verified_current_claims = approved.value.net_claims(&snapshot.as_of);
+            }
+            Ok(measure(
+                snapshot, policy, security, issuer, group, years, listings,
+            ))
+        })
+        .collect()
+}
+
+fn market_context(
+    snapshot: &Snapshot,
+    policy: &Policy,
+    owner: &OwnerInputs,
+    context: Option<&F4Context>,
+    work: &[Work<'_>],
+) -> MarketContext {
+    let p = &policy.filter4;
+    let max_age = policy.data.oldest_price_trading_days;
+    let (ig_yield, ig_yield_date) = latest_macro(snapshot, "BAMLC0A0CMEY", max_age);
+    let (treasury_10y, treasury_10y_date) = latest_macro(snapshot, "DGS10", max_age);
+    let (tbill_3m, tbill_3m_date) = latest_macro(snapshot, "DGS3MO", max_age);
+    let verified = context.map(|context| &context.market);
+    let cape = verified.and_then(|market| market.cape.as_ref());
+    let sp500 = verified.and_then(|market| market.sp500_earnings_yield.as_ref());
+    let cape_used = cape.map(|input| input.value);
+    let sp500_yield = sp500.map(|input| input.value);
+    let ten_year = treasury_10y.map(pct);
+    let defensive = match (
+        cape_used.map(|cape| cape > p.defensive_cape),
+        sp500_yield
+            .zip(ten_year)
+            .map(|(earnings, treasury)| earnings < treasury),
+    ) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    let (universe_cape, universe_earnings_yield, universe_cape_issuers) =
+        universe_proxies(work, policy);
+    MarketContext {
+        ig_yield,
+        ig_yield_date,
+        treasury_10y,
+        treasury_10y_date,
+        tbill_3m,
+        tbill_3m_date,
+        universe_cape,
+        universe_cape_issuers,
+        cape_used,
+        owner_cape: cape_used.or(owner.cape),
+        owner_cape_source: cape
+            .map(|input| input.reference.clone())
+            .or_else(|| owner.cape_source.clone()),
+        universe_earnings_yield,
+        verified_sp500_earnings_yield: sp500_yield,
+        verified_sp500_earnings_yield_source: sp500.map(|input| input.reference.clone()),
+        tbill_series: Some("DGS3MO".into()),
+        defensive,
+        defensive_reason: format!(
+            "Verified CAPE {} vs limit {}; verified S&P 500 earnings yield {} vs 10-year Treasury {}",
+            fmt(cape_used),
+            p.defensive_cape,
+            fmt(sp500_yield),
+            fmt(ten_year)
+        ),
+        fcf_yield_hurdle: ig_yield
+            .map(pct)
+            .and_then(|yield_now| add(yield_now, p.fcf_spread_over_ig))
+            .map(|value| value.max(p.min_fcf_yield)),
+    }
+}
+
+fn universe_proxies(
+    work: &[Work<'_>],
+    policy: &Policy,
+) -> (Option<Decimal>, Option<Decimal>, usize) {
+    let mut total = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, 0_usize);
+    for item in work.iter().filter(|item| {
+        item.representative
+            && item.blocking_data.is_empty()
+            && item.real_net_income_years == MAX_YEARS
+    }) {
+        if let Some(((cap, avg), latest)) = item
+            .result
+            .market_cap
+            .zip(item.real_net_income_avg)
+            .zip(item.latest_net_income)
+            && let Some(((cap, avg), latest)) = add(total.0, cap)
+                .zip(add(total.1, avg))
+                .zip(add(total.2, latest))
+        {
+            total = (cap, avg, latest, total.3.saturating_add(1));
+        }
+    }
+    if total.3 < policy.filter4.min_universe_for_ranking {
+        return (None, None, total.3);
+    }
+    (
+        div(total.0, total.1).filter(|ratio| *ratio > Decimal::ZERO),
+        div(total.2, total.0),
+        total.3,
+    )
+}
+
+fn cash_context(
+    work: &[Work<'_>],
+    market: &MarketContext,
+    membership_complete: bool,
+) -> Option<String> {
+    let completed_without_candidate = membership_complete
+        && !work.is_empty()
+        && work.iter().all(|item| {
+            matches!(
+                item.result.status,
+                F4Status::AnchorFailed
+                    | F4Status::ValueTrap
+                    | F4Status::ScreenedOut
+                    | F4Status::WatchPrice
+            )
+        });
+    if !completed_without_candidate || market.tbill_3m.is_none() || market.ig_yield.is_none() {
+        return None;
+    }
+    Some(format!(
+        "No reviewed candidate qualifies at the captured closes. The framework allows cash or a Treasury-bill ladder. Three-month Treasury {} and investment-grade bonds {}.",
+        yield_text(market.tbill_3m),
+        yield_text(market.ig_yield)
+    ))
 }
 
 fn empty_result(security: &Security, issuer: &Issuer, group: &str) -> SecurityResult {
@@ -846,6 +1166,7 @@ fn empty_result(security: &Security, issuer: &Issuer, group: &str) -> SecurityRe
         price: None,
         shares: None,
         market_cap: None,
+        market_cap_lower_bound: None,
         enterprise_value: None,
         annual_years: 0,
         latest_fiscal_period: None,
@@ -869,164 +1190,596 @@ fn empty_result(security: &Security, issuer: &Issuer, group: &str) -> SecurityRe
 }
 
 /// Per-security measures that need no universe context.
-fn measure<'a>(
+fn latest_indexed_annual<'a>(issuer: &'a Issuer, as_of: &str) -> Option<&'a str> {
+    issuer
+        .filings
+        .iter()
+        .filter(|filing| filing.filing_date.as_str() <= as_of)
+        .filter(|filing| {
+            matches!(
+                filing.form.as_str(),
+                "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+            )
+        })
+        .filter_map(|filing| filing.report_date.as_deref())
+        .filter(|period| *period <= as_of)
+        .max()
+}
+
+fn scale_conflicts(value: Decimal, reference: Decimal, bound: u32) -> bool {
+    let value = value.abs();
+    let reference = reference.abs();
+    let bound = Decimal::from(bound);
+    value > Decimal::ZERO
+        && reference > Decimal::ZERO
+        && div(value.max(reference), value.min(reference)).is_none_or(|ratio| ratio >= bound)
+}
+
+fn annual_share_scale_conflicts(year: &Year) -> bool {
+    year.net_income
+        .zip(year.diluted_eps)
+        .and_then(|(income, eps)| div(income, eps))
+        .zip(year.shares)
+        .is_some_and(|(implied, recorded)| scale_conflicts(recorded, implied, 10))
+}
+
+fn consecutive_periods(earlier: &str, later: &str) -> bool {
+    date_days(earlier, later).is_some_and(|days| (350..=380).contains(&days))
+}
+
+fn verified_split_factor(
+    security: &Security,
+    basis: &str,
+    quote: &str,
+    as_of: &str,
+    fixture: bool,
+) -> std::result::Result<Decimal, String> {
+    if date_days(basis, quote).is_none() {
+        return Err("share observation is after the quote or has an invalid date".into());
+    }
+    if basis == quote {
+        return Ok(Decimal::ONE);
+    }
+    let certified = security
+        .split_history_coverage
+        .as_ref()
+        .is_some_and(|coverage| {
+            coverage.complete
+                && coverage
+                    .from_date
+                    .as_deref()
+                    .is_some_and(|first| first <= basis)
+                && coverage.through_date.as_str() >= quote
+        });
+    let checked = match split_cross_check(security, basis, quote, as_of) {
+        SplitCheck::Agrees => true,
+        SplitCheck::Disagrees(detail) => return Err(detail),
+        SplitCheck::Unavailable => false,
+    };
+    if !certified && !checked && !(fixture && security.split_history_coverage.is_none()) {
+        return Err("split history does not verify the interval between shares and price".into());
+    }
+    split_factor(security, basis, quote).ok_or_else(|| "split ratio unreadable".into())
+}
+
+fn current_shares<'a>(
+    latest: &'a Year,
+    issuer: &Issuer,
     snapshot: &Snapshot,
+    quote: &str,
+) -> std::result::Result<(Decimal, &'a str), String> {
+    if snapshot.mode == SnapshotMode::Fixture {
+        return latest
+            .shares
+            .filter(|value| *value > Decimal::ZERO)
+            .map(|value| (value, latest.share_basis_date.as_str()))
+            .ok_or_else(|| "fixture share count is missing or not positive".into());
+    }
+    let balance = latest.current_balance.as_ref().ok_or_else(|| {
+        "dated actual common shares outstanding from a current filing are missing".to_owned()
+    })?;
+    if balance.currency != "USD" {
+        return Err("the current issuer balance does not establish USD reporting currency".into());
+    }
+    let newer_period = issuer
+        .filings
+        .iter()
+        .filter(|filing| {
+            filing.filing_date.as_str() <= quote
+                && matches!(filing.form.as_str(), "10-K" | "10-Q" | "20-F" | "40-F")
+        })
+        .filter_map(|filing| filing.report_date.as_deref())
+        .filter(|period| *period <= quote)
+        .max();
+    if let Some(period) = newer_period.filter(|period| *period > balance.period_end.as_str()) {
+        return Err(format!(
+            "newest indexed financial filing for {period} lacks comparable actual shares outstanding"
+        ));
+    }
+    let fact = balance.fields.get("commonStockSharesOutstanding");
+    let value = fact
+        .filter(|fact| fact.state == SecFactState::Value && fact.unit == "shares")
+        .and_then(|fact| fact.amount)
+        .filter(|value| *value > Decimal::ZERO && value.fract().is_zero())
+        .ok_or_else(|| match fact.and_then(|fact| fact.reason.as_deref()) {
+            Some(reason) => format!(
+                "the current filing lacks verified actual common shares outstanding ({reason})"
+            ),
+            None => {
+                "the current filing lacks a positive, unambiguous issuer common-share count".into()
+            }
+        })?;
+    let basis = balance
+        .shares_as_of
+        .as_deref()
+        .ok_or_else(|| "the common shares outstanding fact has no observation date".to_owned())?;
+    let age = date_days(basis, quote)
+        .ok_or_else(|| "the common shares outstanding observation is after the quote".to_owned())?;
+    if age > 135
+        || date_days(&balance.period_end, basis).is_none()
+        || date_days(basis, &balance.filing_date).is_none()
+        || balance.filing_date.as_str() > quote
+    {
+        return Err(
+            "the actual common shares outstanding are stale or were filed after the quote".into(),
+        );
+    }
+    Ok((value, basis))
+}
+
+fn class_multiplier(
+    snapshot: &Snapshot,
+    work: &Work<'_>,
+    listings: &[&Security],
+    latest: &Year,
+    basis: &str,
+    quote: &str,
+    max_age: u32,
+) -> std::result::Result<Decimal, String> {
+    let security = work.security;
+    let mapping_gap = snapshot.gaps.iter().any(|gap| {
+        matches!(
+            gap.code.as_str(),
+            "share_class_allocation_unverified" | "share_basis_unverified"
+        ) && gap
+            .subject
+            .as_deref()
+            .is_some_and(|subject| subject == work.issuer.id || subject == security.ticker)
+    });
+    let error =
+        || "issuer common-share allocation and matching class prices are unverified".to_owned();
+    if listings.len() == 1 && security.share_basis_override.is_none() && !mapping_gap {
+        let period_end_total = latest
+            .current_balance
+            .as_ref()
+            .and_then(|balance| balance.fields.get("commonStockSharesOutstanding"))
+            .is_some_and(|fact| fact.concepts == ["CommonStockSharesOutstanding"]);
+        if period_end_total
+            && work
+                .issuer
+                .name
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .rfind(|token| !token.is_empty())
+                .is_some_and(|token| matches!(token, "A" | "B" | "C" | "D"))
+        {
+            return Err("the fiscal-end issuer share total needs a verified allocation to the named share class".into());
+        }
+        return Ok(Decimal::ONE);
+    }
+    let verified = |listing: &Security| {
+        let metadata = listing.share_basis_override.as_ref()?;
+        let matches_count = match &metadata.share_count_basis {
+            ShareCountBasis::LatestFiscalPeriodEnd => latest.period_end == basis,
+            ShareCountBasis::Date(date) => date == basis,
+        };
+        let matches_price =
+            listing.price_date.as_deref() == Some(quote) && metadata.price_basis_date == quote;
+        (matches_count && matches_price && metadata.class_claim_multiplier > Decimal::ZERO)
+            .then_some((
+                metadata.class_claim_multiplier,
+                metadata.economic_equivalence_group.clone(),
+            ))
+    };
+    let (multiplier, group) = verified(security).ok_or_else(error)?;
+    if listings.len() == 1 {
+        return Ok(multiplier);
+    }
+    let group = group.filter(|group| !group.is_empty()).ok_or_else(error)?;
+    let price_per_claim = dated_price(security, &snapshot.as_of, max_age)
+        .ok()
+        .and_then(|price| div(price, multiplier))
+        .ok_or_else(error)?;
+    let split = split_factor(security, basis, quote).ok_or_else(error)?;
+    for listing in listings {
+        let (other_multiplier, other_group) = verified(listing).ok_or_else(error)?;
+        let other_price = dated_price(listing, &snapshot.as_of, max_age)
+            .ok()
+            .and_then(|price| div(price, other_multiplier));
+        let other_split = verified_split_factor(
+            listing,
+            basis,
+            quote,
+            &snapshot.as_of,
+            snapshot.mode == SnapshotMode::Fixture,
+        )
+        .ok();
+        if other_group.as_deref() != Some(group.as_str())
+            || other_multiplier != multiplier
+            || other_price != Some(price_per_claim)
+            || other_split != Some(split)
+        {
+            return Err(error());
+        }
+    }
+    Ok(multiplier)
+}
+
+fn normalized_listing_shares(
+    snapshot: &Snapshot,
+    work: &Work<'_>,
+    listings: &[&Security],
+    latest: &Year,
+    max_age: u32,
+) -> std::result::Result<Decimal, String> {
+    let quote = work
+        .security
+        .price_date
+        .as_deref()
+        .ok_or_else(|| "verified price date is missing".to_owned())?;
+    let (shares, basis) = current_shares(latest, work.issuer, snapshot, quote)?;
+    let fixture = snapshot.mode == SnapshotMode::Fixture;
+    let annual_conflict = annual_share_scale_conflicts(latest)
+        || latest
+            .shares
+            .zip(split_factor(work.security, &latest.share_basis_date, basis))
+            .and_then(|(annual, split)| mul(annual, split))
+            .is_some_and(|annual| scale_conflicts(annual, shares, 100))
+        || work
+            .years
+            .iter()
+            .rev()
+            .nth(1)
+            .filter(|prior| consecutive_periods(&prior.period_end, &latest.period_end))
+            .and_then(|prior| {
+                prior.shares.zip(split_factor(
+                    work.security,
+                    &prior.share_basis_date,
+                    &latest.share_basis_date,
+                ))
+            })
+            .and_then(|(prior, split)| mul(prior, split))
+            .zip(latest.shares)
+            .is_some_and(|(prior, annual)| scale_conflicts(prior, annual, 100));
+    if annual_conflict {
+        return Err("annual diluted shares have an unresolved scale discrepancy with earnings per share or comparable share facts".into());
+    }
+    let factor = verified_split_factor(work.security, basis, quote, &snapshot.as_of, fixture)?;
+    let multiplier = class_multiplier(snapshot, work, listings, latest, basis, quote, max_age)?;
+    mul(shares, factor)
+        .and_then(|shares| div(shares, multiplier))
+        .filter(|shares| *shares > Decimal::ZERO)
+        .ok_or_else(|| "listing-equivalent shares could not be calculated".to_owned())
+}
+
+fn capital_bridge_gap(latest: &Year, as_of: &str) -> String {
+    let Some(balance) = latest.current_balance.as_ref() else {
+        return "the current filing is unavailable for the enterprise-value capital bridge".into();
+    };
+    if balance.currency != "USD"
+        || !review::balance_date_current(&balance.period_end, &balance.filing_date, as_of)
+    {
+        return "the enterprise-value capital bridge needs a recent USD balance dated by its filing".into();
+    }
+    let required = [
+        ("totalDebt", "debt"),
+        ("financeLeasesOutsideDebt", "finance leases outside debt"),
+        ("preferredStock", "preferred equity"),
+        ("minorityInterest", "noncontrolling interests"),
+        ("cashAndCashEquivalents", "cash"),
+        ("shortTermInvestments", "short-term investments"),
+    ];
+    let missing: Vec<_> = required
+        .iter()
+        .filter_map(|(key, label)| {
+            let complete = balance.fields.get(*key).is_some_and(|fact| {
+                fact.state == SecFactState::Value
+                    && fact.unit == "USD"
+                    && fact.amount.is_some_and(|amount| amount >= Decimal::ZERO)
+            });
+            (!complete).then_some(*label)
+        })
+        .collect();
+    if missing.is_empty() {
+        "the current capital bridge could not be reconciled".into()
+    } else {
+        format!(
+            "the current capital bridge lacks verified {}",
+            missing.join(", ")
+        )
+    }
+}
+
+fn use_continuing(years: &[Year]) -> bool {
+    years.iter().any(|year| {
+        year.continuing_cash_scope_conflict
+            || year
+                .discontinued_operating_cash_flow
+                .is_some_and(|amount| amount != Decimal::ZERO)
+            || year
+                .discontinued_net_income
+                .is_some_and(|amount| amount != Decimal::ZERO)
+            || (year.operating_cash_flow.is_none() && year.continuing_operating_cash_flow.is_some())
+    })
+}
+
+fn scoped_fcf(year: &Year, continuing: bool) -> Option<Decimal> {
+    if continuing {
+        sub(
+            year.scoped_operating_cash_flow(true)?,
+            year.continuing_capex?,
+        )
+    } else {
+        year.fcf()
+    }
+}
+
+fn optimistic_fcf_ceiling(years: &[Year], continuing: bool) -> Option<Decimal> {
+    let flows: Option<Vec<_>> = years
+        .iter()
+        .map(|year| {
+            let operating = year.scoped_operating_cash_flow(continuing)?;
+            let spending = if continuing {
+                year.continuing_capex
+            } else {
+                year.capex
+            };
+            match spending {
+                Some(outflow) if outflow >= Decimal::ZERO => sub(operating, outflow),
+                Some(_) => None,
+                None => Some(operating),
+            }
+        })
+        .collect();
+    mean(&flows?)
+}
+
+fn scoped_net_income(year: &Year, continuing: bool) -> Option<Decimal> {
+    if continuing {
+        year.continuing_net_income
+    } else {
+        year.net_income
+    }
+}
+
+fn net_payout(year: &Year) -> Option<Decimal> {
+    sub(add(year.dividends?, year.buybacks?)?, year.issuance?)
+}
+
+fn sustainable_payout(years: &[Year]) -> Option<bool> {
+    let latest = years.last().and_then(net_payout)?;
+    if latest <= Decimal::ZERO {
+        return Some(false);
+    }
+    let recent = latest_consecutive(years, 3)?;
+    let continuing = use_continuing(recent);
+    recent.iter().try_fold(true, |covered, year| {
+        let payout = net_payout(year)?;
+        Some(covered && payout > Decimal::ZERO && scoped_fcf(year, continuing)? >= payout)
+    })
+}
+
+fn measure<'a>(
+    snapshot: &'a Snapshot,
     policy: &Policy,
     security: &'a Security,
     issuer: &'a Issuer,
     group: String,
-    years: Vec<Year>,
-    representative: bool,
+    mut years: Vec<Year>,
+    listings: &[&Security],
 ) -> Work<'a> {
     let p = &policy.filter4;
+    let max_price_age = policy.data.oldest_price_trading_days;
+    years.retain(|year| {
+        date_days(&year.period_end, &year.share_basis_date).is_some()
+            && date_days(&year.share_basis_date, &snapshot.as_of).is_some()
+    });
     let mut result = empty_result(security, issuer, &group);
     result.annual_years = years.len();
     result.latest_fiscal_period = years.last().map(|year| year.period_end.clone());
-    result.price = usd_price(security);
+    let price = dated_price(security, &snapshot.as_of, max_price_age);
+    result.price = price.as_ref().ok().copied();
     let mut work = Work {
         security,
         issuer,
         group,
         years,
-        representative,
+        representative: listings
+            .first()
+            .is_some_and(|first| first.ticker == security.ticker),
+        fixture: snapshot.mode == SnapshotMode::Fixture,
+        as_of: &snapshot.as_of,
+        annual_basis_current: false,
         result,
         cash_profitability: None,
         accruals: None,
         asset_growth: None,
         real_net_income_avg: None,
+        real_net_income_years: 0,
         latest_net_income: None,
+        net_payout_sustainable: None,
+        definitive_cash_profitability_failure: None,
+        definitive_accruals_failure: None,
         blocking_data: Vec::new(),
     };
+    if let Err(reason) = price {
+        work.blocking_data.push(reason);
+    }
+    let indexed = latest_indexed_annual(issuer, &snapshot.as_of);
     let Some(latest) = work.years.last().cloned() else {
-        work.result
-            .reasons
-            .push("no USD annual statements in the snapshot".into());
+        work.blocking_data.push(indexed.map_or_else(
+            || "no usable USD annual statements available as of this run".into(),
+            |period| format!("newest indexed annual filing for {period} has no usable USD financial statements"),
+        ));
         return work;
     };
-    let price = work.result.price;
-    if price.is_none() {
-        work.result
-            .reasons
-            .push("no current USD close price (Alpaca keys missing or no bar)".into());
+    if let Some(period) = indexed.filter(|period| *period > latest.period_end.as_str()) {
+        work.blocking_data.push(format!(
+            "the newest annual filing indexed for {period} is unavailable. The latest usable annual period is {}",
+            latest.period_end
+        ));
+        return work;
     }
-    let price_date = security.price_date.as_deref().unwrap_or(&snapshot.as_of);
-    let factor = split_factor(security, &latest.share_basis_date, price_date);
-    let coverage_unverified = security
-        .split_history_coverage
-        .as_ref()
-        .is_some_and(|coverage| !coverage.complete);
-    match split_cross_check(security, &latest.share_basis_date, price_date) {
-        SplitCheck::Agrees => {}
-        SplitCheck::Disagrees(detail) => work.blocking_data.push(detail),
-        SplitCheck::Unavailable if coverage_unverified => work.result.caveats.push(
-            "split history is not certified complete and could not be cross-checked against split-adjusted prices; share count uses known split events only"
-                .into(),
-        ),
-        SplitCheck::Unavailable => {}
+    if date_days(&latest.period_end, &snapshot.as_of).is_none_or(|days| days > 460) {
+        work.blocking_data.push(format!(
+            "latest usable annual financial period {} is stale",
+            latest.period_end
+        ));
+        return work;
     }
-    let shares = latest.shares.zip(factor).and_then(|(s, f)| mul(s, f));
-    work.result.shares = shares;
-    if shares.is_none() {
-        work.result
-            .reasons
-            .push("latest diluted share count is missing".into());
-    }
-    let market_cap = price.zip(shares).and_then(|(p, s)| mul(p, s));
-    work.result.market_cap = market_cap;
-    let enterprise_value = market_cap
-        .zip(latest.net_claims())
-        .and_then(|(m, c)| add(m, c));
-    work.result.enterprise_value = enterprise_value;
-    if latest.leases.is_none() || latest.minority.is_none() {
-        work.result.caveats.push(
-            "finance leases or minority interest not reported; counted as zero in enterprise value"
+    work.annual_basis_current = true;
+    if annual_share_scale_conflicts(&latest) {
+        work.blocking_data.push(
+            "annual diluted shares have an unresolved scale discrepancy with earnings per share"
                 .into(),
         );
     }
-
-    // Normalized free cash flow (Step 0): average of the last N years.
-    let fcf_years: Vec<Decimal> = work
-        .years
-        .iter()
-        .rev()
-        .take(p.normalized_fcf_years)
-        .filter_map(Year::fcf)
-        .collect();
-    let normalized_fcf = if fcf_years.len() >= p.normalized_fcf_years {
-        mean(&fcf_years)
-    } else {
-        work.result.reasons.push(format!(
-            "only {} of {} years have operating cash flow and capex",
-            fcf_years.len(),
-            p.normalized_fcf_years
-        ));
-        None
-    };
-    let cpi = policy.data.cpi_series.as_str();
-    let mut nominal_years: usize = 0;
-    let mut earnings: Vec<Decimal> = Vec::new();
-    for year in &work.years {
-        let Some(value) = year.net_income else {
-            continue;
-        };
-        match cpi_factor(snapshot, cpi, &year.period_end).and_then(|f| mul(value, f)) {
-            Some(real) => earnings.push(real),
-            None => {
-                nominal_years = nominal_years.saturating_add(1);
-                earnings.push(value);
+    if snapshot.financial_basis == Some(FinancialBasis::SecCompanyFacts)
+        && issuer
+            .sec_annuals
+            .iter()
+            .filter(|annual| annual.period_end == latest.period_end)
+            .filter_map(|annual| annual.fields.get("weightedAverageShsOutDil"))
+            .any(|fact| matches!(fact.state, SecFactState::Conflict))
+    {
+        work.blocking_data
+            .push("annual diluted shares conflict with the selected filing evidence".into());
+    }
+    let price = work.result.price;
+    let filed_equity =
+        share_classes::filed_equity(snapshot, &work, listings, &latest, max_price_age);
+    let mut class_market_cap = None;
+    if work.blocking_data.is_empty() {
+        if let Some(market_cap) = filed_equity.market_cap {
+            work.result.shares = filed_equity.equivalent_shares;
+            class_market_cap = Some(market_cap);
+        } else {
+            match normalized_listing_shares(snapshot, &work, listings, &latest, max_price_age) {
+                Ok(shares) => work.result.shares = Some(shares),
+                Err(reason) => work.blocking_data.push(reason),
             }
         }
     }
-    if nominal_years > 0 {
-        work.blocking_data.push(format!(
-            "CPI unavailable for {nominal_years} fiscal year(s), so cycle-average earnings cannot be put in current dollars (set FRED_API_KEY)"
-        ));
+    let market_cap =
+        class_market_cap.or_else(|| price.zip(work.result.shares).and_then(|(p, s)| mul(p, s)));
+    work.result.market_cap = market_cap;
+    if market_cap.is_none() {
+        work.result.market_cap_lower_bound = filed_equity.lower_bound;
     }
-    if latest.interest.is_none() {
-        work.result.caveats.push(
-            "interest expense not reported; counted as zero in cash profitability and earnings power value".into(),
-        );
+    let enterprise_value = market_cap
+        .zip(latest.net_claims_current(&snapshot.mode, &snapshot.as_of))
+        .and_then(|(m, c)| add(m, c));
+    work.result.enterprise_value = enterprise_value;
+    if market_cap.is_some() && enterprise_value.is_none() && snapshot.mode == SnapshotMode::Live {
+        work.result
+            .reasons
+            .push(capital_bridge_gap(&latest, &snapshot.as_of));
     }
-    if latest.short_investments.is_none() {
-        work.result.caveats.push(
-            "short-term investments not reported; counted as zero in enterprise value".into(),
-        );
+    let fcf_window = latest_consecutive(&work.years, p.normalized_fcf_years);
+    let continuing_fcf = fcf_window.is_some_and(use_continuing);
+    let normalized_fcf = fcf_window.and_then(|window| {
+        let flows: Option<Vec<_>> = window
+            .iter()
+            .map(|year| scoped_fcf(year, continuing_fcf))
+            .collect();
+        mean(&flows?)
+    });
+    if normalized_fcf.is_none() {
+        let reason = if fcf_window.is_none() {
+            format!(
+                "normalized free cash flow requires {} consecutive fiscal years",
+                p.normalized_fcf_years
+            )
+        } else if fcf_window
+            .is_some_and(|years| years.iter().any(|year| year.continuing_cash_scope_conflict))
+        {
+            "filed continuing cash flow or capex has a scope conflict within the five-year window"
+                .into()
+        } else {
+            "normalized free cash flow lacks consistently scoped operating cash flow and total capital expenditure".into()
+        };
+        work.result.reasons.push(reason);
     }
+    let cpi = policy.data.cpi_series.as_str();
+    let earnings: Vec<_> = (1..=work.years.len())
+        .map_while(|count| {
+            let year = latest_consecutive(&work.years, count)?.first()?;
+            let income = if continuing_fcf {
+                year.continuing_net_income
+            } else {
+                year.common_net_income.or(year.net_income)
+            };
+            mul(income?, cpi_factor(snapshot, cpi, &year.period_end)?)
+        })
+        .collect();
     let real_earnings_avg = if earnings.len() >= p.earnings_min_years {
         mean(&earnings)
     } else {
         None
     };
     work.real_net_income_avg = real_earnings_avg;
-    work.latest_net_income = latest.net_income;
-
-    let payout_parts = (latest.dividends, latest.buybacks, latest.issuance);
-    if latest.operating_cash_flow.is_some()
-        && (payout_parts.0.is_none() || payout_parts.1.is_none() || payout_parts.2.is_none())
-    {
-        work.result.caveats.push(
-            "a dividend, buyback or issuance line is not tagged; the untagged line is counted as zero in net payout yield".into(),
-        );
+    work.real_net_income_years = earnings.len();
+    work.latest_net_income = if continuing_fcf {
+        latest.continuing_net_income
+    } else {
+        latest.common_net_income.or(latest.net_income)
+    };
+    if real_earnings_avg.is_none() {
+        work.result.reasons.push(format!(
+            "normalized earnings has {} of at least {} consecutive periods with income and fiscal-month CPI",
+            earnings.len(), p.earnings_min_years
+        ));
     }
-    let net_payout = latest.operating_cash_flow.and_then(|_| {
-        sub(
-            add(
-                payout_parts.0.unwrap_or(Decimal::ZERO),
-                payout_parts.1.unwrap_or(Decimal::ZERO),
-            )?,
-            payout_parts.2.unwrap_or(Decimal::ZERO),
-        )
-    });
+    work.net_payout_sustainable = sustainable_payout(&work.years);
+    let net_payout = net_payout(&latest);
+    if net_payout.is_some_and(|payout| payout > Decimal::ZERO) {
+        let detail = match work.net_payout_sustainable {
+            Some(true) => {
+                "free cash flow covered a positive net payout in each of the latest three fiscal years"
+            }
+            Some(false) => {
+                "a positive net payout backed by free cash flow was absent in at least one of the latest three fiscal years"
+            }
+            None => {
+                "three consecutive years of reconciled cash flow and payout components are required to verify payout funding"
+            }
+        };
+        work.result.caveats.push(detail.into());
+    }
+    let cash_flow_yield = latest.scoped_operating_cash_flow(continuing_fcf);
     let ebitda = latest
         .operating_income
         .zip(latest.depreciation)
         .and_then(|(o, d)| add(o, d));
+    let fcf_yield_upper_bound = match (
+        normalized_fcf,
+        market_cap,
+        work.result.market_cap_lower_bound,
+    ) {
+        (Some(_), Some(_), _) => None,
+        (_, Some(cap), _) => {
+            fcf_window.and_then(|window| div(optimistic_fcf_ceiling(window, continuing_fcf)?, cap))
+        }
+        (measured, None, Some(floor)) => measured
+            .or_else(|| {
+                fcf_window.and_then(|window| optimistic_fcf_ceiling(window, continuing_fcf))
+            })
+            .and_then(|maximum_cash| div(maximum_cash.max(Decimal::ZERO), floor)),
+        _ => None,
+    };
     work.result.metrics = CheapnessMetrics {
         normalized_fcf_yield: normalized_fcf.zip(market_cap).and_then(|(f, m)| div(f, m)),
-        operating_cash_flow_yield: latest
-            .operating_cash_flow
-            .zip(market_cap)
-            .and_then(|(o, m)| div(o, m)),
+        fcf_yield_upper_bound,
+        operating_cash_flow_yield: cash_flow_yield.zip(market_cap).and_then(|(o, m)| div(o, m)),
         ebitda_to_ev: ebitda
             .zip(enterprise_value)
             .filter(|(_, ev)| *ev > Decimal::ZERO)
@@ -1041,34 +1794,105 @@ fn measure<'a>(
     // Universe-ranked gate inputs.
     work.cash_profitability = latest
         .operating_cash_flow
+        .zip(latest.cash_interest)
         .zip(latest.total_assets)
         .filter(|(_, assets)| *assets > Decimal::ZERO)
-        .and_then(|(ocf, assets)| div(add(ocf, latest.interest.unwrap_or(Decimal::ZERO))?, assets));
+        .and_then(|((ocf, interest), assets)| div(add(ocf, interest)?, assets));
     work.accruals = latest
         .net_income
         .zip(latest.operating_cash_flow)
         .zip(latest.total_assets)
         .filter(|(_, assets)| *assets > Decimal::ZERO)
         .and_then(|((ni, ocf), assets)| div(sub(ni, ocf)?, assets));
-    let previous = work
-        .years
-        .len()
-        .checked_sub(2)
-        .and_then(|index| work.years.get(index));
+    let previous = latest_consecutive(&work.years, 2).and_then(|window| window.first());
     work.asset_growth = previous
         .and_then(|year| year.total_assets)
         .zip(latest.total_assets)
-        .filter(|(before, _)| *before > Decimal::ZERO)
+        .filter(|(before, now)| *before > Decimal::ZERO && *now > Decimal::ZERO)
         .and_then(|(before, now)| sub(div(now, before)?, Decimal::ONE));
     work
 }
 
 type MetricGetter = fn(&CheapnessMetrics) -> Option<Decimal>;
 
+const CHEAPNESS_FACTORS: [(&str, MetricGetter); 5] = [
+    ("normalized FCF yield", |metrics| {
+        metrics.normalized_fcf_yield
+    }),
+    ("operating cash flow yield", |metrics| {
+        metrics.operating_cash_flow_yield
+    }),
+    ("EBITDA / EV", |metrics| metrics.ebitda_to_ev),
+    ("normalized earnings yield", |metrics| {
+        metrics.normalized_earnings_yield
+    }),
+    ("net payout yield", |metrics| metrics.net_payout_yield),
+];
+
+fn factors_present(metrics: &CheapnessMetrics) -> usize {
+    CHEAPNESS_FACTORS
+        .iter()
+        .filter(|(_, get)| get(metrics).is_some())
+        .count()
+}
+
+fn missing_cheapness_factors(metrics: &CheapnessMetrics) -> Vec<&'static str> {
+    CHEAPNESS_FACTORS
+        .iter()
+        .filter_map(|(name, get)| get(metrics).is_none().then_some(*name))
+        .collect()
+}
+
+/// Descending midrank rounded up at a tied boundary.
+fn tied_position<T>(descending: &[(T, Decimal)], value: Decimal) -> usize {
+    let before = descending.partition_point(|(_, candidate)| *candidate > value);
+    let through = descending.partition_point(|(_, candidate)| *candidate >= value);
+    before.saturating_add(through.saturating_sub(before).saturating_add(2) / 2)
+}
+
+/// High cash profitability helps. The most favorable completion puts every
+/// unobserved issuer below the subject, preserving its observed tie position.
+fn definitive_cash_profitability_failure(
+    (position, observed): (usize, usize),
+    roster: usize,
+    minimum: usize,
+    keep_fraction: Decimal,
+) -> Option<String> {
+    let unknown = roster.checked_sub(observed)?;
+    let cutoff = ceil_count(roster, keep_fraction);
+    (observed >= minimum && position > cutoff).then(|| {
+        format!(
+            "Best possible cash-profitability position is {position} of {roster} captured standard issuers with all {unknown} unmeasured peers below it. The gate requires top {cutoff}."
+        )
+    })
+}
+
+/// High accruals hurt. The safest completion puts every unobserved issuer
+/// above the subject. Each new peer can move the cutoff by at most one place.
+fn definitive_accruals_failure(
+    (position, observed): (usize, usize),
+    roster: usize,
+    minimum: usize,
+    failure_fraction: Decimal,
+) -> Option<String> {
+    let unknown = roster.checked_sub(observed)?;
+    let safest_position = position.checked_add(unknown)?;
+    let cutoff = ceil_count(roster, failure_fraction);
+    (observed >= minimum && safest_position <= cutoff).then(|| {
+        format!(
+            "Even if all {unknown} unmeasured peers have higher accruals, position {safest_position} of {roster} captured standard issuers falls inside the worst {cutoff}."
+        )
+    })
+}
+
 /// Assign universe percentiles for the cheapness composite and the gates that
 /// compare a company with the rest of the index.
 fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
     let p = &policy.filter4;
+    let roster = work
+        .iter()
+        .filter(|item| item.representative && item.group == "standard")
+        .count();
     // Issuer-level ranking: one listing per issuer, standard companies only.
     let eligible: Vec<usize> = work
         .iter()
@@ -1078,67 +1902,60 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
         })
         .map(|(index, _)| index)
         .collect();
-    let metrics: [(MetricGetter, Decimal); 5] = [
-        (|m| m.normalized_fcf_yield, p.fcf_weight),
-        (|m| m.operating_cash_flow_yield, Decimal::ONE),
-        (|m| m.ebitda_to_ev, Decimal::ONE),
-        (|m| m.normalized_earnings_yield, Decimal::ONE),
-        (|m| m.net_payout_yield, Decimal::ONE),
-    ];
-    let mut scores: BTreeMap<usize, (Decimal, Decimal, usize)> = BTreeMap::new();
-    for (getter, weight) in metrics {
-        let values: Vec<(usize, Decimal)> = eligible
+    let cohort: Vec<_> = eligible
+        .iter()
+        .copied()
+        .filter(|index| {
+            work.get(*index).is_some_and(|item| {
+                factors_present(&item.result.metrics) == CHEAPNESS_FACTORS.len()
+            })
+        })
+        .collect();
+    let mut scores: BTreeMap<usize, Option<Decimal>> = cohort
+        .iter()
+        .map(|index| (*index, Some(Decimal::ZERO)))
+        .collect();
+    for (factor, (_, getter)) in CHEAPNESS_FACTORS.iter().enumerate() {
+        let weight = if factor == 0 {
+            p.fcf_weight
+        } else {
+            Decimal::ONE
+        };
+        let values: Vec<_> = cohort
             .iter()
             .filter_map(|index| {
-                work.get(*index)
-                    .and_then(|item| getter(&item.result.metrics).map(|value| (*index, value)))
+                getter(&work.get(*index)?.result.metrics).map(|value| (*index, value))
             })
             .collect();
-        for (index, percentile) in percentiles(work, &values) {
-            let entry = scores
-                .entry(index)
-                .or_insert((Decimal::ZERO, Decimal::ZERO, 0));
-            if let (Some(total), Some(weights)) = (
-                mul(percentile, weight).and_then(|v| add(entry.0, v)),
-                add(entry.1, weight),
-            ) {
-                *entry = (total, weights, entry.2.saturating_add(1));
+        for (index, percentile) in percentiles(&values) {
+            if let Some(score) = scores.get_mut(&index) {
+                *score = score.and_then(|total| add(total, mul(percentile, weight)?));
             }
         }
     }
-    let mut composites: Vec<(usize, Decimal, usize)> = scores
+    let weights = add(p.fcf_weight, Decimal::from(4));
+    let mut composites: Vec<_> = scores
         .into_iter()
-        .filter(|(index, (_, _, used))| {
-            *used >= p.min_metrics
-                && work
-                    .get(*index)
-                    .is_some_and(|item| item.result.metrics.normalized_fcf_yield.is_some())
-        })
-        .filter_map(|(index, (total, weights, used))| {
-            div(total, weights).map(|value| (index, value, used))
-        })
+        .filter_map(|(index, total)| div(total?, weights?).map(|value| (index, value)))
         .collect();
-    composites.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| {
-            let left = work.get(a.0).map(|item| item.result.ticker.as_str());
-            let right = work.get(b.0).map(|item| item.result.ticker.as_str());
-            left.cmp(&right)
-        })
-    });
+    composites.sort_by_key(|(_, composite)| std::cmp::Reverse(*composite));
     let ranked = composites.len();
     let cutoff = ceil_count(ranked, p.precheck_fraction);
-    let mut by_issuer: BTreeMap<String, Ranking> = BTreeMap::new();
-    for (position, (index, composite, used)) in composites.iter().enumerate() {
+    let mut by_issuer: BTreeMap<String, (Ranking, CheapnessMetrics)> = BTreeMap::new();
+    for (index, composite) in &composites {
         if let Some(item) = work.get(*index) {
             by_issuer.insert(
                 item.issuer.id.clone(),
-                Ranking {
-                    composite: Some(composite.round_dp(6)),
-                    position: position.checked_add(1),
-                    ranked,
-                    cutoff_position: cutoff,
-                    metrics_used: *used,
-                },
+                (
+                    Ranking {
+                        composite: Some(composite.round_dp(6)),
+                        position: Some(tied_position(&composites, *composite)),
+                        ranked,
+                        cutoff_position: cutoff,
+                        metrics_used: CHEAPNESS_FACTORS.len(),
+                    },
+                    item.result.metrics.clone(),
+                ),
             );
         }
     }
@@ -1146,21 +1963,19 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
     let gate_rank = |getter: fn(&Work<'_>) -> Option<Decimal>,
                      work: &[Work<'_>]|
      -> BTreeMap<String, (usize, usize)> {
-        let mut values: Vec<(String, String, Decimal)> = eligible
+        let mut values: Vec<(String, Decimal)> = work
             .iter()
-            .filter_map(|index| work.get(*index))
-            .filter_map(|item| {
-                getter(item)
-                    .map(|value| (item.issuer.id.clone(), item.result.ticker.clone(), value))
+            .filter(|item| {
+                item.representative && item.group == "standard" && item.annual_basis_current
             })
+            .filter_map(|item| getter(item).map(|value| (item.issuer.id.clone(), value)))
             .collect();
         // Descending: position 1 is the highest value.
-        values.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        values.sort_by_key(|(_, value)| std::cmp::Reverse(*value));
         let count = values.len();
         values
-            .into_iter()
-            .enumerate()
-            .map(|(position, (issuer, _, _))| (issuer, (position.saturating_add(1), count)))
+            .iter()
+            .map(|(issuer, value)| (issuer.clone(), (tied_position(&values, *value), count)))
             .collect()
     };
     let profitability = gate_rank(|item| item.cash_profitability, work);
@@ -1168,8 +1983,30 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
     let growth = gate_rank(|item| item.asset_growth, work);
     let min_universe = p.min_universe_for_ranking;
     for item in work.iter_mut() {
-        if let Some(ranking) = by_issuer.get(&item.issuer.id) {
+        item.definitive_cash_profitability_failure =
+            profitability.get(&item.issuer.id).and_then(|rank| {
+                definitive_cash_profitability_failure(
+                    *rank,
+                    roster,
+                    min_universe,
+                    p.cash_profitability_keep_fraction,
+                )
+            });
+        item.definitive_accruals_failure = accruals.get(&item.issuer.id).and_then(|rank| {
+            definitive_accruals_failure(*rank, roster, min_universe, p.accruals_worst_fraction)
+        });
+        if let Some((ranking, issuer_metrics)) = by_issuer
+            .get(&item.issuer.id)
+            .filter(|_| item.blocking_data.is_empty())
+            && CHEAPNESS_FACTORS
+                .iter()
+                .all(|(_, get)| get(issuer_metrics) == get(&item.result.metrics))
+        {
             item.result.ranking = ranking.clone();
+        } else if item.group == "standard" {
+            item.result.ranking.ranked = ranked;
+            item.result.ranking.cutoff_position = cutoff;
+            item.result.ranking.metrics_used = factors_present(&item.result.metrics);
         }
         item.result.gates.cash_profitability = match profitability.get(&item.issuer.id) {
             Some((_, count)) if *count < min_universe => {
@@ -1184,7 +2021,7 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
                     ))
                 } else {
                     Gate::Fail(format!(
-                        "cash-based operating profit / assets {} ranks {position} of {count}; below the top half",
+                        "cash-based operating profit / assets {} ranks {position} of {count}; top {keep} required",
                         fmt(item.cash_profitability)
                     ))
                 }
@@ -1193,7 +2030,7 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
                 "{} companies are not ranked on cash profitability",
                 item.group
             )),
-            None => Gate::Missing("operating cash flow or total assets missing".into()),
+            None => Gate::Missing("verified operating cash flow, cash interest paid or total assets missing from the eligible comparison".into()),
         };
         item.result.gates.accruals = match accruals.get(&item.issuer.id) {
             Some((_, count)) if *count < min_universe => {
@@ -1217,22 +2054,16 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
                 "{} companies are not ranked on accruals",
                 item.group
             )),
-            None => Gate::Missing("net income, operating cash flow or total assets missing".into()),
+            None => Gate::Missing("verified net income, operating cash flow or total assets missing from the eligible comparison".into()),
         };
         let growth_rank = growth.get(&item.issuer.id).copied();
         item.result.gates.asset_growth = asset_growth_gate(item, growth_rank, policy);
     }
 }
 
-fn percentiles(work: &[Work<'_>], values: &[(usize, Decimal)]) -> Vec<(usize, Decimal)> {
+fn percentiles(values: &[(usize, Decimal)]) -> Vec<(usize, Decimal)> {
     let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| {
-        a.1.cmp(&b.1).then_with(|| {
-            let left = work.get(a.0).map(|item| item.result.ticker.as_str());
-            let right = work.get(b.0).map(|item| item.result.ticker.as_str());
-            left.cmp(&right)
-        })
-    });
+    sorted.sort_by_key(|(_, value)| *value);
     let span = sorted.len().saturating_sub(1);
     // Equal values share the mean of their positions, so ties are not
     // broken by ticker order.
@@ -1246,15 +2077,14 @@ fn percentiles(work: &[Work<'_>], values: &[(usize, Decimal)]) -> Vec<(usize, De
         {
             end = end.saturating_add(1);
         }
-        let mean_position =
-            div(Decimal::from(start.saturating_add(end)), Decimal::TWO).unwrap_or(Decimal::ZERO);
+        let mean_position = div(Decimal::from(start.saturating_add(end)), Decimal::TWO);
         let percentile = if span == 0 {
-            Decimal::ONE
+            Some(Decimal::new(5, 1))
         } else {
-            div(mean_position, Decimal::from(span)).unwrap_or(Decimal::ZERO)
+            mean_position.and_then(|position| div(position, Decimal::from(span)))
         };
         for position in start..=end {
-            if let Some((index, _)) = sorted.get(position) {
+            if let Some(((index, _), percentile)) = sorted.get(position).zip(percentile) {
                 result.push((*index, percentile));
             }
         }
@@ -1265,13 +2095,7 @@ fn percentiles(work: &[Work<'_>], values: &[(usize, Decimal)]) -> Vec<(usize, De
 
 fn roic(year: &Year, tax_rate: Decimal) -> Option<Decimal> {
     let nopat = mul(year.operating_income?, sub(Decimal::ONE, tax_rate)?)?;
-    let invested = sub(
-        add(
-            year.equity?,
-            add(year.debt?, year.leases.unwrap_or(Decimal::ZERO))?,
-        )?,
-        year.cash?,
-    )?;
+    let invested = add(year.equity?, year.net_claims()?)?;
     if invested <= Decimal::ZERO {
         return None;
     }
@@ -1282,7 +2106,10 @@ fn asset_growth_gate(item: &Work<'_>, rank: Option<(usize, usize)>, policy: &Pol
     let p = &policy.filter4;
     let Some((position, count)) = rank else {
         return if item.group == "standard" {
-            Gate::Missing("two years of total assets are not available".into())
+            Gate::Missing(
+                "two consecutive fiscal years of total assets are not available for the comparison"
+                    .into(),
+            )
         } else {
             Gate::NotApplicable(format!(
                 "{} companies are not ranked on asset growth",
@@ -1304,175 +2131,160 @@ fn asset_growth_gate(item: &Work<'_>, rank: Option<(usize, usize)>, policy: &Pol
             fmt(item.asset_growth)
         ));
     }
-    let years = &item.years;
-    let latest = years.last();
-    let before = years
-        .len()
-        .checked_sub(2)
-        .and_then(|index| years.get(index));
-    let increase = latest
-        .and_then(|year| year.total_assets)
-        .zip(before.and_then(|year| year.total_assets))
-        .and_then(|(now, then)| sub(now, then));
-    let acquisitions = latest.and_then(|year| year.acquisitions);
-    let acquired_share = match (acquisitions, increase) {
-        (Some(spent), Some(up)) if up > Decimal::ZERO => div(spent, up),
-        // Untagged acquisition spending is unknown, not zero: send to review.
-        _ => None,
-    };
-    let return_on_capital = latest.and_then(|year| roic(year, policy.normalization.tax_rate));
-    let cost = policy.valuation.operating_discount_rate;
-    match (acquired_share, return_on_capital) {
-        (Some(share), Some(r)) if share <= p.organic_acquisition_share_max && r > cost => {
-            Gate::Pass(format!(
-                "asset growth {} is in the top fifth but organic (acquisitions {} of the increase) with ROIC {} above the {} cost of capital",
-                fmt(item.asset_growth),
-                fmt(Some(share)),
-                fmt(Some(r)),
-                cost
-            ))
+    Gate::Review(format!(
+        "asset growth {} ranks {position} of {count}; the exception requires a verified organic growth bridge and ROIC on the new capital above its cost",
+        fmt(item.asset_growth)
+    ))
+}
+
+fn checked_power(mut base: Decimal, mut exponent: u32) -> Option<Decimal> {
+    let mut value = Decimal::ONE;
+    while exponent > 0 {
+        if exponent % 2 == 1 {
+            value = mul(value, base)?;
         }
-        (Some(share), _) if share > p.organic_acquisition_share_max => Gate::Fail(format!(
-            "asset growth {} ranks {position} of {count}; acquisitions are {} of the increase",
-            fmt(item.asset_growth),
-            fmt(Some(share))
-        )),
-        (_, Some(r)) if r <= cost => Gate::Fail(format!(
-            "asset growth {} ranks {position} of {count}; ROIC {} does not beat the {} cost of capital",
-            fmt(item.asset_growth),
-            fmt(Some(r)),
-            cost
-        )),
-        _ => Gate::Review(format!(
-            "asset growth {} ranks {position} of {count}; whether it is organic with ROIC above the cost of capital cannot be computed",
-            fmt(item.asset_growth)
-        )),
+        exponent /= 2;
+        if exponent > 0 {
+            base = mul(base, base)?;
+        }
     }
+    Some(value)
 }
 
 fn dilution_gate(item: &Work<'_>, policy: &Policy) -> Gate {
     let p = &policy.filter4;
-    let years = &item.years;
-    let Some(latest) = years.last() else {
-        return Gate::Missing("no annual statements".into());
-    };
-    let base_index = years
-        .len()
-        .checked_sub(p.share_growth_years.saturating_add(1));
-    let Some(base) = base_index.and_then(|index| years.get(index)) else {
+    let observations = p.share_growth_years.saturating_add(1);
+    let Some(years) = latest_consecutive(&item.years, observations) else {
         return Gate::Missing(format!(
-            "fewer than {} years of diluted share counts",
-            p.share_growth_years.saturating_add(1)
+            "dilution requires {observations} consecutive fiscal-year diluted share observations"
         ));
     };
-    let (Some(now), Some(then)) = (latest.shares, base.shares) else {
-        return Gate::Missing("diluted share count missing".into());
+    let (Some(base), Some(latest)) = (years.first(), years.last()) else {
+        return Gate::Missing("diluted share observations unavailable".into());
     };
-    if let SplitCheck::Disagrees(detail) = split_cross_check(
-        item.security,
-        &base.share_basis_date,
-        &latest.share_basis_date,
-    ) {
-        return Gate::Missing(detail);
+    if years
+        .iter()
+        .any(|year| year.shares.is_none_or(|shares| shares <= Decimal::ZERO))
+    {
+        return Gate::Missing(
+            "a positive diluted share count is missing in the comparison window".into(),
+        );
     }
-    let Some(factor) = split_factor(
+    if years.iter().any(annual_share_scale_conflicts) {
+        return Gate::Missing(
+            "a diluted share count has a scale discrepancy with the same-period earnings per share"
+                .into(),
+        );
+    }
+    let factor = verified_split_factor(
         item.security,
         &base.share_basis_date,
         &latest.share_basis_date,
-    ) else {
-        return Gate::Missing("split ratio unreadable".into());
+        item.as_of,
+        item.fixture,
+    );
+    let factor = match factor {
+        Ok(value) => value,
+        Err(reason) => return Gate::Missing(reason),
     };
-    let Some(then_adjusted) = mul(then, factor).filter(|value| *value > Decimal::ZERO) else {
-        return Gate::Missing("base share count not positive".into());
-    };
-    let Some(ratio) = div(now, then_adjusted) else {
+    let ratio = latest
+        .shares
+        .zip(base.shares)
+        .and_then(|(now, then)| div(now, mul(then, factor)?));
+    let Some(ratio) = ratio else {
         return Gate::Missing("share growth not computable".into());
     };
-    let Ok(periods) = i32::try_from(p.share_growth_years) else {
-        return Gate::Missing("share growth window".into());
+    if scale_conflicts(ratio, Decimal::ONE, 100) {
+        return Gate::Missing(
+            "split-adjusted diluted shares have an unresolved scale discrepancy".into(),
+        );
+    }
+    let Some(days) =
+        date_days(&base.period_end, &latest.period_end).and_then(|days| u32::try_from(days).ok())
+    else {
+        return Gate::Missing("elapsed fiscal time cannot be computed".into());
     };
-    // Compare against compound growth: (1 + max)^years.
-    let mut limit = Decimal::ONE;
-    for _ in 0..periods {
-        match add(Decimal::ONE, p.share_growth_max).and_then(|step| mul(limit, step)) {
-            Some(next) => limit = next,
-            None => return Gate::Missing("share growth limit overflow".into()),
-        }
-    }
     let growth = sub(ratio, Decimal::ONE);
-    if ratio <= limit {
+    let max_growth =
+        add(Decimal::ONE, p.share_growth_max).and_then(|step| checked_power(step, days));
+    // Compare equivalent daily-compounded powers without approximating a root.
+    // Overflow on the ratio side alone implies it is above the representable limit.
+    let Some(limit) = max_growth else {
+        return Gate::Missing("share growth limit cannot be computed".into());
+    };
+    if ratio <= Decimal::ONE || checked_power(ratio, 365).is_some_and(|observed| observed <= limit)
+    {
         return Gate::Pass(format!(
-            "diluted shares changed {} over {} years (limit {} a year)",
+            "diluted shares changed {} over {days} days (limit {} a year)",
             fmt(growth),
-            p.share_growth_years,
             p.share_growth_max
-        ));
-    }
-    if ratio >= p.suspected_split_ratio {
-        return Gate::Review(format!(
-            "diluted shares rose {} over {} years with no recorded split; confirm whether an unrecorded split explains it",
-            fmt(growth),
-            p.share_growth_years
         ));
     }
     if years
         .iter()
-        .rev()
-        .take(p.share_growth_years)
-        .any(|year| year.acquisitions.is_none())
+        .skip(1)
+        .all(|year| year.acquisition_share_consideration == Some(Decimal::ZERO))
     {
-        return Gate::Review(format!(
-            "diluted shares rose {} over {} years and acquisition spending is not tagged in every year, so an accretive acquisition cannot be ruled out",
+        return Gate::Fail(format!(
+            "diluted shares rose {} over {days} days, above {} a year, and verified stock consideration for acquisitions was zero throughout the window",
             fmt(growth),
-            p.share_growth_years
+            p.share_growth_max
         ));
     }
-    let acquired = years
-        .iter()
-        .rev()
-        .take(p.share_growth_years)
-        .filter_map(|year| year.acquisitions)
-        .fold(Decimal::ZERO, |total, value| {
-            total.checked_add(value).unwrap_or(total)
-        });
-    let assets = latest.total_assets.unwrap_or(Decimal::ZERO);
-    let material = div(acquired, assets).is_some_and(|share| share >= p.material_acquisition_share);
-    if material {
-        Gate::Review(format!(
-            "diluted shares rose {} over {} years alongside material acquisitions ({} of assets); allowed only if the acquisition was clearly accretive",
-            fmt(growth),
-            p.share_growth_years,
-            fmt(div(acquired, assets))
-        ))
-    } else {
-        Gate::Fail(format!(
-            "diluted shares rose {} over {} years, above {} a year, with no material acquisition",
-            fmt(growth),
-            p.share_growth_years,
-            p.share_growth_max
-        ))
-    }
+    Gate::Review(format!(
+        "diluted shares rose {} over {days} days, above {} a year; the exception requires evidence linking the issuance to acquisition funding and showing per-share accretion",
+        fmt(growth),
+        p.share_growth_max
+    ))
 }
 
 fn cash_conversion_gate(item: &Work<'_>, policy: &Policy) -> (Gate, Option<Decimal>) {
     let p = &policy.filter4;
-    let recent: Vec<&Year> = item.years.iter().rev().take(p.fcf_ni_years).collect();
-    if recent.len() < p.fcf_ni_years {
+    let Some(recent) = latest_consecutive(&item.years, p.fcf_ni_years) else {
         return (
-            Gate::Missing(format!("fewer than {} years", p.fcf_ni_years)),
+            Gate::Missing(format!(
+                "cash conversion requires {} consecutive fiscal years",
+                p.fcf_ni_years
+            )),
             None,
         );
-    }
-    let fcf: Vec<Decimal> = recent.iter().filter_map(|year| year.fcf()).collect();
-    let ni: Vec<Decimal> = recent.iter().filter_map(|year| year.net_income).collect();
-    if fcf.len() < p.fcf_ni_years || ni.len() < p.fcf_ni_years {
+    };
+    let continuing = use_continuing(recent);
+    let fcf: Option<Vec<_>> = recent
+        .iter()
+        .map(|year| scoped_fcf(year, continuing))
+        .collect();
+    let ni: Option<Vec<_>> = recent
+        .iter()
+        .map(|year| scoped_net_income(year, continuing))
+        .collect();
+    let Some(ni) = ni else {
         return (
-            Gate::Missing("free cash flow or net income missing in the window".into()),
+            Gate::Missing("consistently scoped free cash flow and net income are required throughout the cash-conversion window".into()),
             None,
         );
-    }
-    let (Some(avg_fcf), Some(avg_ni)) = (mean(&fcf), mean(&ni)) else {
+    };
+    let Some(avg_ni) = mean(&ni) else {
         return (Gate::Missing("average not computable".into()), None);
+    };
+    let Some(avg_fcf) = fcf.as_deref().and_then(mean) else {
+        let ceiling = (avg_ni > Decimal::ZERO)
+            .then(|| optimistic_fcf_ceiling(recent, continuing))
+            .flatten()
+            .and_then(|maximum| div(maximum, avg_ni));
+        if let Some(ceiling) = ceiling.filter(|bound| *bound < p.fcf_to_net_income_min) {
+            return (
+                Gate::Fail(format!(
+                    "even the highest possible cash conversion {ceiling} is below {} over the latest {} fiscal years",
+                    p.fcf_to_net_income_min, p.fcf_ni_years
+                )),
+                None,
+            );
+        }
+        return (
+            Gate::Missing("consistently scoped free cash flow and net income are required throughout the cash-conversion window".into()),
+            None,
+        );
     };
     if avg_ni <= Decimal::ZERO {
         return (
@@ -1485,83 +2297,36 @@ fn cash_conversion_gate(item: &Work<'_>, policy: &Policy) -> (Gate, Option<Decim
             None,
         );
     }
-    let ratio = div(avg_fcf, avg_ni);
-    if ratio.is_some_and(|value| value >= p.fcf_to_net_income_min) {
+    let Some(ratio) = div(avg_fcf, avg_ni) else {
+        return (
+            Gate::Missing("cash conversion ratio cannot be computed".into()),
+            None,
+        );
+    };
+    let reported = Some(ratio);
+    if ratio >= p.fcf_to_net_income_min {
         (
             Gate::Pass(format!(
                 "free cash flow is {} of net income ({}-year average)",
-                fmt(ratio),
+                fmt(reported),
                 p.fcf_ni_years
             )),
-            ratio,
+            reported,
         )
     } else {
         (
             Gate::Fail(format!(
                 "free cash flow is only {} of net income ({}-year average), below {}",
-                fmt(ratio),
+                fmt(reported),
                 p.fcf_ni_years,
                 p.fcf_to_net_income_min
             )),
-            ratio,
+            reported,
         )
     }
 }
 
-/// Earnings power value (Greenwald): cycle-average unlevered free cash flow
-/// with maintenance capex, in current dollars, capitalized at the cost of
-/// capital, then bridged to equity once.
-fn epv(item: &Work<'_>, snapshot: &Snapshot, policy: &Policy) -> (Option<Decimal>, usize) {
-    let p = &policy.filter4;
-    let tax = policy.normalization.tax_rate;
-    let after_tax = sub(Decimal::ONE, tax).unwrap_or(Decimal::ONE);
-    let cpi = policy.data.cpi_series.as_str();
-    let flows: Vec<Decimal> = item
-        .years
-        .iter()
-        .rev()
-        .take(p.epv_max_years)
-        .filter_map(|year| {
-            let ocf = year.operating_cash_flow?;
-            let maintenance = year.capex?.min(year.depreciation.unwrap_or(year.capex?));
-            let interest_back = mul(year.interest.unwrap_or(Decimal::ZERO), after_tax)?;
-            let flow = sub(add(ocf, interest_back)?, maintenance)?;
-            let factor = cpi_factor(snapshot, cpi, &year.period_end).unwrap_or(Decimal::ONE);
-            mul(flow, factor)
-        })
-        .collect();
-    if flows.len() < p.epv_min_years {
-        return (None, flows.len());
-    }
-    (
-        mean(&flows).and_then(|flow| div(flow, policy.valuation.operating_discount_rate)),
-        flows.len(),
-    )
-}
-
-fn real_revenue_growth(item: &Work<'_>, snapshot: &Snapshot, policy: &Policy) -> Option<Decimal> {
-    let cpi = policy.data.cpi_series.as_str();
-    let first = item.years.iter().find(|year| year.revenue.is_some())?;
-    let last = item
-        .years
-        .iter()
-        .rev()
-        .find(|year| year.revenue.is_some())?;
-    let span = last.fiscal_year.checked_sub(first.fiscal_year)?;
-    if span < 5 {
-        return None;
-    }
-    let start = mul(
-        first.revenue?,
-        cpi_factor(snapshot, cpi, &first.period_end)?,
-    )?;
-    let end = mul(last.revenue?, cpi_factor(snapshot, cpi, &last.period_end)?)?;
-    if start <= Decimal::ZERO || end <= Decimal::ZERO {
-        return None;
-    }
-    annual_rate(div(end, start)?, u32::try_from(span).ok()?)
-}
-
+#[cfg(test)]
 /// Compound annual rate r with (1 + r)^years = ratio, found by decimal
 /// bisection on [-50%, +100%] so no float enters the valuation.
 fn annual_rate(ratio: Decimal, years: u32) -> Option<Decimal> {
@@ -1584,589 +2349,6 @@ fn annual_rate(ratio: Decimal, years: u32) -> Option<Decimal> {
         }
     }
     Some(low.round_dp(6))
-}
-
-/// Complete the per-security result once universe ranks exist.
-fn finish(
-    item: &mut Work<'_>,
-    snapshot: &Snapshot,
-    policy: &Policy,
-    market: &MarketContext,
-    hurdle: Option<Decimal>,
-    reviews: &mut Vec<ReviewItem>,
-) {
-    let p = &policy.filter4;
-    let ticker = item.result.ticker.clone();
-    let mut review =
-        |code: &str, blocking: bool, question: String, evidence: Vec<(&str, String)>| {
-            reviews.push(ReviewItem {
-                id: format!("{ticker}:{code}"),
-                ticker: ticker.clone(),
-                code: code.into(),
-                blocking,
-                question,
-                evidence: evidence
-                    .into_iter()
-                    .map(|(key, value)| (key.to_owned(), value))
-                    .collect(),
-            });
-        };
-
-    let (conversion, ratio) = cash_conversion_gate(item, policy);
-    item.result.gates.cash_conversion = conversion;
-    item.result.valuation.fcf_to_net_income = ratio;
-    item.result.gates.dilution = dilution_gate(item, policy);
-
-    // Step 0, gate 2: the normalized FCF yield hurdle.
-    let fcf_yield = item.result.metrics.normalized_fcf_yield;
-    item.result.fcf_gate = match (fcf_yield, hurdle) {
-        (Some(y), Some(h)) if y >= h => Gate::Pass(format!(
-            "normalized FCF yield {} meets the {} hurdle",
-            fmt(Some(y)),
-            fmt(Some(h))
-        )),
-        (Some(y), Some(h)) => Gate::Fail(format!(
-            "normalized FCF yield {} is below the {} hurdle (higher of {} or IG + {})",
-            fmt(Some(y)),
-            fmt(Some(h)),
-            p.min_fcf_yield,
-            p.fcf_spread_over_ig
-        )),
-        (None, _) => Gate::Missing("normalized FCF yield not computable".into()),
-        (_, None) => Gate::Missing("investment-grade yield missing (FRED key)".into()),
-    };
-
-    // Valuation (Step 1) and margin (Step 2).
-    let latest = item.years.last().cloned().unwrap_or_default();
-    let shares = item.result.shares;
-    let per_share = |value: Option<Decimal>| value.zip(shares).and_then(|(v, s)| div(v, s));
-    let ncav = latest
-        .current_assets
-        .zip(latest.liabilities)
-        .and_then(|(a, l)| sub(a, l));
-    item.result.valuation.ncav_per_share = per_share(ncav);
-    item.result.valuation.tangible_book_per_share = per_share(latest.tangible_equity());
-    let invested = latest
-        .equity
-        .zip(latest.net_claims())
-        .and_then(|(e, c)| add(e, c));
-    item.result.valuation.invested_capital_per_share = per_share(invested);
-    let (epv_ops, epv_years) = epv(item, snapshot, policy);
-    item.result.valuation.epv_years = epv_years;
-    let bridge = latest.net_claims();
-    let epv_equity = epv_ops.zip(bridge).and_then(|(v, c)| sub(v, c));
-    item.result.valuation.epv_per_share = per_share(epv_equity);
-    let return_on_capital = roic(&latest, policy.normalization.tax_rate);
-    item.result.valuation.roic = return_on_capital;
-    let cost = policy.valuation.operating_discount_rate;
-    let moat = epv_ops.zip(invested).map(|(e, a)| e > a);
-    let returns_beat = return_on_capital.map(|r| r > cost);
-    let growth =
-        real_revenue_growth(item, snapshot, policy).map(|g| g.max(Decimal::ZERO).min(p.growth_cap));
-    let growth_value = match (moat, returns_beat, growth, return_on_capital, epv_ops) {
-        (Some(true), Some(true), Some(g), Some(r), Some(ops)) if g > Decimal::ZERO => {
-            // Greenwald: V = E × (1 − g/ROIC) / (R − g), with E = EPV × R.
-            mul(ops, cost)
-                .and_then(|e| mul(e, sub(Decimal::ONE, div(g, r)?)?))
-                .and_then(|numerator| div(numerator, sub(cost, g)?))
-                .zip(bridge)
-                .and_then(|(v, c)| sub(v, c))
-        }
-        _ => None,
-    };
-    item.result.valuation.growth_allowed = growth_value.is_some();
-    item.result.valuation.growth_reason = match (moat, returns_beat, growth) {
-        (Some(true), Some(true), Some(g)) if g > Decimal::ZERO => format!(
-            "EPV exceeds invested capital and ROIC {} beats the {} cost of capital; growth {} credited",
-            fmt(return_on_capital),
-            cost,
-            fmt(Some(g))
-        ),
-        (Some(false), _, _) => {
-            "EPV does not exceed invested capital: no evidence of a moat, no growth credit".into()
-        }
-        (_, Some(false), _) => {
-            "ROIC does not beat the cost of capital: growth would destroy value, no credit".into()
-        }
-        _ => "growth credit not computable".into(),
-    };
-    item.result.valuation.growth_value_per_share = per_share(growth_value);
-    let (value, lens) = match (per_share(growth_value), per_share(epv_equity)) {
-        (Some(g), Some(e)) if g > e => (Some(g), "growth (Greenwald, needs Filter 6)"),
-        (_, Some(e)) => (Some(e), "earnings power value (no growth)"),
-        _ => (None, "not computable"),
-    };
-    item.result.valuation.lens = lens.into();
-    item.result.valuation.intrinsic_value_per_share = value.filter(|v| *v > Decimal::ZERO);
-    item.result.valuation.margin_cap = policy.margin.provisional_cap;
-    let value = item.result.valuation.intrinsic_value_per_share;
-    item.result.valuation.trigger_price = value
-        .and_then(|v| mul(v, policy.margin.provisional_cap))
-        .map(|t| t.round_dp(4));
-    let price = item.result.price;
-    item.result.valuation.price_to_value = price.zip(value).and_then(|(p, v)| div(p, v));
-    item.result.valuation.survives_25pct_error = price
-        .zip(value)
-        .and_then(|(p, v)| mul(v, sub(Decimal::ONE, policy.margin.value_shock)?).map(|s| p <= s));
-    item.result.valuation.net_net = price
-        .zip(item.result.valuation.ncav_per_share)
-        .map(|(p, n)| n > Decimal::ZERO && p <= n);
-
-    // Step 3 anchors.
-    // Unknown market stance is treated as defensive: no quality exception.
-    let defensive = market.defensive != Some(false);
-    let avg_earnings_ps = per_share(item.real_net_income_avg);
-    let normalized_pe = price
-        .zip(avg_earnings_ps)
-        .filter(|(_, e)| *e > Decimal::ZERO)
-        .and_then(|(p, e)| div(p, e));
-    let a = &mut item.result.anchors;
-    a.fcf_yield_hurdle = hurdle;
-    a.fcf_yield_passes = fcf_yield.zip(hurdle).map(|(y, h)| y >= h);
-    a.normalized_pe = normalized_pe;
-    a.pe_passes = normalized_pe.map(|pe| pe <= p.pe_max);
-    a.pe_limit_applied = Some(p.pe_max);
-    let quality_exception_possible = !defensive
-        && normalized_pe.is_some_and(|pe| pe > p.pe_max && pe <= p.pe_quality_max)
-        && fcf_yield.is_some_and(|y| y >= p.quality_min_fcf_yield);
-    let book_ps = per_share(latest.equity);
-    let pb = price
-        .zip(book_ps)
-        .filter(|(_, b)| *b > Decimal::ZERO)
-        .and_then(|(p, b)| div(p, b));
-    let intangible_heavy = latest
-        .total_assets
-        .filter(|assets| *assets > Decimal::ZERO)
-        .and_then(|assets| {
-            div(
-                add(
-                    latest.goodwill.unwrap_or(Decimal::ZERO),
-                    latest.intangibles.unwrap_or(Decimal::ZERO),
-                )?,
-                assets,
-            )
-        })
-        .is_some_and(|share| share >= p.intangible_heavy_fraction);
-    let heavy_buyback = latest
-        .buybacks
-        .zip(item.result.market_cap)
-        .and_then(|(b, m)| div(b, m))
-        .is_some_and(|share| share >= p.heavy_buyback_yield);
-    a.pe_times_pb_applicable = !intangible_heavy && !heavy_buyback && pb.is_some();
-    a.pe_times_pb = normalized_pe.zip(pb).and_then(|(pe, pb)| mul(pe, pb));
-    a.pe_times_pb_passes = if a.pe_times_pb_applicable {
-        a.pe_times_pb
-            .map(|value| value <= policy.valuation.pe_book_anchor)
-    } else {
-        None
-    };
-    let earnings_yield = item.result.metrics.normalized_earnings_yield;
-    let ig = market.ig_yield.map(pct);
-    a.earnings_yield_spread = earnings_yield.zip(ig).and_then(|(e, i)| sub(e, i));
-    a.earnings_yield_passes = a
-        .earnings_yield_spread
-        .map(|spread| spread >= policy.valuation.required_ig_spread);
-    a.net_payout_positive = item
-        .result
-        .metrics
-        .net_payout_yield
-        .map(|value| value > Decimal::ZERO);
-    a.price_to_tangible_book = price
-        .zip(item.result.valuation.tangible_book_per_share)
-        .filter(|(_, t)| *t > Decimal::ZERO)
-        .and_then(|(p, t)| div(p, t));
-    a.return_on_tangible_equity = item
-        .real_net_income_avg
-        .zip(latest.tangible_equity())
-        .filter(|(_, t)| *t > Decimal::ZERO)
-        .and_then(|(n, t)| div(n, t));
-    a.ev_to_ebit = item
-        .result
-        .enterprise_value
-        .zip(latest.operating_income)
-        .filter(|(_, o)| *o > Decimal::ZERO)
-        .and_then(|(ev, o)| div(ev, o));
-    let own: Vec<Decimal> = item
-        .years
-        .iter()
-        .filter_map(|year| {
-            let close = raw_close_for(item.security, &year.period_end)?;
-            // The raw close is from the period-end month; undo any split the
-            // filing applied to shares after that month.
-            let month_end = format!("{}-31", year.period_end.get(..7)?);
-            let restated = split_factor(item.security, &month_end, &year.share_basis_date)?;
-            let cap = mul(close, div(year.shares?, restated)?)?;
-            let ev = add(cap, year.net_claims()?)?;
-            let ebit = year.operating_income.filter(|o| *o > Decimal::ZERO)?;
-            div(ev, ebit)
-        })
-        .collect();
-    a.ev_to_ebit_own_years = own.len();
-    a.ev_to_ebit_own_median = median(&own);
-
-    // Mispricing signals (Step 4) for the AI and owner.
-    if let (Some(latest_ni), Some(avg)) = (item.latest_net_income, item.real_net_income_avg)
-        && avg > Decimal::ZERO
-        && mul(avg, p.depressed_earnings_fraction).is_some_and(|limit| latest_ni < limit)
-    {
-        item.result.mispricing_signals.push(format!(
-            "temporary earnings depression: latest net income {} is below {} of the cycle average {}",
-            fmt(Some(latest_ni)),
-            p.depressed_earnings_fraction,
-            fmt(Some(avg))
-        ));
-    }
-    if item.group != "standard" {
-        item.result
-            .mispricing_signals
-            .push(format!("complexity: {} accounting", item.group));
-    }
-
-    // Status.
-    let r = &mut item.result;
-    if r.price.is_none() || r.shares.is_none() || r.annual_years == 0 {
-        r.status = F4Status::DataIncomplete;
-        return;
-    }
-    if !item.blocking_data.is_empty() {
-        r.status = F4Status::DataIncomplete;
-        r.reasons.extend(item.blocking_data.iter().cloned());
-        return;
-    }
-    if item.group != "standard" {
-        r.status = F4Status::ReviewRequired;
-        r.reasons.push(format!(
-            "{}: free cash flow does not measure this business's earnings; the Step 0 ranking excludes it",
-            item.group
-        ));
-        review(
-            "financial_company",
-            true,
-            format!(
-                "{} is classified {}. Is it cheap on normalized earnings (or funds from operations for a REIT) and price-to-book versus its own history and peers, and is book value reliable?",
-                r.name, item.group
-            ),
-            vec![
-                (
-                    "normalized_earnings_yield",
-                    fmt(r.metrics.normalized_earnings_yield),
-                ),
-                ("book_to_price", fmt(r.metrics.book_to_price)),
-                (
-                    "price_to_tangible_book",
-                    fmt(r.anchors.price_to_tangible_book),
-                ),
-                (
-                    "return_on_tangible_equity",
-                    fmt(r.anchors.return_on_tangible_equity),
-                ),
-            ],
-        );
-        return;
-    }
-    // A gate that cannot be computed is not a passed gate. Checked before the
-    // cheapness cut so a lower price can never turn screened_out into
-    // data_incomplete.
-    let missing: Vec<String> = [
-        ("cash profitability", &r.gates.cash_profitability),
-        ("cash conversion", &r.gates.cash_conversion),
-        ("accruals", &r.gates.accruals),
-        ("dilution", &r.gates.dilution),
-        ("asset growth", &r.gates.asset_growth),
-    ]
-    .iter()
-    .filter_map(|(name, gate)| match gate {
-        Gate::Missing(detail) => Some(format!("{name} ({detail})")),
-        _ => None,
-    })
-    .collect();
-    if !missing.is_empty() {
-        r.status = F4Status::DataIncomplete;
-        r.reasons.push(format!(
-            "value-trap gate not computable: {}",
-            missing.join("; ")
-        ));
-        return;
-    }
-    let in_cheapest = r
-        .ranking
-        .position
-        .is_some_and(|position| position <= r.ranking.cutoff_position);
-    if r.ranking.ranked < p.min_universe_for_ranking {
-        r.reasons.push(format!(
-            "only {} companies have enough data to rank; the cheapest-third test needs {}",
-            r.ranking.ranked, p.min_universe_for_ranking
-        ));
-        r.status = F4Status::DataIncomplete;
-        return;
-    }
-    if r.metrics.normalized_fcf_yield.is_none() {
-        r.status = F4Status::DataIncomplete;
-        return;
-    }
-    if let Gate::Missing(detail) = &r.fcf_gate {
-        // Never fall back to the bare 6% floor: the hurdle needs the IG yield.
-        r.status = F4Status::DataIncomplete;
-        r.reasons
-            .push(format!("FCF-yield hurdle cannot be applied: {detail}"));
-        return;
-    }
-    if !in_cheapest {
-        r.status = F4Status::ScreenedOut;
-        r.reasons.push(format!(
-            "value composite ranks {} of {}; only the cheapest {} reach full Filter 4 work",
-            r.ranking
-                .position
-                .map_or_else(|| "unranked".into(), |p| p.to_string()),
-            r.ranking.ranked,
-            r.ranking.cutoff_position
-        ));
-        return;
-    }
-    if r.fcf_gate.is_fail() {
-        r.status = F4Status::ScreenedOut;
-        r.reasons
-            .push("normalized FCF yield is below the hurdle".into());
-        return;
-    }
-    let gates = [
-        ("cash profitability", &r.gates.cash_profitability),
-        ("cash conversion", &r.gates.cash_conversion),
-        ("accruals", &r.gates.accruals),
-        ("dilution", &r.gates.dilution),
-        ("asset growth", &r.gates.asset_growth),
-    ];
-    let failed: Vec<&str> = gates
-        .iter()
-        .filter(|(_, gate)| gate.is_fail())
-        .map(|(name, _)| *name)
-        .collect();
-    if !failed.is_empty() {
-        r.status = F4Status::ValueTrap;
-        r.reasons
-            .push(format!("value-trap gate failed: {}", failed.join(", ")));
-        return;
-    }
-    let gate_reviews: Vec<(String, String)> = gates
-        .iter()
-        .filter_map(|(name, gate)| match gate {
-            Gate::Review(detail) => Some(((*name).to_owned(), detail.clone())),
-            _ => None,
-        })
-        .collect();
-    if r.valuation.intrinsic_value_per_share.is_none() {
-        r.status = F4Status::ScreenedOut;
-        r.reasons.push(
-            "earnings power value is not positive or not computable: no demonstrated earning power"
-                .into(),
-        );
-        return;
-    }
-    if !p.earnings_yield_anchor_blocks && r.anchors.earnings_yield_passes == Some(false) {
-        r.caveats.push(format!(
-            "earnings yield anchor not met: normalized earnings yield exceeds the IG yield by {}, below the {} the framework calls required",
-            fmt(r.anchors.earnings_yield_spread),
-            policy.valuation.required_ig_spread
-        ));
-    }
-    if p.earnings_yield_anchor_blocks && r.anchors.earnings_yield_passes == Some(false) {
-        r.status = F4Status::AnchorFailed;
-        r.reasons.push(format!(
-            "normalized earnings yield exceeds the IG yield by only {}; {} required",
-            fmt(r.anchors.earnings_yield_spread),
-            policy.valuation.required_ig_spread
-        ));
-        return;
-    }
-    // Blocking gate questions are raised only for companies still in contention.
-    let blocked = !gate_reviews.is_empty();
-    for (name, detail) in gate_reviews {
-        review(
-            &format!("gate_{}", name.replace(' ', "_")),
-            true,
-            format!(
-                "{}: {detail}. Does the exception in Filter 4 apply?",
-                r.name
-            ),
-            vec![("gate", name)],
-        );
-    }
-    if r.anchors.pe_passes == Some(false) {
-        // Anchors are not rigid screens (only FCF yield is), so the P/E
-        // question informs the owner without holding the status.
-        r.caveats.push(format!(
-            "normalized P/E {} is above the {}x anchor",
-            fmt(r.anchors.normalized_pe),
-            p.pe_max
-        ));
-        if quality_exception_possible {
-            review(
-                "pe_quality_exception",
-                false,
-                format!(
-                    "{} trades at {}x normalized earnings (limit {}x, up to {}x only if Filters 1 and 2 are rated strong). Are both strong?",
-                    r.name,
-                    fmt(r.anchors.normalized_pe),
-                    p.pe_max,
-                    p.pe_quality_max
-                ),
-                vec![("normalized_fcf_yield", fmt(fcf_yield))],
-            );
-        } else if defensive {
-            r.caveats.push(
-                "the market is defensive (or its stance is unknown), so no P/E quality exception applies".into(),
-            );
-        }
-    }
-    if r.valuation
-        .fcf_to_net_income
-        .is_some_and(|v| v < p.fcf_to_net_income_min)
-        || matches!(r.gates.cash_conversion, Gate::Review(_))
-    {
-        review(
-            "explain_fcf_gap",
-            false,
-            format!(
-                "{}: free cash flow has run below 80% of net income. What explains the gap?",
-                r.name
-            ),
-            vec![("fcf_to_net_income", fmt(r.valuation.fcf_to_net_income))],
-        );
-    }
-    if blocked {
-        r.status = F4Status::ReviewRequired;
-    } else {
-        let price = r.price.unwrap_or(Decimal::ZERO);
-        r.status = match r.valuation.trigger_price {
-            Some(trigger) if price <= trigger => F4Status::Pass,
-            _ => F4Status::WatchPrice,
-        };
-    }
-    // Research effort is spent only near the trigger: passes, blocked results
-    // and watchlist names within the policy research band (125% of trigger).
-    let in_band = r
-        .price
-        .zip(r.valuation.trigger_price)
-        .and_then(|(price, trigger)| {
-            mul(trigger, policy.margin.research_band).map(|band| price <= band)
-        })
-        .unwrap_or(false);
-    let near_trigger = match r.status {
-        F4Status::Pass | F4Status::ReviewRequired => true,
-        F4Status::WatchPrice => in_band,
-        _ => false,
-    };
-    if near_trigger {
-        review(
-            "reproduction_cost",
-            false,
-            format!(
-                "{}: what would it cost a new entrant to reproduce this asset base? Earnings power value {} per share vs invested capital {} per share and tangible book {}.",
-                r.name,
-                fmt(r.valuation.epv_per_share),
-                fmt(r.valuation.invested_capital_per_share),
-                fmt(r.valuation.tangible_book_per_share)
-            ),
-            vec![("lens", r.valuation.lens.clone())],
-        );
-    }
-    if r.status == F4Status::Pass {
-        review(
-            "explain_mispricing",
-            true,
-            format!(
-                "{}: why is the market mispricing this? Name the cause (temporary earnings depression, macro fear, complexity, neglect or forced selling) with evidence.",
-                r.name
-            ),
-            vec![("signals", r.mispricing_signals.join("; "))],
-        );
-        if r.valuation.growth_allowed && r.valuation.lens.starts_with("growth") {
-            review(
-                "growth_needs_filter6",
-                true,
-                format!(
-                    "{}: the value relies on growth credit, so Filter 6 must pass.",
-                    r.name
-                ),
-                vec![("growth_reason", r.valuation.growth_reason.clone())],
-            );
-        }
-    }
-    if r.caveats.iter().any(|c| c.contains("split history")) && near_trigger {
-        review(
-            "share_basis",
-            false,
-            format!(
-                "{}: confirm no stock split since the last annual report; the market cap uses {} diluted shares.",
-                r.name,
-                fmt(r.shares)
-            ),
-            vec![],
-        );
-    }
-}
-
-fn peer_ev_ebit(work: &mut [Work<'_>]) {
-    let mut by_industry: BTreeMap<String, Vec<Decimal>> = BTreeMap::new();
-    for item in work
-        .iter()
-        .filter(|item| item.representative && item.blocking_data.is_empty())
-    {
-        if let (Some(industry), Some(value)) = (
-            item.issuer.industry.as_ref(),
-            item.result.anchors.ev_to_ebit,
-        ) {
-            by_industry.entry(industry.clone()).or_default().push(value);
-        }
-    }
-    for item in work.iter_mut() {
-        if let Some(values) = item
-            .issuer
-            .industry
-            .as_ref()
-            .and_then(|industry| by_industry.get(industry))
-        {
-            item.result.anchors.ev_to_ebit_peers = values.len();
-            item.result.anchors.ev_to_ebit_peer_median = median(values);
-        }
-    }
-}
-
-fn trend_ranks(work: &mut [Work<'_>], policy: &Policy, as_of: &str) {
-    let p = &policy.filter4;
-    let mut returns: Vec<(String, Decimal)> = work
-        .iter()
-        .filter_map(|item| {
-            twelve_month_return(item.security, as_of)
-                .map(|value| (item.result.ticker.clone(), value))
-        })
-        .collect();
-    returns.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let count = returns.len();
-    let weakest = ceil_count(count, p.trend_bottom_fraction);
-    let positions: BTreeMap<String, usize> = returns
-        .iter()
-        .enumerate()
-        .map(|(position, (ticker, _))| (ticker.clone(), position))
-        .collect();
-    for item in work.iter_mut() {
-        let value = twelve_month_return(item.security, as_of);
-        item.result.trend.twelve_month_return = value;
-        item.result.trend.bottom_fifth = if count < p.min_universe_for_ranking {
-            None
-        } else {
-            positions
-                .get(&item.result.ticker)
-                .map(|position| *position < weakest)
-        };
-        if item.result.status == F4Status::Pass && item.result.trend.bottom_fifth == Some(true) {
-            item.result.status = F4Status::WatchTrend;
-            item.result.reasons.push(format!(
-                "passes Filter 4 but the 12-month price change {} is in the weakest fifth; recheck monthly and buy once the trend stabilizes and the price still passes",
-                fmt(value)
-            ));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2220,5 +2402,26 @@ mod tests {
         assert_eq!(median(&values), Some(Decimal::new(25, 1)));
         assert_eq!(ceil_count(500, Decimal::new(333_333, 6)), 167);
         assert_eq!(ceil_count(500, Decimal::new(2, 1)), 100);
+    }
+
+    #[test]
+    fn conflicting_continuing_scope_cannot_supply_a_cash_flow_ceiling() {
+        let current = Year {
+            operating_cash_flow: Some(Decimal::from(300)),
+            continuing_operating_cash_flow: Some(Decimal::from(120)),
+            ..Year::default()
+        };
+        assert_eq!(
+            optimistic_fcf_ceiling(std::slice::from_ref(&current), true),
+            Some(Decimal::from(120))
+        );
+        let recast = Year {
+            continuing_cash_scope_conflict: true,
+            ..current
+        };
+        let window = std::slice::from_ref(&recast);
+        assert!(use_continuing(window));
+        assert_eq!(scoped_fcf(&recast, true), None);
+        assert_eq!(optimistic_fcf_ceiling(window, true), None);
     }
 }

@@ -224,6 +224,25 @@ fn compute_with_semantics(
         )?
     };
     run.policy_hash = model::sha256(frozen.policy.as_bytes());
+    if let Some(f4) = &frozen.filter4 {
+        let prior = f4
+            .prior
+            .as_ref()
+            .map(|reference| -> Result<screener::filter4::F4Run> {
+                Ok(serde_json::from_slice(&archive.read(reference)?)?)
+            })
+            .transpose()?;
+        let price_screen = screener::filter4::evaluate_weekly(
+            snap,
+            &frozen.snapshot,
+            &policy,
+            &run.policy_hash,
+            &screener::filter4::OwnerInputs::default(),
+            f4.context.as_ref(),
+            prior.as_ref(),
+        )?;
+        decision::require_revised_filter4(&mut run, &price_screen, &policy)?;
+    }
     for (ticker, filters) in audits {
         if run.audit.iter().any(|x| x.ticker == ticker) {
             decision::record_audit_disagreement(&mut run, &ticker, &filters)?;

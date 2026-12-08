@@ -387,6 +387,7 @@ fn fetch_bar_pages(
             .ok_or_else(|| Error::Limit("Alpaca bar page count overflow".into()))?;
         let payload = collector.payload(index)?.clone();
         for (ticker, candidate) in candidates.iter_mut() {
+            let previous_count = candidate.counted_bars;
             if let Err(error) = parse_close_page(
                 ticker,
                 query,
@@ -397,6 +398,8 @@ fn fetch_bar_pages(
             ) {
                 collector.parse_gap(&request, &error)?;
                 parse_failed.insert(ticker.clone());
+            } else if candidate.counted_bars > previous_count {
+                collector.attribute_batch_subject(&payload, ticker)?;
             }
         }
         match next_page_token(&payload) {
@@ -451,6 +454,7 @@ fn fetch_split_pages(
             .ok_or_else(|| Error::Limit("Alpaca corporate-action page count overflow".into()))?;
         let payload = collector.payload(index)?.clone();
         for (ticker, candidate) in candidates.iter_mut() {
+            let previous_count = candidate.events.len();
             if let Err(error) = parse_split_page(
                 ticker,
                 batch.allowed_symbols,
@@ -462,6 +466,9 @@ fn fetch_split_pages(
             ) {
                 collector.parse_gap(&request, &error)?;
                 parse_failed.insert(ticker.clone());
+            }
+            if candidate.events.len() > previous_count {
+                collector.attribute_batch_subject(&payload, ticker)?;
             }
         }
         match next_page_token(&payload) {
@@ -873,11 +880,14 @@ pub(super) fn parse_split_page(
                 numerator,
                 denominator,
             };
-            if candidates.events.insert(date.into(), split).is_some() {
+            let std::collections::btree_map::Entry::Vacant(event) =
+                candidates.events.entry(date.into())
+            else {
                 return Err(Error::Source(
                     "duplicate Alpaca split event ex-date for symbol".into(),
                 ));
-            }
+            };
+            event.insert(split);
         }
     }
     for unsupported in ["unit_splits", "stock_dividends"] {
@@ -1160,7 +1170,9 @@ mod tests {
             serde_json::to_vec(&manifest)?,
         )?;
         let mut provider = Provider::fixture(temp.path())?;
-        let mut collector = Collector::new(3, None);
+        let store = crate::store::Store::open(&temp.path().join("store"))?;
+        let mut stage = store.begin_stage()?;
+        let mut collector = Collector::new(3, Some(&mut stage));
         let parsed = acquire_free_market_data(
             &mut provider,
             &mut collector,
@@ -1199,7 +1211,39 @@ mod tests {
         assert_eq!(xyz.price_date.as_deref(), Some("2026-12-04"));
         assert_eq!(xyz.splits.len(), 2);
         assert!(!result.split_coverage.complete);
-        assert_eq!(collector.references.len(), 4);
+        assert_eq!(
+            collector
+                .references
+                .iter()
+                .filter(|reference| reference.subject.is_none())
+                .count(),
+            4
+        );
+        for (ticker, market) in [("ABC", result), ("XYZ", xyz)] {
+            let priced = std::iter::once((&market.price, Dataset::Prices));
+            let split_ratios = market.splits.iter().flat_map(|split| {
+                [
+                    (&split.numerator, Dataset::Splits),
+                    (&split.denominator, Dataset::Splits),
+                ]
+            });
+            for (observation, dataset) in priced.chain(split_ratios) {
+                let Observation::Value { provenance, .. } = observation else {
+                    return Err(Error::Integrity("fixture observation missing".into()));
+                };
+                assert!(
+                    collector.references.iter().any(|reference| {
+                        reference.hash == provenance.payload_hash
+                            && reference.dataset == dataset
+                            && reference.subject.as_deref() == Some(ticker)
+                            && reference.retrieved_at == provenance.retrieved_at
+                    }),
+                    "missing attribution for {ticker} at {}",
+                    provenance.location
+                );
+            }
+        }
+        assert_eq!(collector.references.len(), 12);
         assert!(collector.attempts.iter().all(|attempt| {
             attempt.source.starts_with("synthetic:alpaca:")
                 && attempt.state == crate::model::AttemptState::Success

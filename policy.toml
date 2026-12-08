@@ -41,7 +41,7 @@ target_annual_years = 10
 max_attempts = 3
 timeout_seconds = 30
 feed_spacing_ms = 250
-sec_spacing_ms = 200
+sec_spacing_ms = 105
 reconciliation_tolerance = "0.01"
 oldest_price_trading_days = 5
 # Fiscal-year CPI uses a trailing twelve-month average ending in the fiscal month.
