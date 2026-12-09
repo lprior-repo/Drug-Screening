@@ -100,7 +100,12 @@ pub fn validate_answers(run: &F4Run, f4_sha256: &str, answers: &ReviewAnswers) -
                 answer.id
             )));
         }
-        if answer.sources.len() > 10 || answer.sources.iter().any(|s| s.len() > 500) {
+        if answer.sources.len() > 10
+            || answer
+                .sources
+                .iter()
+                .any(|s| s.trim().is_empty() || s.len() > 500 || s.chars().any(char::is_control))
+        {
             return Err(Error::Limit(format!("sources for {}", answer.id)));
         }
     }
@@ -522,6 +527,12 @@ pub fn render(
                 ),
             )?;
         }
+        if let Some(omitted) = watch.len().checked_sub(WATCHLIST_ROWS).filter(|n| *n > 0) {
+            w(
+                &mut out,
+                format!("\n_... and {omitted} more watchlist entries (see f4.json)._\n"),
+            )?;
+        }
         w(&mut out, "\n".into())?;
         for item in watch.iter().take(WATCHLIST_ROWS) {
             let open = blockers
@@ -652,6 +663,12 @@ pub fn render(
                     percent(item.metrics.normalized_fcf_yield),
                     failed_gates(item)
                 ),
+            )?;
+        }
+        if let Some(omitted) = traps.len().checked_sub(TRAP_ROWS).filter(|n| *n > 0) {
+            w(
+                &mut out,
+                format!("\n_... and {omitted} more value-trap entries (see f4.json)._\n"),
             )?;
         }
         w(&mut out, "\n".into())?;

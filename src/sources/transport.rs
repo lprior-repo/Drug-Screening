@@ -791,6 +791,30 @@ impl LiveProvider {
         } else {
             self.throttle(request.service);
         }
+        if let (Some(provider), Some(control)) = (reserved_provider, durable_control.as_deref_mut())
+        {
+            let confirm_now = match utc_now() {
+                Ok(now) => now,
+                Err(error) => {
+                    drop(control.finish_request(provider));
+                    return Err(error);
+                }
+            };
+            match control.confirm_request(provider, &confirm_now) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(Delivery::Throttled {
+                        detail:
+                            "durable request reservation expired or was superseded before HTTP send"
+                                .into(),
+                    });
+                }
+                Err(error) => {
+                    drop(control.finish_request(provider));
+                    return Err(error);
+                }
+            }
+        }
         let response = self.call(request);
         let result = (|| {
             let timestamp = time::OffsetDateTime::now_utc()
@@ -1657,6 +1681,83 @@ mod tests {
             )?;
             assert!(matches!(response, Delivery::Throttled { .. }));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn live_provider_cooldown_is_monotonic_for_non_paced_services()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut provider = offline_live_provider();
+        assert_eq!(
+            provider.register_cooldown(Service::Fmp, Some("300"))?,
+            Some(Duration::from_secs(300))
+        );
+        let first_deadline = provider
+            .cooldowns
+            .get(&Service::Fmp)
+            .copied()
+            .flatten()
+            .ok_or("missing FMP timed cooldown")?;
+        provider.register_cooldown(Service::Fmp, Some("5"))?;
+        let after_short = provider
+            .cooldowns
+            .get(&Service::Fmp)
+            .copied()
+            .flatten()
+            .ok_or("missing FMP timed cooldown after short")?;
+        assert!(after_short >= first_deadline);
+        // Oversized Retry-After produces indefinite hold (None), which must not be downgraded.
+        assert_eq!(
+            provider.register_cooldown(Service::Fmp, Some("86400"))?,
+            None
+        );
+        assert_eq!(provider.cooldowns.get(&Service::Fmp), Some(&None));
+        provider.register_cooldown(Service::Fmp, Some("5"))?;
+        assert_eq!(provider.cooldowns.get(&Service::Fmp), Some(&None));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_durable_reservation_is_fenced_before_http_send()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct StaleFenceControl;
+        impl DurableRequestControl for StaleFenceControl {
+            fn reserve_request(
+                &mut self,
+                _provider: MarketProvider,
+                _now_utc: &str,
+            ) -> crate::error::Result<bool> {
+                Ok(true)
+            }
+            fn confirm_request(
+                &mut self,
+                _provider: MarketProvider,
+                _now_utc: &str,
+            ) -> crate::error::Result<bool> {
+                Ok(false)
+            }
+            fn register_cooldown(
+                &mut self,
+                _provider: MarketProvider,
+                _until_utc: Option<&str>,
+            ) -> crate::error::Result<()> {
+                Ok(())
+            }
+        }
+        let mut provider = offline_live_provider();
+        provider.credentials.fmp = Some("test-key".into());
+        let mut control = StaleFenceControl;
+        let response = provider.fetch(
+            &Request {
+                dataset: Dataset::Prices,
+                subject: Some("AAPL".into()),
+                service: Service::Fmp,
+                endpoint: "historical-price-eod/non-split-adjusted".into(),
+                query: Vec::new(),
+            },
+            Some(&mut control),
+        )?;
+        assert!(matches!(response, Delivery::Throttled { .. }));
         Ok(())
     }
 }

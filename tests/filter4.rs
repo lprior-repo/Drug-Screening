@@ -1214,3 +1214,67 @@ fn verified_statements_can_reject_even_if_capex_and_quote_are_missing() -> Resul
     assert!(stock.valuation.trigger_price.is_none());
     Ok(())
 }
+
+#[test]
+fn value_trap_gate_precedence_avoids_orphan_review_items() -> Result<()> {
+    // Simultaneous dilution Review (rising shares + acquisitions) + cash_conversion Fail
+    // -> ValueTrap with zero orphan blocking CHP review items.
+    let mut company = quality(Decimal::from(9));
+    company.profile.shares = vec![100, 100, 100, 100, 100, 100, 106, 112, 118, 125];
+    company.profile.acquisitions = 60;
+    company.profile.net_income = 400;
+    let result = run_snapshot(&snapshot(&universe(company)), &OwnerInputs::default())?;
+    let stock = find(&result, "CHP")?;
+    assert_eq!(stock.status, F4Status::ValueTrap);
+    assert!(
+        !result
+            .review_items
+            .iter()
+            .any(|item| item.ticker == "CHP" && item.blocking)
+    );
+    Ok(())
+}
+
+#[test]
+fn unverified_prior_watch_trend_does_not_latch_stabilization_hold() -> Result<()> {
+    // Week 1: trend is None -> WatchTrend with TimingState::Unverified.
+    let mut week1_company = quality(Decimal::from(9));
+    week1_company.trend = None;
+    let week1_snap = snapshot(&universe(week1_company));
+    let pol = policy()?;
+    let ctx = complete_context();
+    let week1 = filter4::evaluate_weekly(
+        &week1_snap,
+        "snap",
+        &pol,
+        "hash",
+        &OwnerInputs::default(),
+        Some(&ctx),
+        None,
+    )?;
+    let chp1 = find(&week1, "CHP")?;
+    assert_eq!(chp1.status, F4Status::WatchTrend);
+    assert_eq!(chp1.trend.state, Some(filter4::TimingState::Unverified));
+
+    // Week 2: strong trend -> must Confirm and Pass (not latch WaitForStabilization).
+    let mut week2_company = quality(Decimal::from(9));
+    week2_company.trend = Some((Decimal::from(140), Decimal::from(100)));
+    let mut week2_snap = snapshot(&universe(week2_company));
+    week2_snap.as_of = "2026-12-07".into();
+    let mut ctx2 = complete_context();
+    ctx2.snapshot_id = "snap2".into();
+    ctx2.market.as_of = Some("2026-12-07".into());
+    let week2 = filter4::evaluate_weekly(
+        &week2_snap,
+        "snap2",
+        &pol,
+        "hash",
+        &OwnerInputs::default(),
+        Some(&ctx2),
+        Some(&week1),
+    )?;
+    let chp2 = find(&week2, "CHP")?;
+    assert_eq!(chp2.trend.state, Some(filter4::TimingState::Confirmed));
+    assert_eq!(chp2.status, F4Status::Pass);
+    Ok(())
+}

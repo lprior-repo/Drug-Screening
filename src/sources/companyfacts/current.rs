@@ -41,6 +41,13 @@ pub(super) fn current_balance(
             {
                 return None;
             }
+            if filing.form.ends_with("/A")
+                && let Some(doc) = documents.get(&filing.accession)
+                && doc.leaves_financial_statements_unchanged()
+                && balance_html::BalanceStatement::extract(doc, expected_cik, end).is_none()
+            {
+                return None;
+            }
             Some((end, &filing.filing_date, filing))
         })
         .collect::<Vec<_>>();
@@ -50,8 +57,9 @@ pub(super) fn current_balance(
         other.0 == period_end && other.1 == filing_date && other.2.accession != selected.accession
     }) || filings.iter().any(|filing| {
         filing.non_reliance
-            && filing.filing_date.as_str() >= filing_date.as_str()
+            && filing.filing_date.as_str() > filing_date.as_str()
             && filing.filing_date.as_str() <= as_of
+            && !super::documents::resolved_notice(documents, filings, filing)
     }) {
         return None;
     }

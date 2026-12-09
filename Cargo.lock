@@ -1069,6 +1069,7 @@ dependencies = [
  "csv",
  "rusqlite",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

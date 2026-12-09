@@ -1192,6 +1192,59 @@ fn hash_parameters_cannot_escape_the_store() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn v2_projection_migration_commits_atomically_and_rolls_back_on_error() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut store = Store::open(temp.path())?;
+    let id = store.publish(draft()?)?;
+    drop(store);
+
+    let db_path = temp.path().join("index.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path)?;
+    conn.pragma_update(None, "user_version", 2_u32)?;
+    conn.execute("DELETE FROM store_migrations WHERE version = 3", [])?;
+    conn.execute("DELETE FROM security_splits", [])?;
+    conn.execute("DELETE FROM security_observations", [])?;
+    drop(conn);
+
+    // Corrupt manifest so migration fails; user_version must remain 2 and store_migrations empty.
+    let manifest_path = temp.path().join("manifests").join(&id);
+    let original_manifest = fs::read(&manifest_path)?;
+    let mut perms = fs::metadata(&manifest_path)?.permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&manifest_path, perms)?;
+    fs::write(&manifest_path, b"corrupted")?;
+    assert!(Store::open(temp.path()).is_err());
+    let conn = rusqlite::Connection::open(&db_path)?;
+    let ver: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mig: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ver, 2);
+    assert!(!mig);
+    drop(conn);
+
+    // Restore manifest and verify atomic backfill succeeds and advances user_version to 3.
+    fs::write(&manifest_path, &original_manifest)?;
+    let mut ro = fs::metadata(&manifest_path)?.permissions();
+    ro.set_readonly(true);
+    fs::set_permissions(&manifest_path, ro)?;
+    let reopened = Store::open(temp.path())?;
+    let conn = rusqlite::Connection::open(&db_path)?;
+    let ver: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let mig: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ver, 3);
+    assert!(mig);
+    assert!(reopened.verify(&id).is_ok());
+    Ok(())
+}
+
 type FileState = Vec<(String, u64, std::time::SystemTime, String)>;
 
 fn file_state(root: &Path) -> Result<FileState> {

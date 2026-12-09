@@ -299,7 +299,7 @@ fn parse_split_rows(
             invalid = true;
             continue;
         }
-        if let Some(ratio_value) = row.get("ratio") {
+        if let Some(ratio_value) = row.get("ratio").filter(|value| !value.is_null()) {
             let Some(reported_ratio) = exact_decimal(Some(ratio_value)) else {
                 invalid = true;
                 continue;

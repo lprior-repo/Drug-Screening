@@ -290,6 +290,11 @@ pub trait DurableRequestControl {
     fn finish_request(&mut self, _provider: MarketProvider) -> Result<()> {
         Ok(())
     }
+    /// Re-verifies that the caller's durable reservation token is still active
+    /// and unexpired immediately before issuing a live HTTP request (`BUG-03`).
+    fn confirm_request(&mut self, _provider: MarketProvider, _now_utc: &str) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Debug)]

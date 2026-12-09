@@ -148,6 +148,7 @@ pub struct StagingStore {
     archive: PathBuf,
     payloads: BTreeMap<String, Vec<PayloadRef>>,
     unique_bytes: u64,
+    attribution_count: usize,
 }
 
 impl Drop for StagingStore {
@@ -191,12 +192,28 @@ impl StagingStore {
             self.stage_object(&hash, &payload.bytes)?;
             self.unique_bytes = next;
         }
+        let already_recorded = self
+            .payloads
+            .get(&payload.reference.hash)
+            .is_some_and(|entries| entries.contains(&payload.reference));
+        if !already_recorded && self.attribution_count >= MAX_PAYLOADS {
+            return Err(Error::Limit(
+                "staged payload attribution count exceeded".into(),
+            ));
+        }
         let entries = self
             .payloads
             .entry(payload.reference.hash.clone())
             .or_default();
         if !entries.contains(&payload.reference) {
+            entries
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("staged payload attribution allocation".into()))?;
             entries.push(payload.reference.clone());
+            self.attribution_count = self
+                .attribution_count
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("staged payload attribution count overflow".into()))?;
         }
         Ok(payload.reference.clone())
     }
@@ -259,10 +276,19 @@ impl StagingStore {
             ));
         }
         if !entries.contains(subject) {
+            if self.attribution_count >= MAX_PAYLOADS {
+                return Err(Error::Limit(
+                    "staged payload attribution count exceeded".into(),
+                ));
+            }
             entries
                 .try_reserve(1)
                 .map_err(|_| Error::Limit("batch payload attribution allocation".into()))?;
             entries.push(subject.clone());
+            self.attribution_count = self
+                .attribution_count
+                .checked_add(1)
+                .ok_or_else(|| Error::Limit("staged payload attribution count overflow".into()))?;
         }
         Ok(())
     }
@@ -426,6 +452,7 @@ impl ValidatedFailure {
             .sort_unstable_by(|a, b| compare_payload(&a.reference, &b.reference));
         failure.attempts.sort_unstable_by(compare_attempt);
         failure.gaps.sort_unstable();
+        failure.gaps.dedup();
         let record = failure_record(&failure)?;
         validate_attribution_graph(&record.payloads, &record.attempts, &record.policy_hash)?;
         validate_unique_evidence(&record.payloads, &record.attempts, &record.gaps)?;
@@ -570,6 +597,7 @@ impl Store {
             archive: self.root.clone(),
             payloads: BTreeMap::new(),
             unique_bytes: 0,
+            attribution_count: 0,
         })
     }
 
@@ -772,6 +800,7 @@ impl Store {
         record.payloads = stage.payload_refs()?;
         record.attempts.sort_unstable_by(compare_attempt);
         record.gaps.sort_unstable();
+        record.gaps.dedup();
         validate_attribution_graph(&record.payloads, &record.attempts, &record.policy_hash)?;
         validate_unique_evidence(&record.payloads, &record.attempts, &record.gaps)?;
         let manifest = encode_manifest(&record)?;
@@ -3647,6 +3676,7 @@ mod staging_bound_tests {
             archive: directory.path().to_path_buf(),
             payloads: BTreeMap::new(),
             unique_bytes: MAX_STAGED_SNAPSHOT_BYTES - 1,
+            attribution_count: 0,
         };
         assert!(matches!(
             stage.put_payload(&payload),
@@ -3683,6 +3713,7 @@ mod staging_bound_tests {
             archive: directory.path().into(),
             payloads: BTreeMap::new(),
             unique_bytes: 0,
+            attribution_count: 0,
         };
         let receipt = stage.put_payload(&raw)?;
         assert_eq!(receipt, raw.reference);

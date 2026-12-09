@@ -450,16 +450,16 @@ pub(super) fn price(
     // Despite the field name, FMP's non-split-adjusted endpoint specifies
     // adjClose. The /full endpoint uses close and has a different split basis.
     let mut price = parse::number(row.get("adjClose"), "adjClose", &context, gaps)?;
-    if price.amount().is_some_and(|amount| amount < Decimal::ZERO) {
+    if price.amount().is_some_and(|amount| amount <= Decimal::ZERO) {
         add_gap(
             gaps,
             Some(ticker),
             Dataset::Prices,
             "invalid_field",
-            "negative closing price withheld",
+            "non-positive closing price withheld",
         )?;
         price = Observation::Missing {
-            reason: "negative closing price".into(),
+            reason: "non-positive closing price".into(),
         };
     }
     Ok((price, Some(date)))
@@ -534,7 +534,8 @@ fn positive_split(
 }
 
 fn ensure_symbol(value: &Value, ticker: &str) -> Result<()> {
-    if parse::required_string(value, "symbol")? != ticker {
+    let returned = parse::required_string(value, "symbol")?;
+    if !super::market_evidence::matching_symbol(ticker, &returned) {
         return Err(Error::Source(
             "provider symbol does not match requested security".into(),
         ));

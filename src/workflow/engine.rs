@@ -85,6 +85,7 @@ fn compute_with_semantics(
             snapshot_id: &frozen.snapshot,
             policy_hash: model::sha256(frozen.policy.as_bytes()),
             current_evidence,
+            populate_owner_filters: current_evidence && frozen.engine == screener::ENGINE_VERSION,
             filing_history_complete: iss.filing_history_complete,
             registry: &registry,
             metrics: item,
@@ -360,6 +361,7 @@ struct CardContext<'a> {
     snapshot_id: &'a str,
     policy_hash: String,
     current_evidence: bool,
+    populate_owner_filters: bool,
     filing_history_complete: Option<bool>,
     registry: &'a QuestionRegistry,
     metrics: &'a Metrics,
@@ -539,6 +541,44 @@ fn aggregate(
             light_pass = all_pass && tier.is_some();
         }
     }
+    let owner_filters = if ctx.populate_owner_filters {
+        verdicts
+            .get(&7)
+            .map(|base_verdict| {
+                let missing_or_unknown = ctx
+                    .registry
+                    .questions
+                    .iter()
+                    .filter(|q| {
+                        q.filter == 7 && q.answer_required && q.source == "owner" && !q.run_level
+                    })
+                    .any(|q| {
+                        let owner_absent = ctx
+                            .owners
+                            .get(&(ctx.metrics.issuer_id.clone(), q.id.clone()))
+                            .is_none_or(|val| val.trim().is_empty());
+                        let answer_unknown = answers_log
+                            .iter()
+                            .filter(|((_, qid), _)| qid == &q.id)
+                            .any(|(_, ans)| ans.assessment == Assessment::Unknown);
+                        owner_absent || answer_unknown
+                    });
+                let verdict = if *base_verdict == Verdict::Pass && missing_or_unknown {
+                    Verdict::Unknown
+                } else {
+                    base_verdict.clone()
+                };
+                VerifiedFilter {
+                    filter: 7,
+                    verified_fail: verdict == Verdict::Fail,
+                    verdict,
+                }
+            })
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let filters = verdicts
         .into_iter()
         .map(|(filter, verdict)| VerifiedFilter {
@@ -567,7 +607,7 @@ fn aggregate(
         deep_fresh: parts.iter().any(|p| *p != Part::Light),
         answers: answers_log.into_values().collect(),
         run_level_complete: ctx.cycle_complete,
-        owner_filters: vec![],
+        owner_filters,
         run_note_present: ctx.note,
         answer_fingerprint: model::sha256(&serde_json::to_vec(&hashes)?),
     })

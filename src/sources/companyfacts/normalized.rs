@@ -321,6 +321,44 @@ impl Scope<'_> {
         matches.then_some((document.hash.as_str(), fact))
     }
 
+    /// Resolves every underlying `FactValue` in a (possibly composite) `FieldValue`
+    /// to its primary cash-flow statement `(document_hash, row_offset)`.
+    fn cash_statement_rows(
+        &self,
+        value: &FieldValue,
+        labels: &[&str],
+        section: Statement,
+    ) -> Option<(&str, std::collections::BTreeSet<usize>)> {
+        if value.values.is_empty() {
+            return None;
+        }
+        let mut doc_hash: Option<&str> = None;
+        let mut offsets = std::collections::BTreeSet::new();
+        for row in &value.values {
+            let document = self.documents?.get(&row.accession)?;
+            let fact = document.statement_fact(
+                &row.tag,
+                row.start.as_deref()?,
+                self.end,
+                labels,
+                section,
+            )?;
+            let multiplier = Decimal::from(10_u64.checked_pow(fact.inline_scale)?);
+            if fact.raw.checked_mul(multiplier)? != row.amount {
+                return None;
+            }
+            if let Some(existing) = doc_hash {
+                if existing != document.hash.as_str() {
+                    return None;
+                }
+            } else {
+                doc_hash = Some(document.hash.as_str());
+            }
+            offsets.insert(fact.row_offset);
+        }
+        Some((doc_hash?, offsets))
+    }
+
     fn continuing_capex(&self) -> Amount {
         if let Some((_, capex)) = self.fis_worldpay_cash_bridge() {
             return Ok(capex);

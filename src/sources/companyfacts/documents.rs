@@ -338,8 +338,15 @@ impl FilingDocument<'_> {
         let before = self.html.get(..index)?;
         let element_start = before.rfind("<ix:nonFraction")?;
         let (tag, value) = self.html.get(element_start..)?.split_once('>')?;
-        if tag_attribute(tag, "format").is_some_and(|format| format != "ixt:num-dot-decimal")
-            || tag_attribute(tag, "sign").is_some_and(|sign| sign == "-")
+        if index >= element_start.checked_add(tag.len())?.checked_add(1)? {
+            return None;
+        }
+        if tag_attribute(tag, "format").is_some_and(|format| {
+            !matches!(
+                format,
+                "ixt:num-dot-decimal" | "ixt:numdotdecimal" | "ixt-sec:num-dot-decimal"
+            )
+        }) || tag_attribute(tag, "sign").is_some_and(|sign| sign == "-")
         {
             return None;
         }
@@ -416,9 +423,16 @@ impl FilingDocument<'_> {
             .collect::<Vec<_>>()
             .join(" ");
         let header = format!("{heading} {table_caption}");
-        let (number, close_tag) = value.split_once('<')?;
-        if !close_tag.starts_with("/ix:nonFraction>") {
-            return None;
+        let (raw_body, _) = value.split_once("</ix:nonFraction>")?;
+        let mut number = String::new();
+        let mut in_tag = false;
+        for ch in raw_body.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => number.push(ch),
+                _ => {}
+            }
         }
         let raw = Decimal::from_str_exact(&number.trim().replace(',', "")).ok()?;
         let inline_scale =
@@ -440,17 +454,23 @@ impl FilingDocument<'_> {
         {
             return false;
         }
-        let marker = format!("<xbrli:context id=\"{id}\">");
-        let Some((_, after)) = self.html.split_once(&marker) else {
-            return false;
-        };
-        let Some((context, _)) = after.split_once("</xbrli:context>") else {
-            return false;
-        };
-        !context.contains("<xbrli:segment")
-            && !context.contains("<xbrli:scenario")
-            && context.contains(&format!("<xbrli:startDate>{start}</xbrli:startDate>"))
-            && context.contains(&format!("<xbrli:endDate>{end}</xbrli:endDate>"))
+        let mut cursor = self.html;
+        while let Some((_, rest)) = cursor.split_once("<xbrli:context") {
+            let Some((open_tag, after_open)) = rest.split_once('>') else {
+                return false;
+            };
+            let Some((context, after_close)) = after_open.split_once("</xbrli:context>") else {
+                return false;
+            };
+            if tag_attribute(open_tag, "id") == Some(id) {
+                return !context.contains("<xbrli:segment")
+                    && !context.contains("<xbrli:scenario")
+                    && context.contains(&format!("<xbrli:startDate>{start}</xbrli:startDate>"))
+                    && context.contains(&format!("<xbrli:endDate>{end}</xbrli:endDate>"));
+            }
+            cursor = after_close;
+        }
+        false
     }
 }
 

@@ -171,4 +171,94 @@ mod tests {
         assert!(matches!(cache.find(&request), Err(Error::Integrity(_))));
         Ok(())
     }
+
+    #[test]
+    fn index_keeps_distinct_entries_when_source_url_is_shared_across_dataset_or_subject()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let payloads = root.path().join("payloads");
+        std::fs::create_dir(&payloads)?;
+        let endpoint = "Archives/edgar/data/123/000000012326000001/shared.htm";
+        let source = format!("sec/{endpoint}");
+        let p1 = RawPayload::new(
+            &source,
+            Dataset::AnnualReport,
+            Some("cik:0000000123".into()),
+            "2026-12-01T00:00:00Z",
+            b"<html>annual 123</html>".to_vec(),
+        )?;
+        let p2 = RawPayload::new(
+            &source,
+            Dataset::Proxy,
+            Some("cik:0000000123".into()),
+            "2026-12-02T00:00:00Z",
+            b"<html>proxy 123</html>".to_vec(),
+        )?;
+        let p3 = RawPayload::new(
+            &source,
+            Dataset::AnnualReport,
+            Some("cik:0000000456".into()),
+            "2026-12-03T00:00:00Z",
+            b"<html>annual 456</html>".to_vec(),
+        )?;
+        for p in [&p1, &p2, &p3] {
+            std::fs::write(payloads.join(&p.reference.hash), &p.bytes)?;
+        }
+        let make_attempt = |p: &RawPayload| crate::model::FetchAttempt {
+            source: p.reference.source.clone(),
+            dataset: p.reference.dataset.clone(),
+            subject: p.reference.subject.clone(),
+            state: AttemptState::Success,
+            payload_hash: Some(p.reference.hash.clone()),
+            detail: "ok".into(),
+        };
+        let snapshot = Snapshot {
+            schema_version: crate::model::SCHEMA_VERSION,
+            producer_version: crate::ENGINE_VERSION.into(),
+            as_of: "2026-12-04".into(),
+            captured_at: "2026-12-04T00:00:00Z".into(),
+            mode: crate::model::SnapshotMode::Live,
+            policy_hash: "0".repeat(64),
+            derived_from_snapshot: None,
+            universe: crate::model::Universe {
+                source: "test".into(),
+                membership_complete: true,
+                cross_check: "none".into(),
+                etf_only: Vec::new(),
+                feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
+            },
+            issuers: Vec::new(),
+            securities: Vec::new(),
+            macro_series: Vec::new(),
+            payloads: vec![
+                p1.reference.clone(),
+                p2.reference.clone(),
+                p3.reference.clone(),
+            ],
+            attempts: vec![make_attempt(&p1), make_attempt(&p2), make_attempt(&p3)],
+            gaps: Vec::new(),
+            financial_basis: None,
+        };
+        let cache = FilingCache {
+            archive: root.path().to_owned(),
+            filings: FilingCache::index(snapshot),
+        };
+        assert_eq!(cache.filings.len(), 3);
+        for expected in [&p1, &p2, &p3] {
+            let req = Request {
+                dataset: expected.reference.dataset.clone(),
+                subject: expected.reference.subject.clone(),
+                service: Service::Sec,
+                endpoint: endpoint.into(),
+                query: Vec::new(),
+            };
+            let hit = cache
+                .find(&req)?
+                .ok_or_else(|| Error::Integrity("expected cache hit".into()))?;
+            assert_eq!(hit.bytes, expected.bytes);
+        }
+        Ok(())
+    }
 }

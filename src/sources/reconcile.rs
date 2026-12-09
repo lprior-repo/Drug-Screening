@@ -628,4 +628,84 @@ mod tests {
             }));
         }
     }
+
+    #[test]
+    fn sum_concepts_sums_present_debt_and_preserves_conflicts_and_legacy_skips_missing_val() {
+        let mut annual_row = annual(2025, "2025-12-31", 150);
+        annual_row.fields.insert(
+            "totalDebt".into(),
+            Observation::Value {
+                amount: Decimal::from(200),
+                provenance: Provenance {
+                    payload_hash: "0".repeat(64),
+                    source: "feed".into(),
+                    location: "annual/totalDebt".into(),
+                    fiscal_period: Some("2025-12-31".into()),
+                    unit: "USD".into(),
+                    retrieved_at: "2026-12-03T00:00:00Z".into(),
+                    transformations: Vec::new(),
+                },
+            },
+        );
+        let issuer = Issuer {
+            id: "issuer-3".into(),
+            cik: Some("0000000003".into()),
+            cik_provenance: None,
+            name: "Debt Test".into(),
+            sector: None,
+            industry: None,
+            annuals: vec![annual_row],
+            sec_annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        // Only LongTermDebtNoncurrent present (other 2 debt concepts absent) -> must sum to 200.
+        let partial_debt = br#"{"cik":3,"facts":{"us-gaap":{"LongTermDebtNoncurrent":{"units":{"USD":[{"end":"2025-12-31","val":200,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}}}}"#;
+        let report =
+            super::reconcile_companyfacts(&issuer, partial_debt, "2026-12-04", Decimal::new(1, 2));
+        assert!(report.is_ok());
+        if let Ok(report) = report {
+            assert!(report.findings.iter().any(|f| {
+                f.field == "totalDebt"
+                    && f.status
+                        == ReconciliationStatus::Checked {
+                            feed: Decimal::from(200),
+                            filing: Decimal::from(200),
+                        }
+            }));
+        }
+        // Conflicting debt values on same filing date -> must preserve conflict reason.
+        let conflict_debt = br#"{"cik":3,"facts":{"us-gaap":{"LongTermDebtCurrent":{"units":{"USD":[{"end":"2025-12-31","val":50,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"},{"end":"2025-12-31","val":75,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}}}}"#;
+        let conflict_report =
+            super::reconcile_companyfacts(&issuer, conflict_debt, "2026-12-04", Decimal::new(1, 2));
+        assert!(conflict_report.is_ok());
+        if let Ok(report) = conflict_report {
+            assert!(report.findings.iter().any(|f| {
+                f.field == "totalDebt"
+                    && matches!(
+                        &f.status,
+                        ReconciliationStatus::Missing { reason } if reason.contains("conflicting")
+                    )
+            }));
+        }
+        // Legacy reconcile must skip a row lacking "val" and still find the valid row.
+        let legacy_missing_val = br#"{"cik":3,"facts":{"us-gaap":{"RevenueFromContractWithCustomerExcludingAssessedTax":{"units":{"USD":[{"end":"2025-12-31","start":"2025-01-01","fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"},{"end":"2025-12-31","start":"2025-01-01","val":150,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}}}}"#;
+        let legacy_report = reconcile_companyfacts_legacy(
+            &issuer,
+            legacy_missing_val,
+            "2026-12-04",
+            Decimal::new(1, 2),
+        );
+        assert!(legacy_report.is_ok());
+        if let Ok(report) = legacy_report {
+            assert!(report.findings.iter().any(|f| {
+                f.field == "revenue"
+                    && f.status
+                        == ReconciliationStatus::Checked {
+                            feed: Decimal::from(150),
+                            filing: Decimal::from(150),
+                        }
+            }));
+        }
+    }
 }

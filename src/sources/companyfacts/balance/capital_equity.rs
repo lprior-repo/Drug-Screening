@@ -378,6 +378,13 @@ impl Evidence<'_> {
         }
         seen.insert(first.tag.as_str());
         let mut total = self.inline(first)?;
+        if matches!(
+            first.tag.as_str(),
+            "TreasuryStockCommonValue" | "TreasuryStockValue"
+        ) && total.amount > Decimal::ZERO
+        {
+            total.amount = total.amount.checked_mul(Decimal::NEGATIVE_ONE)?;
+        }
         for row in components {
             if (!parent_equity_component(&row.tag) && row.tag != "PreferredStockValue")
                 || !seen.insert(row.tag.as_str())

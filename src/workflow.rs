@@ -103,10 +103,15 @@ fn text_file(path: &Path, max: u64) -> Result<String> {
 }
 
 fn owner_text(value: &str) -> Result<()> {
-    if value.trim().is_empty() || value.len() > 4000 || value.chars().any(char::is_control) {
-        return Err(Error::Invalid(
-            "owner text must be one nonempty line of at most 4000 bytes".into(),
-        ));
+    if value.trim().is_empty()
+        || value.len() > 4000
+        || value.chars().any(char::is_control)
+        || value.split_whitespace().count() > screener::research::MAX_ANSWER_WORDS
+    {
+        return Err(Error::Invalid(format!(
+            "owner text must be one nonempty line of at most {} words and 4000 bytes",
+            screener::research::MAX_ANSWER_WORDS
+        )));
     }
     Ok(())
 }

@@ -662,7 +662,9 @@ fn fetch_and_clone(
                     collector.gaps.iter().rev().find(|gap| {
                         gap.dataset == request.dataset && gap.subject == request.subject
                     });
-                if gap.is_some_and(|gap| gap.code == "rate_limited") {
+                if gap.is_some_and(|gap| {
+                    matches!(gap.code.as_str(), "rate_limited" | "provider_throttled")
+                }) {
                     MarketRequestStatus::Throttled {
                         detail: attempt.detail.clone(),
                     }
@@ -1279,9 +1281,7 @@ fn provider_state(outcome: &MarketProviderOutcome) -> ProviderState {
         MarketRequestStatus::NotRequested { .. }
     ) {
         ProviderState::Skipped
-    } else if matches!(&outcome.price, MarketPriceStatus::Observed { .. })
-        || !outcome.splits.is_empty()
-    {
+    } else if matches!(&outcome.price, MarketPriceStatus::Observed { .. }) {
         ProviderState::Success
     } else {
         ProviderState::Unavailable
@@ -1571,5 +1571,99 @@ mod tests {
             ("twelve_data".into(), Decimal::ONE, max),
         ];
         assert_eq!(compare_split_ratios(&overflow), (false, true));
+    }
+
+    #[test]
+    fn parse_failures_and_splits_without_price_yield_exact_provider_states()
+    -> crate::error::Result<()> {
+        use super::{
+            Collector, MarketProvider, MarketProviderOutcome, MarketRequestStatus,
+            MarketSplitEvent, MarketSplitState, MarketSplitStatus, ProviderState,
+            parse_price_for_provider, provider_state,
+        };
+        let mut collector = Collector::new(1, None);
+        let bad_payload = RawPayload::new(
+            "twelve_data/time_series",
+            Dataset::Prices,
+            Some("AAPL".into()),
+            "2026-12-07T00:00:00Z",
+            b"{not valid json".to_vec(),
+        )?;
+        let mut price_req = MarketRequestStatus::Captured {
+            payload_hash: bad_payload.reference.hash.clone(),
+        };
+        let price = parse_price_for_provider(
+            MarketProvider::TwelveData,
+            Some(&bad_payload),
+            &mut price_req,
+            "AAPL",
+            "2020-01-01",
+            "2026-12-07",
+            &mut collector,
+        )?;
+        assert!(matches!(price, MarketPriceStatus::Unavailable { .. }));
+        assert!(matches!(price_req, MarketRequestStatus::ParseFailed { .. }));
+
+        // Stale TwelveData date must be withheld as Unavailable via exact_price_row.
+        let stale_payload = RawPayload::new(
+            "twelve_data/time_series",
+            Dataset::Prices,
+            Some("AAPL".into()),
+            "2026-12-07T00:00:00Z",
+            br#"{"meta":{"symbol":"AAPL","currency":"USD"},"values":[{"datetime":"2026-12-04","close":"150.00"}],"status":"ok"}"#.to_vec(),
+        )?;
+        let mut stale_req = MarketRequestStatus::Captured {
+            payload_hash: stale_payload.reference.hash.clone(),
+        };
+        let stale_price = parse_price_for_provider(
+            MarketProvider::TwelveData,
+            Some(&stale_payload),
+            &mut stale_req,
+            "AAPL",
+            "2020-01-01",
+            "2026-12-07",
+            &mut collector,
+        )?;
+        assert!(matches!(stale_price, MarketPriceStatus::Unavailable { .. }));
+
+        // Non-empty splits with Unavailable price must NOT yield ProviderState::Success.
+        let outcome = MarketProviderOutcome {
+            provider: MarketProvider::TwelveData,
+            price_request: stale_req,
+            price: stale_price,
+            price_payload: None,
+            split_request: MarketRequestStatus::Captured {
+                payload_hash: stale_payload.reference.hash.clone(),
+            },
+            splits: vec![MarketSplitEvent {
+                date: "2020-08-31".into(),
+                numerator: Some(Decimal::from(4)),
+                denominator: Some(Decimal::ONE),
+                share_multiplier: Some(Decimal::from(4)),
+                payload_hash: stale_payload.reference.hash.clone(),
+                source: "twelve_data/splits".into(),
+                retrieved_at: "2026-12-07T00:00:00Z".into(),
+                numerator_pointer: "/splits/0/from_factor".into(),
+                denominator_pointer: "/splits/0/to_factor".into(),
+            }],
+            split_status: MarketSplitStatus {
+                state: MarketSplitState::EventsObserved,
+                detail: None,
+                requested_from: Some("2020-01-01".into()),
+                requested_through: "2026-12-07".into(),
+                complete: true,
+            },
+            split_payload: None,
+            gaps: Vec::new(),
+        };
+        assert_eq!(provider_state(&outcome), ProviderState::Unavailable);
+
+        // ParseFailed request must yield ProviderState::Error.
+        let err_outcome = MarketProviderOutcome {
+            price_request: price_req,
+            ..outcome
+        };
+        assert_eq!(provider_state(&err_outcome), ProviderState::Error);
+        Ok(())
     }
 }

@@ -293,6 +293,8 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
             &a,
             &saved,
             &iss.id,
+            iss.filing_history_complete,
+            captured_proxy(&data, iss).as_ref(),
             &stamp,
             &company.metrics.flags,
             &owners,
@@ -794,10 +796,18 @@ pub(super) fn ingest(root: &Path, store: &Store, id: &str, path: &Path) -> Resul
                 Error::Integrity("Filter 4 pack security is absent from this run".into())
             })?;
         let current_owners = engine::owners(&a, &saved.inputs.owners)?;
+        let snap = store.verify_manifest(&saved.inputs.snapshot)?;
+        let iss = snap
+            .issuers
+            .iter()
+            .find(|issuer| issuer.id == r.pack.subject_id);
+        let current_proxy = iss.and_then(|issuer| captured_proxy(&snap, issuer));
         let current_light_hash = captured_light_answer_hash(
             &a,
             &saved,
             &r.pack.subject_id,
+            iss.and_then(|issuer| issuer.filing_history_complete),
+            current_proxy.as_ref(),
             &r.stamp,
             &company.metrics.flags,
             &current_owners,
@@ -948,10 +958,13 @@ fn answer_artifact_key(r: &RegisteredPack, current_engine: bool) -> Result<Strin
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn captured_light_answer_hash(
     archive: &Archive,
     saved: &Saved,
     subject_id: &str,
+    filing_history_complete: Option<bool>,
+    current_proxy: Option<&(&model::PayloadRef, String)>,
     current_stamp: &str,
     current_flags: &[String],
     current_owners: &BTreeMap<(String, String), String>,
@@ -975,9 +988,26 @@ fn captured_light_answer_hash(
                     .map(|value| (question.id.clone(), value.clone()))
             })
             .collect();
+        let snapshot_reusable =
+            registered.snapshot == saved.inputs.snapshot || filing_history_complete == Some(true);
+        let proxy_matches = !registered
+            .pack
+            .source_refs
+            .iter()
+            .any(|source| source.kind == "proxy")
+            || current_proxy.is_some_and(|(proxy_ref, _)| {
+                registered
+                    .pack
+                    .source_refs
+                    .iter()
+                    .filter(|source| source.kind == "proxy")
+                    .all(|source| source.hash == proxy_ref.hash)
+            });
         if registered.part != Part::Light
             || registered.audit
             || registered.pack.subject_id != subject_id
+            || !snapshot_reusable
+            || !proxy_matches
             || registered.stamp != current_stamp
             || registered.pack.registry_hash != registry_hash
             || registered

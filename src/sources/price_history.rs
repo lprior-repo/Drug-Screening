@@ -112,12 +112,14 @@ pub(super) fn acquire_monthly_history(
         },
     )?;
     let mut daily = BTreeMap::<String, BTreeMap<String, DailyPriceAnchor>>::new();
+    let mut daily_failed = BTreeMap::<String, bool>::new();
     for (window, batch) in batches {
         match window {
             PriceWindow::Monthly(Adjustment::Raw) => raw.extend(batch),
             PriceWindow::Monthly(Adjustment::Split) => adjusted.extend(batch),
             PriceWindow::Daily(_) => {
                 for (ticker, work) in batch {
+                    *daily_failed.entry(ticker.clone()).or_default() |= work.failed;
                     daily.entry(ticker).or_default().extend(work.dates);
                 }
             }
@@ -127,6 +129,7 @@ pub(super) fn acquire_monthly_history(
     for ticker in tickers {
         let raw_work = raw.remove(&ticker).unwrap_or_default();
         let adjusted_work = adjusted.remove(&ticker).unwrap_or_default();
+        let daily_has_failure = daily_failed.remove(&ticker).unwrap_or(false);
         let daily_endpoints: Vec<_> = daily
             .remove(&ticker)
             .into_iter()
@@ -145,14 +148,14 @@ pub(super) fn acquire_monthly_history(
             )?;
             continue;
         }
-        let complete = !raw_work.failed && !adjusted_work.failed;
+        let complete = !raw_work.failed && !adjusted_work.failed && !daily_has_failure;
         if !complete {
             add_gap(
                 &mut collector.gaps,
                 Some(&ticker),
                 Dataset::Prices,
                 "monthly_price_history_incomplete",
-                "one or more Alpaca monthly bar pages did not arrive or parse; partial history is retained and marked incomplete",
+                "one or more Alpaca monthly or daily endpoint bar pages did not arrive or parse; partial history is retained and marked incomplete",
             )?;
         }
         let mut hashes: Vec<String> = raw_work
@@ -225,16 +228,16 @@ fn endpoint_windows(as_of: &str) -> Result<[DailyWindow; 2]> {
     let year_ago = time::Date::from_calendar_date(last_year, date.month(), date.day())
         .or_else(|_| time::Date::from_calendar_date(last_year, date.month(), 28))
         .map_err(|error| Error::Invalid(error.to_string()))?;
-    let window = |end: time::Date| {
+    let window = |end: time::Date, lookback_days: i64| {
         let start = end
-            .checked_sub(time::Duration::days(6))
+            .checked_sub(time::Duration::days(lookback_days))
             .ok_or_else(|| Error::Invalid("daily endpoint window underflow".into()))?;
         Ok::<_, Error>(DailyWindow {
             start: start.to_string(),
             end: end.to_string(),
         })
     };
-    Ok([window(date)?, window(year_ago)?])
+    Ok([window(date, 14)?, window(year_ago, 21)?])
 }
 
 fn fetch_pages(
@@ -246,7 +249,14 @@ fn fetch_pages(
     target: &mut BTreeMap<String, SeriesWork>,
 ) -> Result<PageOutcome> {
     let (timeframe, start, end, adjustment) = match window {
-        PriceWindow::Monthly(adjustment) => ("1Month", HISTORY_START, as_of, *adjustment),
+        PriceWindow::Monthly(adjustment) => {
+            if as_of < HISTORY_START {
+                return Err(Error::Invalid(
+                    "as-of date precedes Alpaca history start".into(),
+                ));
+            }
+            ("1Month", HISTORY_START, as_of, *adjustment)
+        }
         PriceWindow::Daily(daily) => (
             "1Day",
             daily.start.as_str(),
@@ -312,9 +322,36 @@ fn fetch_pages(
                 token = Some(next.clone());
             }
             Some(Value::String(next)) if next.is_empty() => return Ok(PageOutcome::Complete),
-            Some(_) => return Ok(PageOutcome::Partial),
+            Some(_) => {
+                collector.parse_gap(
+                    &request,
+                    &Error::Source("Alpaca bar pagination token invalid or repeated".into()),
+                )?;
+                return Ok(PageOutcome::Partial);
+            }
         }
     }
+    let first = symbols.first().map_or("none", String::as_str);
+    collector.parse_gap(
+        &Request {
+            dataset: Dataset::Prices,
+            subject: Some(match window {
+                PriceWindow::Monthly(_) => {
+                    format!("monthly_history:{}:{first}", adjustment.param())
+                }
+                PriceWindow::Daily(daily) => format!("daily_endpoint:split:{}:{first}", daily.end),
+            }),
+            service: Service::Alpaca,
+            endpoint: "v2/stocks/bars".into(),
+            query: vec![
+                ("symbols", symbols.join(",")),
+                ("timeframe", timeframe.to_owned()),
+                ("start", start.to_owned()),
+                ("end", end.to_owned()),
+            ],
+        },
+        &Error::Limit("Alpaca bar pagination exceeded page bound".into()),
+    )?;
     Ok(PageOutcome::Partial)
 }
 
@@ -355,10 +392,13 @@ fn parse_page(
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
             validate_timestamp(timestamp)?;
-            let date = timestamp
-                .split_once('T')
-                .map(|(date, _)| date)
-                .ok_or_else(|| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+            let parsed_ts = time::OffsetDateTime::parse(
+                timestamp,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+            let utc_date = parsed_ts.to_offset(time::UtcOffset::UTC).date().to_string();
+            let date = utc_date.as_str();
             validate_date(date)?;
             let month = date
                 .get(..7)

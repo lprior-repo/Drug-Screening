@@ -48,6 +48,7 @@ fn current_prefix_is_stable_and_read_only_open_does_not_mutate()
     let directory = tempdir()?;
     let mut archive = Archive::open(directory.path())?;
     let first = archive.put_and_select(ArtifactKind::Run, "snapshot:1/run:1", None, b"run one")?;
+    let second = archive.put(ArtifactKind::Run, "snapshot:1/run:1", None, b"run one v2")?;
     archive.put_and_select(ArtifactKind::Run, "snapshot:1/run:2", None, b"run two")?;
     assert_eq!(
         archive
@@ -61,7 +62,7 @@ fn current_prefix_is_stable_and_read_only_open_does_not_mutate()
     let mut readonly = Archive::open_read_only(directory.path())?;
     assert_eq!(
         readonly.current(ArtifactKind::Run, &first.key)?,
-        Some(first)
+        Some(first.clone())
     );
     let objects = directory.path().join("archive/objects");
     let rejected_object = objects.join(screener::model::sha256(b"new object"));
@@ -75,8 +76,37 @@ fn current_prefix_is_stable_and_read_only_open_does_not_mutate()
             .put_and_select(ArtifactKind::Run, "snapshot:1/new", None, b"new object")
             .is_err()
     );
+    assert!(
+        readonly
+            .select_current(ArtifactKind::Run, &first.key, &second.hash)
+            .is_err()
+    );
+    assert!(
+        readonly
+            .select_current_version(ArtifactKind::Run, &first.key, second.version)
+            .is_err()
+    );
+    assert_eq!(
+        readonly.current(ArtifactKind::Run, &first.key)?,
+        Some(first.clone())
+    );
     assert!(!rejected_object.exists());
     assert_eq!(fs::metadata(index)?.len(), before);
+    Ok(())
+}
+
+#[test]
+fn archive_enforces_foreign_key_on_current_artifacts() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    drop(Archive::open(directory.path())?);
+    let index = directory.path().join("archive/index.sqlite3");
+    let conn = rusqlite::Connection::open(&index)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let orphan = conn.execute(
+        "INSERT INTO current_artifacts(kind, artifact_key, version) VALUES ('run', 'missing/key', 1)",
+        [],
+    );
+    assert!(orphan.is_err());
     Ok(())
 }
 

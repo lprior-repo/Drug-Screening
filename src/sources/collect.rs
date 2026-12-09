@@ -254,7 +254,7 @@ impl<'a> Collector<'a> {
 
     /// Commit a completed worker's evidence in capture order.
     pub fn merge(&mut self, other: Collector<'_>) -> Result<()> {
-        if other.staging.is_some() && !other.references.is_empty() && other.payloads.is_empty() {
+        if other.staging.is_some() {
             return Err(Error::Invalid(
                 "cannot merge a disk-staged worker collector".into(),
             ));
@@ -311,10 +311,21 @@ impl<'a> Collector<'a> {
         self.gaps
             .try_reserve(other.gaps.len())
             .map_err(|_| Error::Limit("gap allocation".into()))?;
-        other
+        let initial_refs = self.references.len();
+        let initial_payloads = self.payloads.len();
+        let initial_bytes = self.bytes;
+        let initial_current = self.current.clone();
+        if let Err(error) = other
             .payloads
             .into_iter()
-            .try_for_each(|payload| self.record_payload(payload).map(|_| ()))?;
+            .try_for_each(|payload| self.record_payload(payload).map(|_| ()))
+        {
+            self.references.truncate(initial_refs);
+            self.payloads.truncate(initial_payloads);
+            self.bytes = initial_bytes;
+            self.current = initial_current;
+            return Err(error);
+        }
         self.attempts.extend(other.attempts);
         self.gaps.extend(other.gaps);
         Ok(())
@@ -465,6 +476,11 @@ impl<'a> Collector<'a> {
         self.references
             .try_reserve(1)
             .map_err(|_| Error::Limit("payload reference allocation".into()))?;
+        if self.staging.is_none() {
+            self.payloads
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
+        }
         let index = self.references.len();
         let reference = match self.staging.as_deref_mut() {
             Some(staging) => staging.put_payload(&payload)?,
@@ -477,9 +493,6 @@ impl<'a> Collector<'a> {
         if self.staging.is_some() {
             self.current = Some((index, payload));
         } else {
-            self.payloads
-                .try_reserve(1)
-                .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
             self.payloads.push(payload);
         }
         self.bytes = bytes;
@@ -508,6 +521,79 @@ impl<'a> Collector<'a> {
             payload_hash,
             detail,
         });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Dataset;
+    use crate::policy::Policy;
+    use crate::sources::transport::{Provider, Request, Service};
+
+    #[test]
+    fn fetch_rejects_invalid_max_attempts_before_io() -> Result<()> {
+        let policy: Policy = toml::from_str(include_str!("../../policy.toml"))?;
+        let mut provider = Provider::live_free(&policy);
+        let req = Request {
+            dataset: Dataset::Prices,
+            subject: Some("AAPL".into()),
+            service: Service::Fmp,
+            endpoint: "prices".into(),
+            query: Vec::new(),
+        };
+        for invalid in [0_u32, 4_u32] {
+            let mut collector = Collector::new(invalid, None);
+            assert!(matches!(
+                collector.fetch(&mut provider, &req),
+                Err(Error::Invalid(_))
+            ));
+            assert!(collector.attempts.is_empty());
+            assert!(collector.gaps.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_enforces_gap_limit_atomically_and_rejects_staged_worker() -> Result<()> {
+        let mut target = Collector::new(1, None);
+        for i in 0..crate::model::MAX_GAPS {
+            target.gaps.push(Gap {
+                subject: None,
+                dataset: Dataset::Prices,
+                code: "gap".into(),
+                detail: format!("g{i}"),
+            });
+        }
+        let mut worker = Collector::new(1, None);
+        worker.gaps.push(Gap {
+            subject: None,
+            dataset: Dataset::Prices,
+            code: "gap".into(),
+            detail: "overflow".into(),
+        });
+        worker.attempts.push(FetchAttempt {
+            source: "fmp/prices".into(),
+            dataset: Dataset::Prices,
+            subject: None,
+            state: AttemptState::Success,
+            payload_hash: None,
+            detail: "ok".into(),
+        });
+        assert!(matches!(target.merge(worker), Err(Error::Limit(_))));
+        assert!(target.attempts.is_empty());
+        assert_eq!(target.gaps.len(), crate::model::MAX_GAPS);
+
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::Store::open(dir.path())?;
+        let mut stage = store.begin_stage()?;
+        let staged_worker = Collector::new(1, Some(&mut stage));
+        let mut clean_target = Collector::new(1, None);
+        assert!(matches!(
+            clean_target.merge(staged_worker),
+            Err(Error::Invalid(_))
+        ));
         Ok(())
     }
 }

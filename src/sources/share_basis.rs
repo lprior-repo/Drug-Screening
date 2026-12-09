@@ -113,11 +113,18 @@ pub(super) fn apply(
             .get(security.issuer_id.as_str())
             .ok_or_else(|| Error::Integrity("share-basis issuer absent".into()))?;
         let basis = if entry.diluted_shares_basis_date == "latest_fiscal_period_end" {
-            if issuer
+            let has_annual_on_or_before = issuer
                 .annuals
                 .iter()
-                .all(|annual| annual.period_end > entry.price_basis_date)
-            {
+                .map(|annual| annual.period_end.as_str())
+                .chain(
+                    issuer
+                        .sec_annuals
+                        .iter()
+                        .map(|annual| annual.period_end.as_str()),
+                )
+                .any(|period_end| period_end <= entry.price_basis_date.as_str());
+            if !has_annual_on_or_before {
                 return Err(Error::Invalid(format!(
                     "{} has no annual period at or before the supplied price basis",
                     entry.ticker
@@ -126,14 +133,30 @@ pub(super) fn apply(
             ShareCountBasis::LatestFiscalPeriodEnd
         } else {
             let basis_date = entry.diluted_shares_basis_date.as_str();
+            let matches_annual = issuer
+                .annuals
+                .iter()
+                .map(|annual| annual.period_end.as_str())
+                .chain(
+                    issuer
+                        .sec_annuals
+                        .iter()
+                        .map(|annual| annual.period_end.as_str()),
+                )
+                .any(|period_end| period_end == basis_date);
+            let matches_current_balance = issuer
+                .sec_annuals
+                .iter()
+                .filter_map(|annual| annual.current_balance.as_ref())
+                .any(|balance| {
+                    balance.period_end == basis_date
+                        || balance.shares_as_of.as_deref() == Some(basis_date)
+                });
             if basis_date > entry.price_basis_date.as_str()
-                || !issuer
-                    .annuals
-                    .iter()
-                    .any(|annual| annual.period_end == basis_date)
+                || (!matches_annual && !matches_current_balance)
             {
                 return Err(Error::Invalid(format!(
-                    "{} diluted share basis date must match an issuer annual period no later than the close",
+                    "{} diluted share basis date must match an issuer annual or current-balance share basis date no later than the close",
                     entry.ticker
                 )));
             }

@@ -69,18 +69,54 @@ impl Publication {
             history,
             _lease: lease,
         };
-        publication.check_destination()?;
         publication.recover_interrupted_migration()?;
+        publication.check_destination()?;
+        publication.sweep_orphaned_generations()?;
         Ok(publication)
     }
 
     fn recover_interrupted_migration(&self) -> Result<()> {
-        if !self.destination.exists() && self.legacy.is_dir() {
+        let dest_meta = fs::symlink_metadata(&self.destination);
+        let dest_absent = matches!(&dest_meta, Err(err) if err.kind() == io::ErrorKind::NotFound);
+        let dest_broken_link = matches!(&dest_meta, Ok(meta) if meta.is_symlink())
+            && fs::canonicalize(&self.destination).is_err();
+        let legacy_is_dir = fs::symlink_metadata(&self.legacy).is_ok_and(|meta| meta.is_dir());
+        if (dest_absent || dest_broken_link) && legacy_is_dir {
             // The legacy directory was moved before an interrupted alias switch.
             // Restore the original path so existing readers keep seeing the old bundle.
             check_legacy_layout(&self.legacy)?;
+            if dest_broken_link {
+                fs::remove_file(&self.destination)?;
+            }
             fs::rename(&self.legacy, &self.destination)?;
             File::open(&self.parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn sweep_orphaned_generations(&self) -> Result<()> {
+        let active_target = fs::canonicalize(&self.destination).ok();
+        for entry in fs::read_dir(&self.history)? {
+            let entry = entry?;
+            let path = entry.path();
+            let is_gen = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("gen-"));
+            if !is_gen || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&path).ok();
+            if canonical.is_some() && canonical == active_target {
+                continue;
+            }
+            // Only remove incomplete generations (missing required bundle files).
+            let complete = [F4_FILE, REVIEW_FILE, REPORT_FILE]
+                .iter()
+                .all(|required| path.join(required).is_file());
+            if !complete {
+                drop(fs::remove_dir_all(&path));
+            }
         }
         Ok(())
     }
@@ -122,7 +158,13 @@ impl Publication {
             self.select(&generation)
         })();
         if result.is_err() {
-            drop(fs::remove_dir_all(&generation));
+            let still_live = fs::canonicalize(&self.destination)
+                .ok()
+                .zip(fs::canonicalize(&generation).ok())
+                .is_some_and(|(dest, gen_dir)| dest == gen_dir);
+            if !still_live {
+                drop(fs::remove_dir_all(&generation));
+            }
         }
         result
     }
@@ -150,7 +192,12 @@ impl Publication {
         let relative = generation.strip_prefix(&self.parent).map_err(|_| {
             Error::Integrity("report generation is outside its publication directory".into())
         })?;
-        let staging_alias = generation.join("selector");
+        let staging_alias = self
+            .history
+            .join(format!(".selector-{}", std::process::id()));
+        if fs::symlink_metadata(&staging_alias).is_ok() {
+            drop(fs::remove_file(&staging_alias));
+        }
         let parent = File::open(&self.parent)?;
         let old_alias = match fs::read_link(&self.destination) {
             Ok(old_target) => Some(old_target),
@@ -168,31 +215,81 @@ impl Publication {
         let migrate =
             fs::symlink_metadata(&self.destination).is_ok_and(|metadata| metadata.is_dir());
         if migrate {
-            if self.legacy.exists() {
+            if fs::symlink_metadata(&self.legacy).is_ok() {
+                drop(fs::remove_file(&staging_alias));
                 return Err(Error::Integrity(
                     "legacy Filter 4 directory already archived".into(),
                 ));
             }
-            fs::rename(&self.destination, &self.legacy)?;
-        }
-        if let Err(error) = fs::rename(&staging_alias, &self.destination) {
-            if migrate {
-                fs::rename(&self.legacy, &self.destination)?;
+            #[cfg(target_os = "linux")]
+            {
+                // Single-syscall atomic exchange: readers see either the legacy
+                // directory or the new generation symlink, never ENOENT (`BUG-04`).
+                if let Err(error) = rustix::fs::renameat_with(
+                    rustix::fs::CWD,
+                    &staging_alias,
+                    rustix::fs::CWD,
+                    &self.destination,
+                    rustix::fs::RenameFlags::EXCHANGE,
+                ) {
+                    drop(fs::remove_file(&staging_alias));
+                    return Err(io::Error::from(error).into());
+                }
+                if let Err(error) = fs::rename(&staging_alias, &self.legacy) {
+                    if rustix::fs::renameat_with(
+                        rustix::fs::CWD,
+                        &staging_alias,
+                        rustix::fs::CWD,
+                        &self.destination,
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    )
+                    .is_ok()
+                    {
+                        drop(fs::remove_file(&staging_alias));
+                    }
+                    return Err(error.into());
+                }
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Err(error) = fs::rename(&self.destination, &self.legacy) {
+                    drop(fs::remove_file(&staging_alias));
+                    return Err(error.into());
+                }
+                if let Err(error) = fs::rename(&staging_alias, &self.destination) {
+                    drop(fs::remove_file(&staging_alias));
+                    fs::rename(&self.legacy, &self.destination)?;
+                    return Err(error.into());
+                }
+            }
+        } else if let Err(error) = fs::rename(&staging_alias, &self.destination) {
+            drop(fs::remove_file(&staging_alias));
             return Err(error.into());
         }
         if let Err(error) = parent.sync_all() {
             let restore = if let Some(old_target) = old_alias {
                 directory_link(&old_target, &staging_alias)
                     .and_then(|()| fs::rename(&staging_alias, &self.destination))
+            } else if migrate {
+                #[cfg(target_os = "linux")]
+                {
+                    rustix::fs::renameat_with(
+                        rustix::fs::CWD,
+                        &self.legacy,
+                        rustix::fs::CWD,
+                        &self.destination,
+                        rustix::fs::RenameFlags::EXCHANGE,
+                    )
+                    .map_err(io::Error::from)
+                    .and_then(|()| fs::remove_file(&self.legacy))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    fs::remove_file(&self.destination)
+                        .and_then(|()| fs::rename(&self.legacy, &self.destination))
+                }
             } else {
-                fs::remove_file(&self.destination).and_then(|()| {
-                    if migrate {
-                        fs::rename(&self.legacy, &self.destination)
-                    } else {
-                        Ok(())
-                    }
-                })
+                fs::remove_file(&self.destination)
             };
             restore.and_then(|()| parent.sync_all()).map_err(|rollback| {
                 Error::Integrity(format!(
@@ -302,6 +399,43 @@ mod tests {
             b"original"
         );
         assert!(!recovered.visible().join(F4_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_cleans_up_generation_when_select_fails_and_lock_sweeps_orphans() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("week");
+        fs::create_dir(&destination)?;
+        fs::write(destination.join(REPORT_FILE), b"original")?;
+        let publication = Publication::lock(&destination)?;
+        // Pre-create legacy directory so select() fails during legacy migration.
+        fs::create_dir(&publication.legacy)?;
+        let bundle: [(&str, &[u8]); 3] = [
+            (F4_FILE, b"facts"),
+            (REVIEW_FILE, b"questions"),
+            (REPORT_FILE, b"report"),
+        ];
+        assert!(matches!(
+            publication.publish(&bundle),
+            Err(Error::Integrity(_))
+        ));
+        let remaining_gens = fs::read_dir(&publication.history)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("gen-"))
+            })
+            .count();
+        assert_eq!(remaining_gens, 0);
+        // Simulate an orphaned incomplete gen-* left by a crashed process.
+        fs::remove_dir(&publication.legacy)?;
+        let orphan = publication.create_generation()?;
+        fs::write(orphan.join(F4_FILE), b"partial")?;
+        drop(publication);
+        let _reopened = Publication::lock(&destination)?;
+        assert!(!orphan.exists());
         Ok(())
     }
 }

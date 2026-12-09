@@ -147,10 +147,11 @@ pub(super) fn ratio_is_consistent(
 
 pub(super) fn matching_symbol(requested: &str, returned: &str) -> bool {
     let normalized = |value: &str| {
-        value
+        let trimmed = value.trim().to_ascii_uppercase();
+        trimmed
             .strip_suffix(".US")
-            .unwrap_or(value)
-            .replace(['/', ' '], ".")
+            .unwrap_or(&trimmed)
+            .replace(['/', '-', ' '], ".")
     };
     normalized(requested) == normalized(returned)
 }

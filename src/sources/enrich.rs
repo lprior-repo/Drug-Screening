@@ -504,9 +504,6 @@ fn sec_sources(
     };
     let mut documents = match collector.fetch(provider, &request)? {
         Some(index) => {
-            if issuer.industry.is_none() {
-                issuer.industry = sec::sic_industry(collector.payload(index)?);
-            }
             let parsed = sec::index(
                 collector.payload(index)?,
                 cik,
@@ -514,7 +511,12 @@ fn sec_sources(
                 &history_start,
             );
             match parsed {
-                Ok(documents) => Some(documents),
+                Ok(documents) => {
+                    if issuer.industry.is_none() {
+                        issuer.industry = sec::sic_industry(collector.payload(index)?);
+                    }
+                    Some(documents)
+                }
                 Err(error) => {
                     collector.parse_gap(&request, &error)?;
                     None

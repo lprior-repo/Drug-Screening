@@ -61,7 +61,9 @@ pub(super) fn collect<T: Send, R: Send>(
             (Vec::new(), None),
             |(mut completed, failure), (index, evidence, result)| match result {
                 Ok(value) => {
-                    completed.push((index, evidence, value));
+                    if failure.is_none() {
+                        completed.push((index, evidence, value));
+                    }
                     (completed, failure)
                 }
                 Err(error) => {
@@ -118,4 +120,79 @@ pub(super) fn join<T>(handle: std::io::Result<thread::ScopedJoinHandle<'_, T>>) 
     handle?
         .join()
         .map_err(|_| Error::Integrity("source worker panicked".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Dataset, Gap};
+    use crate::policy::Policy;
+
+    #[test]
+    fn collect_rejects_zero_workers_and_merges_only_when_all_succeed() -> Result<()> {
+        let policy: Policy = toml::from_str(include_str!("../../policy.toml"))?;
+        let mut provider = Provider::live_free(&policy);
+        let mut collector = Collector::new(1, None);
+        assert!(matches!(
+            collect(
+                &mut provider,
+                &mut collector,
+                0,
+                1,
+                [1_usize].into_iter(),
+                |j, _, _| Ok(j)
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // Deterministic job-order merge even when job 0 sleeps longer than job 2.
+        let out = collect(
+            &mut provider,
+            &mut collector,
+            2,
+            1,
+            0_usize..3,
+            |job, _, evidence| {
+                if job == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                evidence.gaps.push(Gap {
+                    subject: None,
+                    dataset: Dataset::Prices,
+                    code: "job".into(),
+                    detail: format!("job-{job}"),
+                });
+                Ok(job)
+            },
+        )?;
+        assert_eq!(out, vec![0, 1, 2]);
+        let details: Vec<_> = collector.gaps.iter().map(|g| g.detail.as_str()).collect();
+        assert_eq!(details, vec!["job-0", "job-1", "job-2"]);
+
+        // Failing worker must leave caller collector completely clean.
+        let mut clean = Collector::new(1, None);
+        let failed = collect(
+            &mut provider,
+            &mut clean,
+            2,
+            1,
+            0_usize..3,
+            |job, _, evidence| {
+                evidence.gaps.push(Gap {
+                    subject: None,
+                    dataset: Dataset::Prices,
+                    code: "job".into(),
+                    detail: format!("job-{job}"),
+                });
+                if job == 2 {
+                    return Err(Error::Source("boom".into()));
+                }
+                Ok(job)
+            },
+        );
+        assert!(failed.is_err());
+        assert!(clean.gaps.is_empty());
+        assert!(clean.attempts.is_empty());
+        Ok(())
+    }
 }

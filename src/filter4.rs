@@ -1429,11 +1429,17 @@ fn normalized_listing_shares(
     let (shares, basis) = current_shares(latest, work.issuer, snapshot, quote)?;
     let fixture = snapshot.mode == SnapshotMode::Fixture;
     let annual_conflict = annual_share_scale_conflicts(latest)
-        || latest
-            .shares
-            .zip(split_factor(work.security, &latest.share_basis_date, basis))
-            .and_then(|(annual, split)| mul(annual, split))
-            .is_some_and(|annual| scale_conflicts(annual, shares, 100))
+        || latest.shares.is_some_and(|annual| {
+            if latest.share_basis_date.as_str() <= basis {
+                split_factor(work.security, &latest.share_basis_date, basis)
+                    .and_then(|split| mul(annual, split))
+                    .is_some_and(|adjusted| scale_conflicts(adjusted, shares, 100))
+            } else {
+                split_factor(work.security, basis, &latest.share_basis_date)
+                    .and_then(|split| mul(shares, split))
+                    .is_some_and(|adjusted| scale_conflicts(annual, adjusted, 100))
+            }
+        })
         || work
             .years
             .iter()
@@ -1710,10 +1716,18 @@ fn measure<'a>(
         work.result.reasons.push(reason);
     }
     let cpi = policy.data.cpi_series.as_str();
-    let earnings: Vec<_> = (1..=work.years.len())
+    let earnings_len = (1..=work.years.len())
+        .take_while(|&count| latest_consecutive(&work.years, count).is_some())
+        .last()
+        .unwrap_or(0);
+    let earnings_window = (earnings_len > 0)
+        .then(|| latest_consecutive(&work.years, earnings_len))
+        .flatten();
+    let continuing_earnings = earnings_window.is_some_and(use_continuing);
+    let earnings: Vec<_> = (1..=earnings_len)
         .map_while(|count| {
             let year = latest_consecutive(&work.years, count)?.first()?;
-            let income = if continuing_fcf {
+            let income = if continuing_earnings {
                 year.continuing_net_income
             } else {
                 year.common_net_income.or(year.net_income)
@@ -1726,9 +1740,10 @@ fn measure<'a>(
     } else {
         None
     };
+    let continuing_latest = use_continuing(std::slice::from_ref(&latest));
     work.real_net_income_avg = real_earnings_avg;
     work.real_net_income_years = earnings.len();
-    work.latest_net_income = if continuing_fcf {
+    work.latest_net_income = if continuing_latest {
         latest.continuing_net_income
     } else {
         latest.common_net_income.or(latest.net_income)
@@ -1755,7 +1770,7 @@ fn measure<'a>(
         };
         work.result.caveats.push(detail.into());
     }
-    let cash_flow_yield = latest.scoped_operating_cash_flow(continuing_fcf);
+    let cash_flow_yield = latest.scoped_operating_cash_flow(continuing_latest);
     let ebitda = latest
         .operating_income
         .zip(latest.depreciation)

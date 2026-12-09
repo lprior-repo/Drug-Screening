@@ -812,7 +812,7 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
         members,
     };
     let roster_id = archive.begin_roster(&definition)?;
-    let mut stored = archive.roster(&roster_id)?;
+    let stored = archive.roster(&roster_id)?;
     let mut receipt_by_symbol =
         BTreeMap::<String, (RosterRowState, Option<String>, Option<String>)>::new();
     for row in &stored.rows {
@@ -825,7 +825,6 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
             );
         }
     }
-    let mut attempted_symbols = receipt_by_symbol.keys().cloned().collect::<BTreeSet<_>>();
     for (ordinal, parsed) in parsed_rows.iter().enumerate() {
         let row_state = stored
             .rows
@@ -867,17 +866,6 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                 *state,
                 existing.as_deref(),
                 reason.as_deref(),
-                captured_at,
-            )?;
-            continue;
-        }
-        if !attempted_symbols.insert(parsed.member.symbol.clone()) {
-            archive.record_roster_row(
-                &roster_id,
-                ordinal,
-                RosterRowState::Blocked,
-                None,
-                Some("duplicate ticker already attempted; provider requests were not repeated"),
                 captured_at,
             )?;
             continue;
@@ -935,7 +923,6 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                 );
             }
         }
-        stored = archive.roster(&roster_id)?;
     }
     let status = archive.finalize_roster(&roster_id)?;
     let report = archive.verify_roster(&roster_id)?;
@@ -1269,7 +1256,15 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             .map_or(&[][..], Vec::as_slice);
         let candidates: Vec<_> = issuer_payloads
             .iter()
-            .filter(|payload| payload.dataset == Dataset::SecCompanyFacts)
+            .filter(|payload| {
+                payload.dataset == Dataset::SecCompanyFacts
+                    && successful.contains(&(
+                        issuer.id.as_str(),
+                        &payload.dataset,
+                        payload.source.as_str(),
+                        payload.hash.as_str(),
+                    ))
+            })
             .collect();
         if candidates.len() != 1 {
             mapping_gaps.push(Gap {
@@ -1704,6 +1699,13 @@ fn run_filter4(
     let store = Store::open_read_only(root)?;
     let snapshot = store.verify(snapshot_id)?;
     let policy_hash = model::sha256(&policy_bytes);
+    if let Some(explicit_previous) = evidence.previous
+        && !comparable_filter4(explicit_previous, &snapshot.as_of, &policy_hash)
+    {
+        return Err(Error::Invalid(
+            "--previous Filter 4 report is not comparable to this snapshot (date or policy mismatch)".into(),
+        ));
+    }
     let automatic = previous_week(&root.join("weekly"), &snapshot.as_of, &policy_hash)?;
     let previous = automatic
         .as_ref()

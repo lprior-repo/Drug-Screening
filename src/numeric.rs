@@ -1584,12 +1584,18 @@ fn split_adjusted_dilution(
     {
         return Ok(None);
     }
-    let Some(start_shares) =
-        adjusted_shares(start, security, as_of, require_complete_split_history)?
+    let Some(start_shares) = adjusted_shares_with_basis(
+        start,
+        security,
+        as_of,
+        require_complete_split_history,
+        false,
+    )?
     else {
         return Ok(None);
     };
-    let Some(end_shares) = adjusted_shares(end, security, as_of, require_complete_split_history)?
+    let Some(end_shares) =
+        adjusted_shares_with_basis(end, security, as_of, require_complete_split_history, true)?
     else {
         return Ok(None);
     };
@@ -2020,6 +2026,22 @@ fn adjusted_shares(
     as_of: &str,
     require_complete_split_history: bool,
 ) -> Result<Option<Decimal>> {
+    adjusted_shares_with_basis(
+        record,
+        security,
+        as_of,
+        require_complete_split_history,
+        true,
+    )
+}
+
+fn adjusted_shares_with_basis(
+    record: &crate::model::AnnualRecord,
+    security: &Security,
+    as_of: &str,
+    require_complete_split_history: bool,
+    apply_share_basis_date: bool,
+) -> Result<Option<Decimal>> {
     if require_complete_split_history
         && !security
             .split_history_coverage
@@ -2037,7 +2059,10 @@ fn adjusted_shares(
         Some(metadata) => {
             let basis = match &metadata.share_count_basis {
                 crate::model::ShareCountBasis::LatestFiscalPeriodEnd => record.period_end.as_str(),
-                crate::model::ShareCountBasis::Date(date) => date.as_str(),
+                crate::model::ShareCountBasis::Date(date) if apply_share_basis_date => {
+                    date.as_str()
+                }
+                crate::model::ShareCountBasis::Date(_) => record.period_end.as_str(),
             };
             (
                 basis,
@@ -2096,6 +2121,7 @@ fn equivalent_class_basis(issuer: &Issuer, snapshot: &Snapshot) -> bool {
     let Some(first) = members
         .next()
         .and_then(|security| security.share_basis_override.as_ref())
+        .filter(|metadata| metadata.class_claim_multiplier > Decimal::ZERO)
     else {
         return false;
     };
@@ -2428,14 +2454,15 @@ fn anchors(
         }
         _ => no(),
     };
-    let ncav = match (latest, shares) {
-        (Some(year), Some(shares))
-            if issuer
-                .sector
-                .as_deref()
-                .is_none_or(|sector| !sector.to_lowercase().contains("financial")) =>
-        {
-            match (
+    let is_financial = issuer
+        .sector
+        .as_deref()
+        .is_some_and(|sector| sector.to_lowercase().contains("financial"));
+    let ncav = if is_financial {
+        NumericValue::NotApplicable("financial companies".into())
+    } else {
+        match (latest, shares) {
+            (Some(year), Some(shares)) => match (
                 field(year, "totalCurrentAssets"),
                 field(year, "totalLiabilities"),
             ) {
@@ -2447,9 +2474,9 @@ fn anchors(
                 _ => {
                     NumericValue::Missing("current assets or total liabilities unavailable".into())
                 }
-            }
+            },
+            _ => NumericValue::Missing("latest annual statement or share count unavailable".into()),
         }
-        _ => NumericValue::NotApplicable("financial companies".into()),
     };
     Ok(Anchors {
         cycle_average_pe,
@@ -2548,9 +2575,17 @@ fn latest_yield(snapshot: &Snapshot) -> Option<Decimal> {
         .observations
         .iter()
         .rev()
-        .find(|observation| observation.date <= snapshot.as_of)
-        .and_then(|observation| observation.value.amount())
-        .and_then(|value| value.checked_div(Decimal::from(100)))
+        .find_map(|observation| {
+            if observation.date > snapshot.as_of {
+                return None;
+            }
+            match &observation.value {
+                Observation::Value { amount, provenance } if provenance.unit == "percent" => {
+                    amount.checked_div(Decimal::from(100))
+                }
+                _ => None,
+            }
+        })
 }
 
 fn coverage(
@@ -2661,4 +2696,132 @@ fn div(a: Decimal, b: Decimal, label: &str) -> Result<Decimal> {
     a.checked_div(b)
         .filter(|_| b != Decimal::ZERO)
         .ok_or_else(|| Error::Invalid(format!("undefined or overflowing decimal: {label}")))
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::model::{
+        DatedObservation, MacroSeries, Provenance, ShareBasisMetadata, ShareCountBasis,
+        SnapshotMode, Universe,
+    };
+
+    fn prov(unit: &str) -> Provenance {
+        Provenance {
+            payload_hash: "0".repeat(64),
+            source: "test".into(),
+            location: "/0".into(),
+            fiscal_period: None,
+            unit: unit.into(),
+            retrieved_at: "2026-12-04T00:00:00Z".into(),
+            transformations: Vec::new(),
+        }
+    }
+
+    fn empty_universe() -> Universe {
+        Universe {
+            source: "test".into(),
+            membership_complete: true,
+            cross_check: "none".into(),
+            etf_only: Vec::new(),
+            feed_only: Vec::new(),
+            sponsor_position_count: None,
+            non_equity_positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn latest_yield_skips_trailing_missing_observation() {
+        let snapshot = Snapshot {
+            schema_version: crate::model::SCHEMA_VERSION,
+            producer_version: crate::ENGINE_VERSION.into(),
+            as_of: "2026-12-04".into(),
+            captured_at: "2026-12-04T00:00:00Z".into(),
+            mode: SnapshotMode::Live,
+            policy_hash: "0".repeat(64),
+            derived_from_snapshot: None,
+            universe: empty_universe(),
+            issuers: Vec::new(),
+            securities: Vec::new(),
+            macro_series: vec![MacroSeries {
+                series_id: "BAMLC0A0CMEY".into(),
+                observations: vec![
+                    DatedObservation {
+                        date: "2026-12-02".into(),
+                        value: Observation::Value {
+                            amount: Decimal::new(525, 2),
+                            provenance: prov("percent"),
+                        },
+                    },
+                    DatedObservation {
+                        date: "2026-12-03".into(),
+                        value: Observation::Missing {
+                            reason: "holiday".into(),
+                        },
+                    },
+                ],
+            }],
+            payloads: Vec::new(),
+            attempts: Vec::new(),
+            gaps: Vec::new(),
+            financial_basis: None,
+        };
+        assert_eq!(latest_yield(&snapshot), Some(Decimal::new(525, 4)));
+    }
+
+    #[test]
+    fn equivalent_class_basis_rejects_non_positive_first_multiplier() {
+        let issuer = Issuer {
+            id: "cik:1".into(),
+            cik: Some("0000000001".into()),
+            cik_provenance: None,
+            name: "Dual Co".into(),
+            sector: None,
+            industry: None,
+            annuals: Vec::new(),
+            sec_annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        };
+        let make_sec = |ticker: &str, mult: Decimal| Security {
+            ticker: ticker.into(),
+            issuer_id: "cik:1".into(),
+            exchange: None,
+            price: Observation::Missing { reason: "x".into() },
+            price_date: Some("2026-12-04".into()),
+            splits: Vec::new(),
+            split_history_coverage: None,
+            price_history: None,
+            share_basis: None,
+            share_basis_override: Some(ShareBasisMetadata {
+                reason: "test".into(),
+                price_basis_date: "2026-12-04".into(),
+                share_count_basis: ShareCountBasis::LatestFiscalPeriodEnd,
+                class_claim_multiplier: mult,
+                economic_equivalence_group: Some("g1".into()),
+                source_hash: "0".repeat(64),
+            }),
+        };
+        let snapshot = Snapshot {
+            schema_version: crate::model::SCHEMA_VERSION,
+            producer_version: crate::ENGINE_VERSION.into(),
+            as_of: "2026-12-04".into(),
+            captured_at: "2026-12-04T00:00:00Z".into(),
+            mode: SnapshotMode::Live,
+            policy_hash: "0".repeat(64),
+            derived_from_snapshot: None,
+            universe: empty_universe(),
+            issuers: vec![issuer.clone()],
+            securities: vec![
+                make_sec("DUAL.A", Decimal::ZERO),
+                make_sec("DUAL.B", Decimal::ONE),
+            ],
+            macro_series: Vec::new(),
+            payloads: Vec::new(),
+            attempts: Vec::new(),
+            gaps: Vec::new(),
+            financial_basis: None,
+        };
+        assert!(!equivalent_class_basis(&issuer, &snapshot));
+    }
 }

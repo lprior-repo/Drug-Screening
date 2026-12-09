@@ -224,11 +224,12 @@ fn merge_issuance(
             "same-period equity proceeds tags agree exactly; amount counted once",
         )));
     }
-    let left_row = scope.cash_statement_row(left, COMMON_ISSUANCE_LABELS, Statement::Financing);
-    let right_row = scope.cash_statement_row(right, COMMON_ISSUANCE_LABELS, Statement::Financing);
-    if let Some(((left_hash, left_fact), (right_hash, right_fact))) = left_row.zip(right_row)
+    let left_rows = scope.cash_statement_rows(left, COMMON_ISSUANCE_LABELS, Statement::Financing);
+    let right_rows = scope.cash_statement_rows(right, COMMON_ISSUANCE_LABELS, Statement::Financing);
+    if let Some(((left_hash, left_offsets), (right_hash, right_offsets))) =
+        left_rows.zip(right_rows)
         && left_hash == right_hash
-        && left_fact.row_offset != right_fact.row_offset
+        && left_offsets.is_disjoint(&right_offsets)
     {
         return combine(Ok(left.clone()), Ok(right.clone()), false,
             "separate nonoverlapping common-equity proceeds on the same primary financing statement").map(Some);

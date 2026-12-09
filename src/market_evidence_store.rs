@@ -362,6 +362,7 @@ pub struct MarketEvidenceStore {
     root: PathBuf,
     connection: Connection,
     active_reservations: BTreeMap<MarketProvider, String>,
+    read_only: bool,
 }
 
 impl MarketEvidenceStore {
@@ -474,6 +475,12 @@ impl MarketEvidenceStore {
                reservation_until TEXT,
                reservation_token TEXT,
                next_allowed_at TEXT
+             );
+             CREATE TABLE IF NOT EXISTS request_waiters(
+               provider TEXT NOT NULL,
+               ticket INTEGER NOT NULL,
+               expires_at TEXT NOT NULL,
+               PRIMARY KEY(provider, ticket)
              );",
         )?;
         secure_file(&root.join("index.sqlite3"))?;
@@ -481,6 +488,7 @@ impl MarketEvidenceStore {
             root,
             connection,
             active_reservations: BTreeMap::new(),
+            read_only: false,
         })
     }
 
@@ -517,11 +525,22 @@ impl MarketEvidenceStore {
             root,
             connection,
             active_reservations: BTreeMap::new(),
+            read_only: true,
         })
+    }
+
+    fn require_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Invalid(
+                "market evidence archive is read-only".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Atomically stores immutable raw objects and a deterministic receipt manifest.
     pub fn archive_capture(&mut self, capture: &MarketCapture) -> Result<String> {
+        self.require_writable()?;
         let manifest = make_manifest(capture)?;
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let id = sha256(&manifest_bytes);
@@ -601,6 +620,7 @@ impl MarketEvidenceStore {
     /// Begins a resumable roster journal. Source bytes and ordered rows are immutable;
     /// member state is advanced only through `record_roster_row`.
     pub fn begin_roster(&mut self, definition: &RosterDefinition) -> Result<String> {
+        self.require_writable()?;
         validate_date(&definition.from_date)?;
         validate_date(&definition.as_of)?;
         if definition.from_date > definition.as_of {
@@ -649,11 +669,6 @@ impl MarketEvidenceStore {
         };
         let bytes = serde_json::to_vec(&manifest)?;
         let id = sha256(&bytes);
-        write_object(
-            &self.root.join("payloads"),
-            &manifest.source.hash,
-            &definition.source.bytes,
-        )?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -672,6 +687,11 @@ impl MarketEvidenceStore {
             self.verify_roster(&id)?;
             return Ok(id);
         }
+        write_object(
+            &self.root.join("payloads"),
+            &manifest.source.hash,
+            &definition.source.bytes,
+        )?;
         let count = i64::try_from(manifest.members.len())
             .map_err(|_| Error::Limit("roster rows".into()))?;
         transaction.execute(
@@ -824,6 +844,7 @@ impl MarketEvidenceStore {
         reason: Option<&str>,
         updated_at: &str,
     ) -> Result<()> {
+        self.require_writable()?;
         parse_utc(updated_at)?;
         if state == RosterRowState::Pending {
             return Err(Error::Invalid(
@@ -1570,6 +1591,7 @@ impl MarketEvidenceStore {
 
     /// Clears a timed or indefinite provider hold after operator review.
     pub fn clear_cooldown(&mut self, provider: MarketProvider) -> Result<()> {
+        self.require_writable()?;
         self.connection.execute(
             "UPDATE request_control SET cooldown_until=NULL,cooldown_indefinite=0,reservation_until=NULL,reservation_token=NULL WHERE provider=?1",
             [provider.id()],
@@ -1580,6 +1602,7 @@ impl MarketEvidenceStore {
 
     /// Releases the cross-process reservation immediately after the network attempt.
     pub fn finish_request(&mut self, provider: MarketProvider) -> Result<()> {
+        self.require_writable()?;
         if let Some(token) = self.active_reservations.remove(&provider) {
             self.connection.execute(
                 "UPDATE request_control SET reservation_until=NULL,reservation_token=NULL WHERE provider=?1 AND reservation_token=?2",
@@ -1588,21 +1611,43 @@ impl MarketEvidenceStore {
         }
         Ok(())
     }
+
+    fn delete_waiter_ticket(&self, provider: MarketProvider, ticket: Option<i64>) {
+        if let Some(ticket) = ticket {
+            drop(self.connection.execute(
+                "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
+                params![provider.id(), ticket],
+            ));
+        }
+    }
 }
+
+const MAX_RESERVE_ATTEMPTS: usize = 64;
+const MAX_WAITERS_PER_PROVIDER: i64 = 1024;
+const MAX_SPACING_WAIT_SECONDS: i64 = 30;
 
 impl DurableRequestControl for MarketEvidenceStore {
     fn reserve_request(&mut self, provider: MarketProvider, now_utc: &str) -> Result<bool> {
+        self.require_writable()?;
         let start = parse_utc(now_utc)?;
         let started = std::time::Instant::now();
-        loop {
+        let mut my_ticket: Option<i64> = None;
+        for _attempt in 0..MAX_RESERVE_ATTEMPTS {
             let elapsed = Duration::try_from(started.elapsed())
                 .map_err(|_| Error::Invalid("request spacing elapsed time overflow".into()))?;
             let now = start
                 .checked_add(elapsed)
                 .ok_or_else(|| Error::Invalid("request timestamp overflow".into()))?;
+            let now_text = now
+                .format(&Rfc3339)
+                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
             let transaction = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM request_waiters WHERE provider=?1 AND expires_at<=?2",
+                params![provider.id(), now_text],
+            )?;
             let state: Option<RequestState> = transaction.query_row(
                 "SELECT cooldown_until,cooldown_indefinite,reservation_until,next_allowed_at FROM request_control WHERE provider=?1",
                 [provider.id()],
@@ -1621,29 +1666,99 @@ impl DurableRequestControl for MarketEvidenceStore {
                     .transpose()?
                     .is_some_and(|deadline| deadline > now);
                 if cooldown_active || reservation_active {
+                    if let Some(ticket) = my_ticket.take() {
+                        transaction.execute(
+                            "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
+                            params![provider.id(), ticket],
+                        )?;
+                    }
                     transaction.commit()?;
                     return Ok(false);
                 }
-                if let Some(next_allowed) = next_allowed.as_deref().map(parse_utc).transpose()?
-                    && next_allowed > now
-                {
-                    let delay_nanos = next_allowed
-                        .unix_timestamp_nanos()
-                        .checked_sub(now.unix_timestamp_nanos())
-                        .filter(|nanos| *nanos > 0)
-                        .ok_or_else(|| {
-                            Error::Invalid("provider spacing delay is invalid".into())
-                        })?;
-                    let delay =
-                        std::time::Duration::from_nanos(u64::try_from(delay_nanos).map_err(
-                            |_| Error::Invalid("provider spacing delay is too large".into()),
-                        )?);
+                let ticket = if let Some(existing) = my_ticket {
+                    existing
+                } else {
+                    let waiter_count: i64 = transaction.query_row(
+                        "SELECT COUNT(*) FROM request_waiters WHERE provider=?1",
+                        [provider.id()],
+                        |row| row.get(0),
+                    )?;
+                    if waiter_count >= MAX_WAITERS_PER_PROVIDER {
+                        transaction.commit()?;
+                        return Ok(false);
+                    }
+                    let next_ticket: i64 = transaction.query_row(
+                        "SELECT COALESCE(MAX(ticket), 0) + 1 FROM request_waiters WHERE provider=?1",
+                        [provider.id()],
+                        |row| row.get(0),
+                    )?;
+                    let waiter_expiry = now
+                        .checked_add(provider_spacing(provider))
+                        .and_then(|t| t.checked_add(Duration::seconds(5)))
+                        .ok_or_else(|| Error::Invalid("waiter expiry overflow".into()))?
+                        .format(&Rfc3339)
+                        .map_err(|e| Error::Invalid(format!("waiter expiry timestamp: {e}")))?;
+                    transaction.execute(
+                        "INSERT INTO request_waiters(provider,ticket,expires_at) VALUES(?1,?2,?3)",
+                        params![provider.id(), next_ticket, waiter_expiry],
+                    )?;
+                    my_ticket = Some(next_ticket);
+                    next_ticket
+                };
+                let head_ticket: Option<i64> = transaction.query_row(
+                    "SELECT MIN(ticket) FROM request_waiters WHERE provider=?1",
+                    [provider.id()],
+                    |row| row.get(0),
+                )?;
+                let spacing_pending = next_allowed
+                    .as_deref()
+                    .map(parse_utc)
+                    .transpose()?
+                    .filter(|next| *next > now);
+                if head_ticket != Some(ticket) || spacing_pending.is_some() {
+                    let delay = if let Some(next_allowed) = spacing_pending {
+                        let delay_nanos = next_allowed
+                            .unix_timestamp_nanos()
+                            .checked_sub(now.unix_timestamp_nanos())
+                            .filter(|nanos| *nanos > 0)
+                            .ok_or_else(|| {
+                                Error::Invalid("provider spacing delay is invalid".into())
+                            })?;
+                        let delay_secs = delay_nanos / 1_000_000_000;
+                        if delay_secs > i128::from(MAX_SPACING_WAIT_SECONDS) {
+                            if let Some(t) = my_ticket.take() {
+                                transaction.execute(
+                                    "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
+                                    params![provider.id(), t],
+                                )?;
+                            }
+                            transaction.commit()?;
+                            return Ok(false);
+                        }
+                        let full =
+                            std::time::Duration::from_nanos(u64::try_from(delay_nanos).map_err(
+                                |_| Error::Invalid("provider spacing delay is too large".into()),
+                            )?);
+                        if head_ticket == Some(ticket) {
+                            full
+                        } else {
+                            full.min(std::time::Duration::from_millis(250))
+                        }
+                    } else {
+                        std::time::Duration::from_millis(50)
+                    };
                     transaction.commit()?;
                     std::thread::sleep(delay);
                     continue;
                 }
             }
 
+            if let Some(ticket) = my_ticket.take() {
+                transaction.execute(
+                    "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
+                    params![provider.id(), ticket],
+                )?;
+            }
             let deadline = now
                 .checked_add(Duration::seconds(RESERVATION_SECONDS))
                 .ok_or_else(|| Error::Invalid("reservation deadline overflow".into()))?
@@ -1655,9 +1770,6 @@ impl DurableRequestControl for MarketEvidenceStore {
                 .format(&Rfc3339)
                 .map_err(|e| Error::Invalid(format!("provider spacing deadline: {e}")))?;
             let nonce = RESERVATION_NONCE.fetch_add(1, Ordering::Relaxed);
-            let now_text = now
-                .format(&Rfc3339)
-                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
             let token = sha256(
                 format!(
                     "{}|{}|{}|{}",
@@ -1673,6 +1785,60 @@ impl DurableRequestControl for MarketEvidenceStore {
             self.active_reservations.insert(provider, token);
             return Ok(true);
         }
+        self.delete_waiter_ticket(provider, my_ticket);
+        Ok(false)
+    }
+
+    fn confirm_request(&mut self, provider: MarketProvider, now_utc: &str) -> Result<bool> {
+        self.require_writable()?;
+        let now = parse_utc(now_utc)?;
+        let Some(token) = self.active_reservations.get(&provider).cloned() else {
+            return Ok(false);
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<RequestState> = transaction
+            .query_row(
+                "SELECT cooldown_until,cooldown_indefinite,reservation_until,reservation_token FROM request_control WHERE provider=?1",
+                [provider.id()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let valid = if let Some((cooldown, indefinite, reservation_until, reservation_token)) =
+            state
+        {
+            let cooldown_active = indefinite != 0
+                || cooldown
+                    .as_deref()
+                    .map(parse_utc)
+                    .transpose()?
+                    .is_some_and(|deadline| deadline > now);
+            let owns_token = reservation_token.as_deref() == Some(token.as_str());
+            let still_fresh = reservation_until
+                .as_deref()
+                .map(parse_utc)
+                .transpose()?
+                .is_some_and(|deadline| deadline > now);
+            if !cooldown_active && owns_token && still_fresh {
+                true
+            } else {
+                if owns_token {
+                    transaction.execute(
+                        "UPDATE request_control SET reservation_until=NULL,reservation_token=NULL WHERE provider=?1 AND reservation_token=?2",
+                        params![provider.id(), token],
+                    )?;
+                }
+                false
+            }
+        } else {
+            false
+        };
+        transaction.commit()?;
+        if !valid {
+            self.active_reservations.remove(&provider);
+        }
+        Ok(valid)
     }
 
     fn register_cooldown(
@@ -1680,6 +1846,7 @@ impl DurableRequestControl for MarketEvidenceStore {
         provider: MarketProvider,
         until_utc: Option<&str>,
     ) -> Result<()> {
+        self.require_writable()?;
         let new_until = until_utc.map(parse_utc).transpose()?;
         let transaction = self
             .connection
@@ -1909,10 +2076,10 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
                     || row.currency.as_deref() != Some("USD")
                     || row.currency_basis == CurrencyBasis::Unknown
                     || row.close.is_none()
-                    || row
-                        .response_symbol
-                        .as_deref()
-                        .is_some_and(|symbol| !symbol.eq_ignore_ascii_case(&row.request_symbol)))
+                    || row.response_symbol.as_deref().is_some_and(|symbol| {
+                        canonical_class_symbol(symbol)
+                            != canonical_class_symbol(&row.request_symbol)
+                    }))
             {
                 return Err(Error::Invalid(
                     "raw USD close marked usable without raw USD basis".into(),
@@ -1947,6 +2114,17 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
         captured_at: capture.captured_at.clone(),
         providers: manifests,
     })
+}
+
+fn canonical_class_symbol(symbol: &str) -> String {
+    symbol
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '/' | '-' | ' ' => '.',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect()
 }
 
 fn validate_row_payload(hash: &str, hashes: &BTreeSet<&str>) -> Result<()> {
@@ -1989,8 +2167,8 @@ fn write_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::Invalid("payload object path has no parent".into()))?;
     secure_dir(parent)?;
-    if path.exists() {
-        let old = fs::read(&path)?;
+    if fs::symlink_metadata(&path).is_ok() {
+        let old = read_regular_object(&path, MAX_PAYLOAD_BYTES)?;
         if old != bytes {
             return Err(Error::Integrity(format!(
                 "content-addressed object collision: {hash}"
@@ -2000,16 +2178,16 @@ fn write_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
     }
     let nonce = RESERVATION_NONCE.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".{hash}.{}.{}.tmp", std::process::id(), nonce));
-    write_private_file(&temp, bytes)?;
-    match fs::rename(&temp, &path) {
+    if let Err(error) = write_private_file(&temp, bytes) {
+        drop(fs::remove_file(&temp));
+        return Err(error);
+    }
+    let link_result = fs::hard_link(&temp, &path);
+    drop(fs::remove_file(&temp));
+    match link_result {
         Ok(()) => sync_dir(parent),
-        Err(_error) if path.exists() => {
-            match fs::remove_file(&temp) {
-                Ok(()) => (),
-                Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(remove_error) => return Err(Error::Io(remove_error)),
-            }
-            let old = fs::read(&path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let old = read_regular_object(&path, MAX_PAYLOAD_BYTES)?;
             if old == bytes {
                 Ok(())
             } else {
@@ -2020,6 +2198,36 @@ fn write_object(root: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
         }
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+fn read_regular_object(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::Integrity(format!(
+            "market evidence object is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > limit {
+        return Err(Error::Limit(format!(
+            "market evidence object exceeds size bound: {}",
+            path.display()
+        )));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let max_read = limit
+        .checked_add(1)
+        .ok_or_else(|| Error::Limit("object size bound overflow".into()))?;
+    file.take(max_read).read_to_end(&mut bytes)?;
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= limit) {
+        return Err(Error::Limit(format!(
+            "market evidence object exceeds size bound: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2794,6 +3002,104 @@ mod tests {
         second.finish_request(MarketProvider::Fmp)?;
         assert!(second.reserve_request(MarketProvider::Eodhd, "2026-12-07T12:00:00Z")?);
         second.finish_request(MarketProvider::Eodhd)?;
+        Ok(())
+    }
+
+    #[test]
+    fn clear_cooldown_clears_active_sqlite_reservation() -> Result<()> {
+        let temp = tempdir()?;
+        let mut store_a = MarketEvidenceStore::open(temp.path())?;
+        let mut store_b = MarketEvidenceStore::open(temp.path())?;
+        assert!(store_a.reserve_request(MarketProvider::Fmp, "2026-12-07T12:00:00Z")?);
+        assert!(!store_b.reserve_request(MarketProvider::Fmp, "2026-12-07T12:00:05Z")?);
+        store_a.clear_cooldown(MarketProvider::Fmp)?;
+        assert!(store_b.reserve_request(MarketProvider::Fmp, "2026-12-07T12:00:06Z")?);
+        store_b.finish_request(MarketProvider::Fmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn confirm_request_fences_expired_and_superseded_reservations() -> Result<()> {
+        let temp = tempdir()?;
+        let mut store_a = MarketEvidenceStore::open(temp.path())?;
+        let mut store_b = MarketEvidenceStore::open(temp.path())?;
+        assert!(store_a.reserve_request(MarketProvider::Fmp, "2026-12-07T12:00:00Z")?);
+        assert!(store_a.confirm_request(MarketProvider::Fmp, "2026-12-07T12:00:10Z")?);
+        // After 120s reservation expiry, confirm_request fences store_a and clears its token.
+        assert!(!store_a.confirm_request(MarketProvider::Fmp, "2026-12-07T12:05:00Z")?);
+        // Re-acquire and let store_b supersede after expiry.
+        assert!(store_a.reserve_request(MarketProvider::Fmp, "2026-12-07T12:06:00Z")?);
+        assert!(store_b.reserve_request(MarketProvider::Fmp, "2026-12-07T12:10:00Z")?);
+        assert!(!store_a.confirm_request(MarketProvider::Fmp, "2026-12-07T12:10:05Z")?);
+        // store_b's newer reservation must remain intact.
+        assert!(store_b.confirm_request(MarketProvider::Fmp, "2026-12-07T12:10:06Z")?);
+        store_b.finish_request(MarketProvider::Fmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_roster_states_are_incomplete() -> Result<()> {
+        assert_eq!(roster_status_from_states(&[])?, RosterStatus::Incomplete);
+        assert_eq!(
+            roster_status_from_states(&["captured".into()])?,
+            RosterStatus::Complete
+        );
+        assert_eq!(
+            roster_status_from_states(&["captured".into(), "failed".into()])?,
+            RosterStatus::CompleteWithGaps
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_store_rejects_begin_roster_without_writing_payload_files() -> Result<()> {
+        let temp = tempdir()?;
+        let mut writer = MarketEvidenceStore::open(temp.path())?;
+        writer.archive_capture(&sample_capture("2026-12-07T12:00:00Z"))?;
+        drop(writer);
+
+        let payload_bytes = b"symbol,name\nAAPL,Apple\n".to_vec();
+        let hash = sha256(&payload_bytes);
+        let obj = object_path(&temp.path().join("market-evidence/payloads"), &hash)?;
+        assert!(!obj.exists());
+
+        let mut reader = MarketEvidenceStore::open_read_only(temp.path())?;
+        let def = RosterDefinition {
+            from_date: "2020-01-01".into(),
+            as_of: "2026-12-07".into(),
+            captured_at: "2026-12-07T12:00:00Z".into(),
+            providers: vec!["fmp".into()],
+            source: RawEvidence {
+                source: "roster.csv".into(),
+                retrieved_at: "2026-12-07T12:00:00Z".into(),
+                bytes: payload_bytes,
+            },
+            members: vec![RosterMemberInput {
+                symbol: "AAPL".into(),
+                name: Some("Apple".into()),
+                classification: Some("equity".into()),
+            }],
+        };
+        assert!(matches!(reader.begin_roster(&def), Err(Error::Invalid(_))));
+        assert!(!obj.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_capture_accepts_class_share_symbol_separators() -> Result<()> {
+        let temp = tempdir()?;
+        let mut store = MarketEvidenceStore::open(temp.path())?;
+        let mut capture = sample_capture("2026-12-07T12:00:00Z");
+        capture.symbol = "BRK.B".into();
+        for provider in &mut capture.providers {
+            for price in &mut provider.prices {
+                price.request_symbol = "BRK.B".into();
+                price.response_symbol = Some("BRK/B".into());
+                price.raw_usd_close_usable = true;
+            }
+        }
+        let id = store.archive_capture(&capture)?;
+        assert!(store.verify(&id).is_ok());
         Ok(())
     }
 }

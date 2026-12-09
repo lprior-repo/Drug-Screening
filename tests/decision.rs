@@ -305,3 +305,54 @@ fn legacy_engine_keeps_its_historical_decision_semantics() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn require_revised_filter4_recomputes_coverage_and_near_misses_after_demotion() -> TestResult {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (policy, policy_bytes) = policy::load(&root.join("policy.toml"))?;
+    let policy_hash = sha256(&policy_bytes);
+    let snapshot = refresh(
+        &RefreshOptions {
+            as_of: "2026-12-02".into(),
+            captured_at: "2026-12-03T00:00:00Z".into(),
+            fixture: Some(root.join("fixtures/synthetic")),
+            etf_holdings: None,
+            sec_text: SecTextMode::IndexOnly,
+        },
+        &policy,
+        &policy_hash,
+    )?
+    .snapshot;
+    let mut run = fixture(true, false, Engine::Current, true, true)?;
+    let before_ready = run
+        .status_counts
+        .get("ready_for_decision")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(before_ready, 1);
+    let before_queue = run.coverage.queue;
+
+    let f4 = screener::filter4::evaluate(
+        &snapshot,
+        &run.snapshot_id,
+        &policy,
+        &policy_hash,
+        &screener::filter4::OwnerInputs::default(),
+    )?;
+    screener::decision::require_revised_filter4(&mut run, &f4, &policy)?;
+    let demoted = run
+        .companies
+        .iter()
+        .find(|c| c.ticker == "FULL")
+        .ok_or("FULL absent")?;
+    assert_eq!(demoted.status, Status::DeepReview);
+    assert_eq!(
+        run.status_counts
+            .get("ready_for_decision")
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(run.coverage.queue, before_queue + 1);
+    Ok(())
+}

@@ -257,7 +257,7 @@ pub(super) fn acquire_free_market_data(
             .map(|ticker| (ticker.clone(), CloseCandidates::default()))
             .collect::<BTreeMap<_, _>>();
         let mut parse_failed = BTreeSet::new();
-        let (complete, received_pages) = fetch_bar_pages(
+        let (complete, _received_pages) = fetch_bar_pages(
             provider,
             collector,
             &query,
@@ -273,7 +273,7 @@ pub(super) fn acquire_free_market_data(
                 ticker,
                 &query,
                 candidate,
-                (complete || received_pages == 0) && !parse_failed.contains(ticker),
+                complete && !parse_failed.contains(ticker),
                 &mut collector.gaps,
             )?;
             prices.insert(ticker.clone(), (price, date));
@@ -293,7 +293,7 @@ pub(super) fn acquire_free_market_data(
             start: split_start,
             end: as_of,
         };
-        let (complete, received_pages) = fetch_split_pages(
+        let (complete, _received_pages) = fetch_split_pages(
             provider,
             collector,
             &split_batch,
@@ -307,7 +307,7 @@ pub(super) fn acquire_free_market_data(
             let splits = finish_splits(
                 ticker,
                 candidate,
-                (complete || received_pages == 0) && !parse_failed.contains(ticker),
+                complete && !parse_failed.contains(ticker),
                 &mut collector.gaps,
             )?;
             split_results.insert(ticker.clone(), splits);
@@ -609,10 +609,15 @@ pub(super) fn parse_close_page(
         ));
     }
     let body = response_json(payload)?;
-    let bars = body
-        .get("bars")
-        .and_then(Value::as_object)
-        .ok_or_else(|| Error::Source("Alpaca bars response lacks bars object".into()))?;
+    let bars = match body.get("bars") {
+        Some(Value::Object(bars)) => bars,
+        Some(Value::Null) => return Ok(()),
+        _ => {
+            return Err(Error::Source(
+                "Alpaca bars response lacks bars object".into(),
+            ));
+        }
+    };
     let Some(rows) = bars.get(ticker) else {
         return Ok(());
     };
@@ -631,12 +636,10 @@ pub(super) fn parse_close_page(
             .get("t")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
-        OffsetDateTime::parse(timestamp, &Rfc3339)
+        let parsed_ts = OffsetDateTime::parse(timestamp, &Rfc3339)
             .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
-        let date = timestamp
-            .split_once('T')
-            .map(|(date, _)| date)
-            .ok_or_else(|| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+        let utc_date = parsed_ts.to_offset(time::UtcOffset::UTC).date().to_string();
+        let date = utc_date.as_str();
         validate_date(date)?;
         if date < query.start.as_str() || date > query.end.as_str() || date > as_of {
             continue;

@@ -4567,7 +4567,33 @@ fn without_inert_html_regions(html: &str) -> Result<String> {
         .map_err(|_| Error::Invalid("hidden HTML masking changed UTF-8 validity".into()))
 }
 
+fn raw_text_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<usize> {
+    let needle = format!("</{name}");
+    let needle_bytes = needle.as_bytes();
+    while cursor < bytes.len() {
+        let relative = bytes.get(cursor..)?.iter().position(|byte| *byte == b'<')?;
+        cursor = cursor.checked_add(relative)?;
+        let candidate_end = cursor.checked_add(needle_bytes.len())?;
+        if let Some(slice) = bytes.get(cursor..candidate_end)
+            && slice.eq_ignore_ascii_case(needle_bytes)
+            && let Some(next_byte) = bytes.get(candidate_end)
+            && (next_byte.is_ascii_whitespace() || *next_byte == b'>' || *next_byte == b'/')
+            && let Some(close_rel) = bytes
+                .get(candidate_end..)?
+                .iter()
+                .position(|byte| *byte == b'>')
+        {
+            return candidate_end.checked_add(close_rel)?.checked_add(1);
+        }
+        cursor = cursor.checked_add(1)?;
+    }
+    None
+}
+
 fn matching_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<usize> {
+    if matches!(name, "script" | "style" | "textarea" | "title" | "xmp") {
+        return raw_text_element_end(bytes, cursor, name);
+    }
     let mut depth = 1usize;
     while cursor < bytes.len() {
         let relative = bytes.get(cursor..)?.iter().position(|byte| *byte == b'<')?;
@@ -4589,12 +4615,12 @@ fn matching_element_end(bytes: &[u8], mut cursor: usize, name: &str) -> Option<u
             cursor = after;
             continue;
         }
-        if name != "script" && html_tag_is(raw, "script", false) {
-            cursor = matching_element_end(bytes, end.checked_add(1)?, "script")?;
+        if html_tag_is(raw, "script", false) {
+            cursor = raw_text_element_end(bytes, end.checked_add(1)?, "script")?;
             continue;
         }
-        if name != "style" && html_tag_is(raw, "style", false) {
-            cursor = matching_element_end(bytes, end.checked_add(1)?, "style")?;
+        if html_tag_is(raw, "style", false) {
+            cursor = raw_text_element_end(bytes, end.checked_add(1)?, "style")?;
             continue;
         }
         if html_tag_is(raw, name, false) && !html_tag_is_self_closing(raw) {

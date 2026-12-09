@@ -118,3 +118,94 @@ pub(super) fn apply(path: &Path, data: &mut Snapshot, stage: &mut StagingStore) 
     data.payloads.push(reference);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use screener::model::{AnnualRecord, Issuer, SnapshotMode, Universe};
+    use screener::store::Store;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn apply_is_atomic_when_later_fact_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        let mut stage = store.begin_stage()?;
+        let mut snapshot = Snapshot {
+            schema_version: screener::model::SCHEMA_VERSION,
+            producer_version: screener::ENGINE_VERSION.into(),
+            as_of: "2026-12-04".into(),
+            captured_at: "2026-12-04T00:00:00Z".into(),
+            mode: SnapshotMode::Live,
+            policy_hash: "0".repeat(64),
+            derived_from_snapshot: None,
+            universe: Universe {
+                source: "test".into(),
+                membership_complete: true,
+                cross_check: "none".into(),
+                etf_only: Vec::new(),
+                feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
+            },
+            issuers: vec![Issuer {
+                id: "cik:0000000001".into(),
+                cik: Some("0000000001".into()),
+                cik_provenance: None,
+                name: "Test Co".into(),
+                sector: None,
+                industry: None,
+                annuals: vec![AnnualRecord {
+                    fiscal_year: 2025,
+                    period_end: "2025-12-31".into(),
+                    currency: "USD".into(),
+                    fields: BTreeMap::new(),
+                }],
+                sec_annuals: Vec::new(),
+                filings: Vec::new(),
+                filing_history_complete: None,
+            }],
+            securities: Vec::new(),
+            macro_series: Vec::new(),
+            payloads: Vec::new(),
+            attempts: Vec::new(),
+            gaps: Vec::new(),
+            financial_basis: None,
+        };
+        let supplement_path = dir.path().join("supplement.json");
+        std::fs::write(
+            &supplement_path,
+            r#"{
+              "issuer_id": "cik:0000000001",
+              "facts": [
+                {
+                  "period_end": "2025-12-31",
+                  "currency": "USD",
+                  "field": "goodwillImpairment",
+                  "amount": "100",
+                  "report_url": "https://example.com/10k",
+                  "location": "Note 5"
+                },
+                {
+                  "period_end": "2024-12-31",
+                  "currency": "USD",
+                  "field": "goodwillImpairment",
+                  "amount": "50",
+                  "report_url": "https://example.com/10k",
+                  "location": "Note 5"
+                }
+              ]
+            }"#,
+        )?;
+        assert!(apply(&supplement_path, &mut snapshot, &mut stage).is_err());
+        assert!(
+            snapshot.issuers[0].annuals[0]
+                .fields
+                .get("goodwillImpairment")
+                .is_none()
+        );
+        assert!(snapshot.payloads.is_empty());
+        assert!(snapshot.attempts.is_empty());
+        Ok(())
+    }
+}
