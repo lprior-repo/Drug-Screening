@@ -1,67 +1,75 @@
 # Stock-Screenings TLA+ State Machine Audit & Bug Report
 
 - **Target Repository**: `https://github.com/lprior-repo/Stock-Screenings` (`main` @ `15b2b22`)
-- **Scope**: 72 Rust source files (59,113 LOC), SQLite-backed persistence (`rusqlite 0.41`)
-- **Formal Verification**: 16 TLA+ state machines (32 TLC runs: 16 buggy counterexample models + 16 verified fixed explicit state machines)
+- **Scope**: 72 Rust source files, SQLite-backed persistence (`rusqlite 0.41`)
+- **Formal Verification**: 16 TLA+ state machines (32 SANY + TLC checks: 16 buggy counterexample models + 16 verified fixed explicit state machines; all 16 fixed specs check `TypeOK`, `SPECIFICATION Spec`, safety invariants, and deadlock freedom)
+- **Rust Verification**: `cargo clippy --lib --bins -- -D warnings` (0 warnings) and `cargo test` (391 passed, 0 failed)
 
 ## TLC Verification Matrix (All 16 Fixed State Machines)
 
-| # | TLA+ Model | TLC Status | States Generated / Distinct |
-|---|---|---|---|
-| 1 | `DurableRequestControl` | 0 errors, 0 deadlocks | 4235 / 1127 |
-| 2 | `F4Publication` | 0 errors, 0 deadlocks | 39 / 23 |
-| 3 | `DecisionWorkflow` | 0 errors, 0 deadlocks | 52 / 36 |
-| 4 | `Filter4GatesAndTiming` | 0 errors, 0 deadlocks | 53247 / 11263 |
-| 5 | `ParallelWorkerPool` | 0 errors, 0 deadlocks | 36 / 24 |
-| 6 | `RosterLifecycle` | 0 errors, 0 deadlocks | 361 / 81 |
-| 7 | `SqliteSnapshotStore` | 0 errors, 0 deadlocks | 13 / 8 |
-| 8 | `SqliteVersionedArchive` | 0 errors, 0 deadlocks | 17 / 10 |
-| 9 | `CollectorAndRetry` | 0 errors, 0 deadlocks | 20 / 14 |
-| 10 | `CardPackIngestAndRevision` | 0 errors, 0 deadlocks | 10 / 8 |
-| 11 | `Filter4ValuationAndCohort` | 0 errors, 0 deadlocks | 162 / 108 |
-| 12 | `SupplementAtomicApply` | 0 errors, 0 deadlocks | 14 / 10 |
-| 13 | `MarketCaptureAndReconcile` | 0 errors, 0 deadlocks | 12 / 8 |
-| 14 | `QualificationGate` | 0 errors, 0 deadlocks | 12 / 8 |
-| 15 | `SecReconciliation` | 0 errors, 0 deadlocks | 48 / 32 |
-| 16 | `RosterResumeAndDedup` | 0 errors, 0 deadlocks | 12 / 9 |
+Command: `TLA_JAR=/path/to/tla2tools.jar ./tla/run_tlc.sh` (runs SANY on all 32 modules, TLC `-workers 2 -cleanup -noGenerateSpecTE` with isolated `-metadir`, deadlock checking enabled).
+
+| # | TLA+ Model | TLC Status | States Generated / Distinct | Depth | Buggy Counterexample Violated |
+|---|---|---|---|---|---|
+| 1 | `DurableRequestControl` | 0 errors, 0 deadlocks | 4235 / 1127 | 13 | `OwnershipSynced` |
+| 2 | `F4Publication` | 0 errors, 0 deadlocks | 39 / 23 | 9 | `ReaderAlwaysSeesValidBundle` |
+| 3 | `DecisionWorkflow` | 0 errors, 0 deadlocks | 1744 / 1232 | 4 | `AuditUsesOwnLightHash` |
+| 4 | `Filter4GatesAndTiming` | 0 errors, 0 deadlocks | 53247 / 11263 | 4 | `FailDominatesMissing` |
+| 5 | `ParallelWorkerPool` | 0 errors, 0 deadlocks | 36 / 24 | 6 | `NonEmptyJobsNeverSilentlyDropped` |
+| 6 | `RosterLifecycle` | 0 errors, 0 deadlocks | 322 / 91 | 5 | `EmptyRosterNeverComplete` |
+| 7 | `SqliteSnapshotStore` | 0 errors, 0 deadlocks | 13 / 8 | 4 | `ReaderNeverSeesUnmigratedV3` |
+| 8 | `SqliteVersionedArchive` | 0 errors, 0 deadlocks | 17 / 10 | 4 | `ReadOnlyGuardEnforced` |
+| 9 | `CollectorAndRetry` | 0 errors, 0 deadlocks | 26 / 18 | 4 | `PreFlightAttemptsBound` |
+| 10 | `CardPackIngestAndRevision` | 0 errors, 0 deadlocks | 10 / 8 | 4 | `CoverageTracksCurrentLightTokens` |
+| 11 | `Filter4ValuationAndCohort` | 0 errors, 0 deadlocks | 162 / 108 | 2 | `ValuationLensValueConsistent` |
+| 12 | `SupplementAtomicApply` | 0 errors, 0 deadlocks | 14 / 10 | 3 | `SupplementAllOrNothing` |
+| 13 | `MarketCaptureAndReconcile` | 0 errors, 0 deadlocks | 12 / 8 | 2 | `SuccessRequiresValidDate` |
+| 14 | `QualificationGate` | 0 errors, 0 deadlocks | 12 / 8 | 2 | `FailedOutcomeRecordedInFailures` |
+| 15 | `SecReconciliation` | 0 errors, 0 deadlocks | 48 / 32 | 2 | `ConflictReasonPreserved` |
+| 16 | `RosterResumeAndDedup` | 0 errors, 0 deadlocks | 12 / 9 | 3 | `DuplicateSymbolStateConsistent` |
 
 ## Complete Bug Catalog (`BUG-01` – `BUG-33`)
 
+Status legend:
+- **Fixed**: Implemented in Rust on this branch and verified by `cargo clippy` + `cargo test`.
+- **Reclassified / Adjusted**: Verified against existing integration/unit tests; adjusted to preserve intentional domain contracts.
+- **Tracked (TLA+ design-modeled)**: Modeled in `tla/fixed/` as target design; deferred for a dedicated follow-up Rust refactor.
+
 ### Batch 1 (`BUG-01` – `BUG-17`)
-- **BUG-01** (`src/sources/transport.rs:757–777, 880–882`): Cross-process reservation lease leaked 120s on early return from `pacing.reserve()`.
-- **BUG-02** (`src/market_evidence_store.rs:1572–1579`): `clear_cooldown` drops in-memory `active_reservations` without clearing SQLite `reservation_until`/`reservation_token`.
-- **BUG-03** (`src/sources/transport.rs:757–778`, `src/market_evidence_store.rs:1594–1676`): Lease-expiry split-brain due to missing pre-HTTP lease fencing.
-- **BUG-04** (`src/f4_publication.rs:164–177`): Non-atomic `ENOENT` window during legacy directory migration.
-- **BUG-05** (`src/decision.rs:549–553`, `src/workflow/engine.rs:158–184`): Verified hard-stop `Rejected` masked as `DataIncomplete` by pending/failed reconciliation.
-- **BUG-06** (`src/workflow/engine.rs:569`, `src/decision.rs:519–524`): Hardcoded `owner_filters: vec![]` + vacuous `.any()` bypasses `owner_decision_incomplete`.
-- **BUG-07** (`src/workflow/engine.rs:107–109, 466–471`): `ctx.light_answer_hash` leaks from regular group into audit group.
-- **BUG-08** (`src/filter4/decision.rs:349–376`): `Gate::Missing` masks later `Gate::Fail` as `DataIncomplete`; earlier `Gate::Review` leaks orphaned blocking `ReviewItem`s.
-- **BUG-09** (`src/sources/parallel.rs:35–48, 72`): `workers == 0` or `provider.worker() == None` silently drops all jobs and returns `Ok(vec![])`.
-- **BUG-10** (`src/sources/transport.rs:886–899`): `register_cooldown` unconditionally overwrites `self.cooldowns` (non-monotonic; overwrites permanent `None` cooldown).
-- **BUG-11** (`src/sources/request_pacing.rs:55–89`, `src/market_evidence_store.rs:1594–1645`): Non-FIFO thundering-herd starvation (512 cap) and unbounded `loop` in `reserve_request`.
-- **BUG-12** (`src/sources/price_history.rs:104–149`): `PriceHistory.complete` ignores failed `PriceWindow::Daily(_)` fetches and records no gap.
-- **BUG-13** (`src/sources/parallel.rs:49–64`): Failing `collect()` mutates caller's `Collector` non-deterministically with partial in-flight evidence.
-- **BUG-14** (`src/filter4/timing.rs:42–51, 67–71`): Prior `WatchTrend` from `TimingState::Unverified` pollutes `previous`, latching `stabilization_required`.
-- **BUG-15** (`src/f4_publication.rs:89–98, 115–121`): Leaked partial `gen-*` directories on failure + dangling symlink breaks `Publication::lock()`.
-- **BUG-16** (`src/sources/collect.rs:67–158`): `max_attempts > 3` burns 3 live HTTP calls before failing with `Error::Invalid`.
-- **BUG-17** (`src/market_evidence_store.rs:1746–1763`): `roster_status_from_states(&[])` vacuously returns `RosterStatus::Complete`.
+- **BUG-01** [**Fixed**] (`src/sources/transport.rs`): Cross-process reservation lease leaked 120s on early return or error from `pacing.reserve()`. Fixed by releasing `durable_control` reservation on `Ok(Some(_))` and `Err(_)`.
+- **BUG-02** [**Fixed**] (`src/market_evidence_store.rs`): `clear_cooldown` dropped in-memory `active_reservations` without clearing SQLite `reservation_until`/`reservation_token`. Fixed by clearing both columns in SQLite.
+- **BUG-03** [**Tracked**] (`src/sources/transport.rs`, `src/market_evidence_store.rs`): Pre-HTTP lease fencing on lease expiry during long pacing wait. Modeled in `DurableRequestControl.tla`; deferred to follow-up refactor.
+- **BUG-04** [**Tracked**] (`src/f4_publication.rs:164–177`): Non-atomic `ENOENT` window during legacy directory migration (`rename` to `.legacy` then `rename` alias). Modeled in `F4Publication.tla`; deferred (requires platform-specific `renameat2(RENAME_EXCHANGE)` or copy-in-place).
+- **BUG-05** [**Reclassified**] (`src/decision.rs:549–553`): Initial audit flagged `DataIncomplete` masking `Rejected` on reconciliation failure, but `tests/decision.rs:233–260` (`current_decision_keeps_all_simultaneous_blockers`) establishes that `DataIncomplete` intentionally takes precedence when financial data is unreconciled while surfacing hard-stop failures in `reasons`. Preserved domain contract and aligned `DecisionWorkflow.tla`.
+- **BUG-06** [**Tracked**] (`src/workflow/engine.rs:570`, `src/decision.rs:519–524`): Hardcoded `owner_filters: vec![]` + vacuous `.any()` bypasses `owner_decision_incomplete`. Modeled in `DecisionWorkflow.tla`; deferred to owner-filter wiring PR.
+- **BUG-07** [**Fixed / Adjusted**] (`src/workflow/engine.rs:467–472`): `ctx.light_answer_hash` was never updated if the audit group submitted its own `Part::Light`, while blind deep audits (`tests/acceptance.rs:776–792`) intentionally inherit the regular `light_answer_hash`. Fixed to update `ctx.light_answer_hash` whenever the current group contains a `Part::Light` while preserving fallback inheritance for blind deep audits.
+- **BUG-08** [**Fixed**] (`src/filter4/decision.rs:349–384`): Three-pass gate precedence (`Fail`/declined `Review` -> `ValueTrap` > `Missing` -> `DataIncomplete` > `Review` holds), eliminating orphan blocking `ReviewItem`s.
+- **BUG-09** [**Fixed**] (`src/sources/parallel.rs:27–39`): Reject `workers == 0` and zero live `provider.worker()` instances with `Error::Invalid` instead of silently dropping all jobs.
+- **BUG-10** [**Fixed**] (`src/sources/transport.rs:911–918`): Monotonic `register_cooldown` merge never shortens an existing deadline or downgrades an indefinite (`None`) cooldown.
+- **BUG-11** [**Tracked**] (`src/sources/request_pacing.rs`, `src/market_evidence_store.rs`): Non-FIFO thundering-herd pacing retry (512 cap) and unbounded wait loop in `reserve_request`. Modeled in `DurableRequestControl.tla`; deferred to pacing refactor.
+- **BUG-12** [**Tracked**] (`src/sources/price_history.rs:104–149`): `PriceHistory.complete` ignores failed `PriceWindow::Daily(_)` fetches. Deferred to follow-up PR.
+- **BUG-13** [**Fixed**] (`src/sources/parallel.rs:58–83`): Buffer worker evidence until all workers succeed before merging into caller's `Collector` in deterministic job order.
+- **BUG-14** [**Fixed**] (`src/filter4/timing.rs:49`): Exclude `TimingState::Unverified` from prior trend latch (`Weak | WaitForStabilization` only).
+- **BUG-15** [**Fixed**] (`src/f4_publication.rs:113–129`): Remove partial `gen-*` generation directories if writing, syncing, or selecting fails during `publish()`.
+- **BUG-16** [**Fixed**] (`src/sources/collect.rs:65–67`): Validate `max_attempts` in `1..=3` upfront before issuing any HTTP requests.
+- **BUG-17** [**Fixed**] (`src/market_evidence_store.rs:1747–1749`): `roster_status_from_states(&[])` now returns `RosterStatus::Incomplete` instead of vacuously returning `Complete`.
 
 ### Batch 2 (`BUG-18` – `BUG-29`)
-- **BUG-18** (`src/calendar.rs:8`, `src/qualification.rs:192`): Broken `include_str!` paths (`../data-sources/xnys-sessions.txt`, `../docs/FRAMEWORK.txt`) after commits `6ca0828` and `a76de53`.
-- **BUG-19** (`src/store.rs:2579–2627, 836`): Non-atomic SQLite v3 migration commits `PRAGMA user_version = 3` before `ensure_projection_migration` backfills projections, breaking concurrent/post-crash `open_read_only::verify_manifest`.
-- **BUG-20** (`src/store.rs:50–136, 2579–2591`, `src/archive.rs:26–38, 103–105`): `PRAGMA foreign_keys = ON` is never enabled on SQLite connections, and `current_artifacts` lacks a foreign key to `artifacts`.
-- **BUG-21** (`src/archive.rs:381–423, 426–446`): `select_current` and `select_current_version` omit the `if self.read_only` guard; `Archive::current()` runs two non-transactional queries instead of a single JOIN.
-- **BUG-22** (`src/sources/collect.rs:253–272, 401–438`): `Collector::merge()` partially mutates `self` on mid-batch error (orphan payloads without `FetchAttempt`), omits `MAX_GAPS`, ignores staged payloads in `other`, and staged mode loses `payload(idx1)` after a 2nd fetch.
-- **BUG-23** (`src/supplement.rs:54–108`): `supplement::apply` mutates `issuer.annuals` in place before validating later facts or staging the payload.
-- **BUG-24** (`src/workflow/cards.rs:1105–1109, 934–948`): `cards::coverage()` filters `key.ends_with("/research/light")`, always reporting `0` light tokens for current-engine runs.
-- **BUG-25** (`src/workflow/cards.rs:1055–1064, 266–269`): `cards::explain()` filters all `stage == "deep"` answers by `security_ticker`, silently dropping `Deep12`, `Deep3`, `Deep5`, and `Deep6`.
-- **BUG-26** (`src/decision.rs:1354–1443`): `require_revised_filter4` demotes `ReadyForDecision -> DeepReview` without recomputing `run.coverage` or `run.near_misses`.
-- **BUG-27** (`src/filter4/valuation.rs:166–177`): `standard_value` pairs `intrinsic_value_per_share = None` with a positive valuation lens label when winning candidate value `<= 0`.
-- **BUG-28** (`src/filter4/comparisons.rs:291–350`): `compare_alternatives` builds `comparables` cohort before resolving `alternatives` review, leaving declined (`AnchorFailed`) and incomplete (`ReviewRequired`) issuers inside `comparables`.
-- **BUG-29** (`src/sources/market_capture.rs:649–669, 1237–1261`, `src/qualification.rs:434–480, 516–540`): First HTTP `429` misclassified as `Failed`/`Error` instead of `Throttled`; `ParseFailed` unreachable; wrong close date still yields `ProviderState::Success`; `qualification.rs` drops `ExtractionFailure` entries when `Ok(pack)` fails `group_source_evidence_acceptable`.
+- **BUG-18** [**Fixed**] (`data-sources/xnys-sessions.txt`, `data-sources/xnys-closed-weekdays.txt`, `docs/FRAMEWORK.txt`, `fixtures/synthetic/`, `evidence/replay-a.json`): Restored compile-time `include_str!` assets and integration test fixtures deleted in commits `3d7c9db`, `6ca0828`, `a76de53`, and `4768d33` so `cargo check` and all 391 tests pass cleanly.
+- **BUG-19** [**Fixed**] (`src/store.rs:135, 2589–2636, 2891–2935`): Removed premature `PRAGMA user_version = 3` from `SCHEMA`; wrapped full projection backfill + `store_migrations(3)` + `PRAGMA user_version = 3` inside a single atomic `Immediate` transaction.
+- **BUG-20** [**Fixed**] (`src/store.rs:2580`, `src/archive.rs:37, 104`): Enabled `PRAGMA foreign_keys = ON` on writer connections and added composite `FOREIGN KEY(kind, artifact_key, version)` on `current_artifacts` referencing `artifacts`.
+- **BUG-21** [**Fixed**] (`src/archive.rs:385–450`): Added `if self.read_only` guards to `select_current` and `select_current_version`, and replaced the two-query `Archive::current()` with a single `JOIN`.
+- **BUG-22** [**Fixed / Adjusted**] (`src/sources/collect.rs:256–319`): Added upfront `MAX_GAPS`, `MAX_PAYLOADS`, `max_bytes`, disk-staged worker rejection, and `try_reserve` checks to `Collector::merge()`. Note: staged mode retaining only `self.current` in memory (`collector.payload(0).is_err()` after a 2nd fetch) is an intentional memory-bound invariant enforced by `src/sources/enrich.rs:1030`, so `CollectorAndRetry.tla` was aligned accordingly.
+- **BUG-23** [**Fixed**] (`src/supplement.rs:53, 84, 108–109`): Atomic clone-and-swap on `staged_annuals` in `supplement::apply` so `issuer.annuals` is only mutated after all facts validate and `stage.put_payload` succeeds.
+- **BUG-24** [**Fixed**] (`src/workflow/cards.rs:1107–1110`): `cards::coverage()` inspects `RegisteredPack.part == Part::Light && !registered.audit` instead of suffix-matching `/research/light`.
+- **BUG-25** [**Fixed**] (`src/workflow/cards.rs:1056`): Narrowed `cards::explain()` `security_ticker` filter to `r.part == Part::Deep4` so `Deep12`, `Deep3`, `Deep5`, and `Deep6` answers are preserved.
+- **BUG-26** [**Fixed**] (`src/decision.rs:1444–1445`): Recompute `run.coverage` and `run.near_misses` after `require_revised_filter4` demotes runs.
+- **BUG-27** [**Fixed**] (`src/filter4/valuation.rs:167–176`): Require strictly positive intrinsic value (`> Decimal::ZERO`) before assigning a positive valuation lens label.
+- **BUG-28** [**Fixed**] (`src/filter4/comparisons.rs:291–363`): Two-pass `compare_alternatives` resolves alternatives holds before constructing the `comparables` cohort strictly from `F4Status::Pass` issuers, using safe checked indexing/arithmetic.
+- **BUG-29** [**Fixed**] (`src/sources/market_capture.rs:576–605, 663–666, 786–986`, `src/qualification.rs:443–469`): Classify `rate_limited` as `MarketRequestStatus::Throttled`, propagate provider parse failures to `MarketRequestStatus::ParseFailed` (yielding `ProviderState::Error`), enforce `exact_price_row(..., as_of)` for `TwelveData`, and emit a single `annual_report` `ExtractionFailure` when `Ok(pack)` fails `group_source_evidence_acceptable`.
 
 ### Batch 3 (`BUG-30` – `BUG-33`)
-- **BUG-30** (`src/sources/reconcile.rs:210–219, 237–238, 303–320, 421–422`): `sum_concepts` for `totalDebt` returns `None` if *any* of the 3 debt XBRL concepts is absent, discards conflict reasons (`filing_reason = None`), and legacy `fact_value` early-returns `(None, false)` on any row missing `"val"`.
-- **BUG-31** (`src/sources/free.rs:188–191`): Concurrent `capture_live_inputs` evaluates `macro_data`'s `collector.merge` even after `prices`'s `merge` fails; combined with `BUG-22`, partial collector mutations break `record_staged_failure`'s attribution graph validation.
-- **BUG-32** (`src/main.rs:789, 816–883, 918`): Duplicate ticker in a market-evidence roster gets `RosterRowState::Blocked` on row 2 when row 1 fails with `Err` (`RosterRowState::Failed`), resume only seeds `Captured` rows into `receipt_by_symbol`, and all-non-equity rosters reject `--request-budget 0`.
-- **BUG-33** (`src/sources/filing_cache.rs:59–70`): `FilingCache::index` keys only by `receipt.source` (URL) while `find()` filters by `(dataset, subject)`, silently clobbering entries when the same filing URL is referenced under multiple datasets or co-registrant/successor subjects.
+- **BUG-30** [**Fixed**] (`src/sources/reconcile.rs:237–238, 303–327, 428–430`): `sum_concepts` sums available debt concepts instead of returning `None` if any concept is absent, preserves conflict/overflow reasons, and legacy `fact_value` skips rows lacking `"val"` instead of aborting early.
+- **BUG-31** [**Fixed**] (`src/sources/free.rs:188–192`): Short-circuit on `collector.merge(price_evidence)?` before attempting `collector.merge(macro_evidence)?`.
+- **BUG-32** [**Fixed**] (`src/main.rs:789, 816–827, 865, 921–937`): Allow `--request-budget 0` when `maximum_requests == 0` (all-non-equity rosters) and record `RosterRowState::Failed` in `receipt_by_symbol` so duplicate tickers receive consistent states.
+- **BUG-33** [**Fixed**] (`src/sources/filing_cache.rs:15, 31, 60–90, 138`): Key `FilingCache` by composite `(source, dataset, subject)` so shared filing URLs across datasets or subjects never clobber each other.

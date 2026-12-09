@@ -255,7 +255,9 @@ impl<'a> Collector<'a> {
     /// Commit a completed worker's evidence in capture order.
     pub fn merge(&mut self, other: Collector<'_>) -> Result<()> {
         if other.staging.is_some() && !other.references.is_empty() && other.payloads.is_empty() {
-            return Err(Error::Invalid("cannot merge a disk-staged worker collector".into()));
+            return Err(Error::Invalid(
+                "cannot merge a disk-staged worker collector".into(),
+            ));
         }
         self.attempts
             .len()

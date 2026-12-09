@@ -1,0 +1,16 @@
+[
+  {
+    "symbol": "SYN.A",
+    "companyName": "Synthetic Dual Class Industries",
+    "cik": "0000000001",
+    "sector": "Industrials",
+    "industry": "Industrial - Machinery",
+    "exchange": "NASDAQ",
+    "exchangeShortName": "NASDAQ",
+    "exchangeFullName": "Synthetic Nasdaq-shaped listing",
+    "currency": "USD",
+    "isEtf": false,
+    "isActivelyTrading": true,
+    "description": "Synthetic fixture. This is not a real issuer or security."
+  }
+]

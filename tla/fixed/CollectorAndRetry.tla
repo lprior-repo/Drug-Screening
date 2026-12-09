@@ -1,10 +1,15 @@
 ---- MODULE CollectorAndRetry ----
 EXTENDS Naturals
 
-\* Fixed Collector:
-\* 1. Validates max_attempts \in 1..3 upfront before any HTTP call
-\* 2. Staged mode reads any prior payload index from StagingStore by hash
-\* 3. merge() validates all bounds/payloads before committing payloads+attempts+gaps atomically
+\* Fixed Collector (src/sources/collect.rs + src/sources/free.rs):
+\* Refinement map:
+\*   maxAttemptsInput -> Collector.max_attempts (validated in 1..=3 before HTTP loop, BUG-16)
+\*   liveCallsBurned  -> HTTP calls issued before validation error
+\*   staged           -> Collector.staging.is_some() (disk-staged keeps only latest payload in RAM
+\*                       by design per src/sources/enrich.rs:1030)
+\*   payloadCount / attemptCount -> Collector.references.len() / Collector.attempts.len()
+\*   MergeFailClean / MergeCommitAtomic -> pre-validated Collector::merge() (BUG-22, BUG-31)
+
 VARIABLES
     staged,
     liveCallsBurned,
@@ -12,45 +17,42 @@ VARIABLES
     preflightError,
     payloadCount,
     attemptCount,
-    firstPayloadReadable,
     phase               \* "init" | "fetch1" | "fetch2" | "done"
 
 vars == <<staged, liveCallsBurned, maxAttemptsInput, preflightError,
-          payloadCount, attemptCount, firstPayloadReadable, phase>>
+          payloadCount, attemptCount, phase>>
 
 Init ==
     /\ staged \in BOOLEAN
     /\ liveCallsBurned = 0
-    /\ maxAttemptsInput \in {3, 4}
+    /\ maxAttemptsInput \in {0, 3, 4}
     /\ preflightError = FALSE
     /\ payloadCount = 0
     /\ attemptCount = 0
-    /\ firstPayloadReadable = TRUE
     /\ phase = "init"
 
 PreflightReject ==
     /\ phase = "init"
-    /\ maxAttemptsInput > 3
+    /\ (maxAttemptsInput = 0 \/ maxAttemptsInput > 3)
     /\ preflightError' = TRUE
     /\ liveCallsBurned' = 0
     /\ phase' = "done"
-    /\ UNCHANGED <<staged, maxAttemptsInput, payloadCount, attemptCount, firstPayloadReadable>>
+    /\ UNCHANGED <<staged, maxAttemptsInput, payloadCount, attemptCount>>
 
 Fetch1 ==
     /\ phase = "init"
-    /\ maxAttemptsInput <= 3
+    /\ maxAttemptsInput \in 1..3
     /\ payloadCount' = 1
     /\ attemptCount' = 1
     /\ liveCallsBurned' = 1
     /\ phase' = "fetch1"
-    /\ UNCHANGED <<staged, maxAttemptsInput, preflightError, firstPayloadReadable>>
+    /\ UNCHANGED <<staged, maxAttemptsInput, preflightError>>
 
 Fetch2 ==
     /\ phase = "fetch1"
     /\ payloadCount' = 2
     /\ attemptCount' = 2
     /\ liveCallsBurned' = 2
-    /\ firstPayloadReadable' = TRUE  \* staged reads via StagingStore::read_payload(hash)
     /\ phase' = "fetch2"
     /\ UNCHANGED <<staged, maxAttemptsInput, preflightError>>
 
@@ -59,14 +61,14 @@ MergeFailClean ==
     /\ phase = "fetch2"
     /\ phase' = "done"
     /\ UNCHANGED <<staged, liveCallsBurned, maxAttemptsInput, preflightError,
-                   payloadCount, attemptCount, firstPayloadReadable>>
+                   payloadCount, attemptCount>>
 
 MergeCommitAtomic ==
     /\ phase = "fetch2"
     /\ payloadCount' = payloadCount + 2
     /\ attemptCount' = attemptCount + 2
     /\ phase' = "done"
-    /\ UNCHANGED <<staged, liveCallsBurned, maxAttemptsInput, preflightError, firstPayloadReadable>>
+    /\ UNCHANGED <<staged, liveCallsBurned, maxAttemptsInput, preflightError>>
 
 Done ==
     /\ phase = "done"
@@ -85,14 +87,12 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ staged \in BOOLEAN
     /\ liveCallsBurned \in 0..2
-    /\ maxAttemptsInput \in {3, 4}
+    /\ maxAttemptsInput \in {0, 3, 4}
     /\ preflightError \in BOOLEAN
     /\ payloadCount \in 0..4
     /\ attemptCount \in 0..4
-    /\ firstPayloadReadable \in BOOLEAN
     /\ phase \in {"init", "fetch1", "fetch2", "done"}
 
 PreFlightAttemptsBound == preflightError => liveCallsBurned = 0
 MergeAtomic == payloadCount = attemptCount
-StagedPayloadAccessible == firstPayloadReadable
 ====

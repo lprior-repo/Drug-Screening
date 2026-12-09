@@ -1,7 +1,15 @@
 ---- MODULE DecisionWorkflow ----
 EXTENDS Naturals
 
-\* Explicit, fixed 7-filter Decision & Workflow Aggregation state machine
+\* Explicit 7-filter Decision & Workflow Aggregation state machine
+\* Refinement map:
+\*   DecideStatus          -> src/decision.rs:decide (DataIncomplete precedes Rejected on unreconciled data,
+\*                            while recording hard-stop failure in reasons per tests/decision.rs:233-260)
+\*   Aggregate             -> src/workflow/engine.rs:aggregate (prefers audit group's own Part::Light hash
+\*                            when present, falls back to regular light_answer_hash for blind deep audits
+\*                            per tests/acceptance.rs:776-792)
+\*   ownerDecisionPassed   -> target design invariant for BUG-06 (owner_filters wiring in engine.rs:570)
+
 VARIABLES
     phase,               \* "Init", "Aggregated", "PreviewDone", "FinalDone"
     metricsComplete,
@@ -10,27 +18,26 @@ VARIABLES
     lightPass,
     deepComplete,
     hardStopFailed,
-    ownerDecisionPassed, \* Explicitly populated from owner filter verdicts (not hardcoded empty!)
+    ownerDecisionPassed,
     reconStatus,
     previewStatus,
     finalStatus,
     regLightHash,
-    auditOwnLightHash,
+    auditOwnLightHash,   \* 0 = blind deep audit (no audit Light card), 2 = audit has own Light card
     auditUsedLightHash
 
 vars == <<phase, metricsComplete, priceInBand, priceAtTrigger, lightPass, deepComplete,
           hardStopFailed, ownerDecisionPassed, reconStatus, previewStatus, finalStatus,
           regLightHash, auditOwnLightHash, auditUsedLightHash>>
 
-\* FIX 1: Hard-stop failure (Filters 1..=3) takes precedence over recon_pending / recon_failed
-\* FIX 2: ownerDecisionPassed must be explicitly TRUE to reach ReadyForDecision
+Statuses == {"None", "DataIncomplete", "Rejected", "NeedsResearch", "Watchlist", "DeepReview", "ReadyForDecision"}
+
 DecideStatus(mComp, pBand, pTrig, lPass, dComp, hardStop, ownPass, recon) ==
-    LET reqRecon == pBand /\ lPass /\ ~hardStop
+    LET reqRecon == pBand /\ lPass
         reconPending == reqRecon /\ (recon = "None")
     IN
-    IF ~mComp THEN "DataIncomplete"
+    IF ~mComp \/ (recon = "Failed") \/ reconPending THEN "DataIncomplete"
     ELSE IF hardStop THEN "Rejected"
-    ELSE IF (recon = "Failed") \/ reconPending THEN "DataIncomplete"
     ELSE IF ~lPass THEN "NeedsResearch"
     ELSE IF ~pBand THEN "Watchlist"
     ELSE IF ~dComp THEN "DeepReview"
@@ -40,24 +47,24 @@ DecideStatus(mComp, pBand, pTrig, lPass, dComp, hardStop, ownPass, recon) ==
 
 Init ==
     /\ phase = "Init"
-    /\ metricsComplete = TRUE
-    /\ priceInBand = TRUE
+    /\ metricsComplete \in {TRUE, FALSE}
+    /\ priceInBand \in {TRUE, FALSE}
     /\ priceAtTrigger \in {TRUE, FALSE}
-    /\ lightPass = TRUE
-    /\ deepComplete = TRUE
+    /\ lightPass \in {TRUE, FALSE}
+    /\ deepComplete \in {TRUE, FALSE}
     /\ hardStopFailed \in {TRUE, FALSE}
     /\ ownerDecisionPassed \in {TRUE, FALSE}
     /\ reconStatus = "None"
     /\ previewStatus = "None"
     /\ finalStatus = "None"
     /\ regLightHash = 1
-    /\ auditOwnLightHash = 2
+    /\ auditOwnLightHash \in {0, 2}
     /\ auditUsedLightHash = 0
 
-\* FIX 3: Isolate CardContext.light_answer_hash per group (regular vs audit)
+\* Prefer audit group's own Part::Light hash if present; otherwise inherit regular light_answer_hash for blind deep audit
 Aggregate ==
     /\ phase = "Init"
-    /\ auditUsedLightHash' = auditOwnLightHash
+    /\ auditUsedLightHash' = IF auditOwnLightHash /= 0 THEN auditOwnLightHash ELSE regLightHash
     /\ phase' = "Aggregated"
     /\ UNCHANGED <<metricsComplete, priceInBand, priceAtTrigger, lightPass, deepComplete,
                    hardStopFailed, ownerDecisionPassed, reconStatus, previewStatus,
@@ -97,12 +104,31 @@ Next ==
     \/ \E r \in {"Passed", "Failed"} : RunReconcileAndFinal(r)
     \/ DoneStutter
 
-HardStopNeverMaskedAsDataIncomplete ==
-    (phase = "FinalDone" /\ hardStopFailed) => (finalStatus = "Rejected")
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ phase \in {"Init", "Aggregated", "PreviewDone", "FinalDone"}
+    /\ metricsComplete \in BOOLEAN
+    /\ priceInBand \in BOOLEAN
+    /\ priceAtTrigger \in BOOLEAN
+    /\ lightPass \in BOOLEAN
+    /\ deepComplete \in BOOLEAN
+    /\ hardStopFailed \in BOOLEAN
+    /\ ownerDecisionPassed \in BOOLEAN
+    /\ reconStatus \in {"None", "Passed", "Failed"}
+    /\ previewStatus \in Statuses
+    /\ finalStatus \in Statuses
+    /\ regLightHash \in {1}
+    /\ auditOwnLightHash \in {0, 2}
+    /\ auditUsedLightHash \in 0..2
+
+HardStopBlocksReady ==
+    (phase = "FinalDone" /\ hardStopFailed) => (finalStatus \in {"DataIncomplete", "Rejected"})
 
 OwnerRejectionBlocksReady ==
     (phase = "FinalDone" /\ ~ownerDecisionPassed) => (finalStatus /= "ReadyForDecision")
 
-AuditUsesOwnLightHash ==
-    (phase /= "Init" /\ auditOwnLightHash /= 0) => (auditUsedLightHash = auditOwnLightHash)
+AuditLightHashResolution ==
+    (phase /= "Init") =>
+        (auditUsedLightHash = IF auditOwnLightHash /= 0 THEN auditOwnLightHash ELSE regLightHash)
 ====

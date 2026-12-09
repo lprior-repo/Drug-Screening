@@ -314,8 +314,10 @@ pub(super) fn compare_alternatives(
                 "Assess the yield spreads and business risk against available bonds, Treasury bills and other valuation-qualified issuers.",
             );
         }
-        if item.result.status == F4Status::ReviewRequired && !reviews.is_empty() {
-            review_indices.push((idx, reviews.len() - 1));
+        if item.result.status == F4Status::ReviewRequired
+            && let Some(review_idx) = reviews.len().checked_sub(1)
+        {
+            review_indices.push((idx, review_idx));
         }
     }
     // Pass 2: build comparables strictly from issuers whose final status remains Pass.
@@ -345,16 +347,18 @@ pub(super) fn compare_alternatives(
         };
     }
     for (work_idx, review_idx) in review_indices {
-        let a = &work[work_idx].result.alternatives;
-        reviews[review_idx].evidence.extend([
-            ("ig_spread".into(), fmt(a.fcf_spread_over_ig)),
-            ("tbill_spread".into(), fmt(a.fcf_spread_over_tbill)),
-            ("equity_spread".into(), fmt(a.fcf_spread_over_median_passer)),
-            (
-                "other_qualified_issuers".into(),
-                a.comparable_issuers.to_string(),
-            ),
-        ]);
+        if let (Some(item), Some(review)) = (work.get(work_idx), reviews.get_mut(review_idx)) {
+            let a = &item.result.alternatives;
+            review.evidence.extend([
+                ("ig_spread".into(), fmt(a.fcf_spread_over_ig)),
+                ("tbill_spread".into(), fmt(a.fcf_spread_over_tbill)),
+                ("equity_spread".into(), fmt(a.fcf_spread_over_median_passer)),
+                (
+                    "other_qualified_issuers".into(),
+                    a.comparable_issuers.to_string(),
+                ),
+            ]);
+        }
     }
 }
 

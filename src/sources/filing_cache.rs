@@ -28,7 +28,7 @@ impl FilingCache {
         })
     }
 
-    fn index(snapshot: Snapshot) -> BTreeMap<String, PayloadRef> {
+    fn index(snapshot: Snapshot) -> BTreeMap<(String, Dataset, Option<String>), PayloadRef> {
         let successful = snapshot
             .attempts
             .iter()

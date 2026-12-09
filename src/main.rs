@@ -916,10 +916,8 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                     reason.as_deref(),
                     captured_at,
                 )?;
-                receipt_by_symbol.insert(
-                    parsed.member.symbol.clone(),
-                    (state, Some(receipt), reason),
-                );
+                receipt_by_symbol
+                    .insert(parsed.member.symbol.clone(), (state, Some(receipt), reason));
             }
             Err(error) => {
                 let detail = sanitize_market_error(&error.to_string());

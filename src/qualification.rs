@@ -457,12 +457,12 @@ pub fn qualify(
                             "annual amendment excerpt is absent or amendment chronology is unresolved".into(),
                         ),
                     ));
-                }
-                if !acceptable {
+                } else if !acceptable {
                     source_failures.push((
                         "annual_report".to_string(),
                         Error::NotFound(
-                            "annual excerpt does not satisfy this group's source evidence contract".into(),
+                            "annual excerpt does not satisfy this group's source evidence contract"
+                                .into(),
                         ),
                     ));
                 }

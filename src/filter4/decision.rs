@@ -354,7 +354,9 @@ fn precheck(
                 r.reasons.push(detail.clone());
                 return false;
             }
-            Gate::Review(detail) if approval.is_some_and(|review| review.value == Approval::Declined) => {
+            Gate::Review(detail)
+                if approval.is_some_and(|review| review.value == Approval::Declined) =>
+            {
                 r.status = F4Status::ValueTrap;
                 r.reasons.push(format!(
                     "Verified review declined the {code} exception: {detail}"
@@ -375,10 +377,10 @@ fn precheck(
     // Pass 3: emit Review holds only when no Fail or Missing gate fired.
     let mut ready = true;
     for (code, gate, approval) in gates {
-        if let Gate::Review(detail) = gate {
-            if !approved_or_hold(r, reviews, code, approval, &detail) {
-                ready = false;
-            }
+        if let Gate::Review(detail) = gate
+            && !approved_or_hold(r, reviews, code, approval, &detail)
+        {
+            ready = false;
         }
     }
     ready

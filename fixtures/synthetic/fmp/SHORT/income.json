@@ -1,0 +1,30 @@
+[
+  {
+    "date": "2025-12-31",
+    "symbol": "SHORT",
+    "reportedCurrency": "USD",
+    "cik": null,
+    "filingDate": "2026-02-15",
+    "acceptedDate": "2026-02-15 08:00:00",
+    "fiscalYear": "2025",
+    "period": "FY",
+    "revenue": 150000000,
+    "operatingIncome": 28000000,
+    "netIncome": 17000000,
+    "weightedAverageShsOutDil": 10000000
+  },
+  {
+    "date": "2024-12-31",
+    "symbol": "SHORT",
+    "reportedCurrency": "USD",
+    "cik": null,
+    "filingDate": "2025-02-15",
+    "acceptedDate": "2025-02-15 08:00:00",
+    "fiscalYear": "2024",
+    "period": "FY",
+    "revenue": 145000000,
+    "operatingIncome": 27000000,
+    "netIncome": 16500000,
+    "weightedAverageShsOutDil": 10000000
+  }
+]

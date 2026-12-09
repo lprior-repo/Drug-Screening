@@ -88,10 +88,15 @@ RunReconcileAndFinal(reconRes) ==
                    hardStopFailed, ownerFiltersEmpty, ownerActuallyFailed, previewStatus,
                    regLightHash, auditOwnLightHash, auditUsedLightHash>>
 
+DoneStutter ==
+    /\ phase = "FinalDone"
+    /\ UNCHANGED vars
+
 Next ==
     \/ Aggregate
     \/ RunPreview
     \/ \E r \in {"Passed", "Failed"} : RunReconcileAndFinal(r)
+    \/ DoneStutter
 
 \* INVARIANTS
 HardStopNeverMaskedAsDataIncomplete ==

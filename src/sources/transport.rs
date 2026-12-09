@@ -783,7 +783,7 @@ impl LiveProvider {
                     if let (Some(provider), Some(control)) =
                         (reserved_provider, durable_control.as_deref_mut())
                     {
-                        let _ = control.finish_request(provider);
+                        drop(control.finish_request(provider));
                     }
                     return Err(error);
                 }

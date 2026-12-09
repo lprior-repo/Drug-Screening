@@ -113,12 +113,18 @@ impl Publication {
     pub(super) fn publish(&self, files: &[(&str, &[u8])]) -> Result<()> {
         validate_bundle(files)?;
         let generation = self.create_generation()?;
-        files
-            .iter()
-            .try_for_each(|(name, bytes)| write_new(&generation.join(name), bytes))?;
-        File::open(&generation)?.sync_all()?;
-        File::open(&self.history)?.sync_all()?;
-        self.select(&generation)
+        let result = (|| {
+            files
+                .iter()
+                .try_for_each(|(name, bytes)| write_new(&generation.join(name), bytes))?;
+            File::open(&generation)?.sync_all()?;
+            File::open(&self.history)?.sync_all()?;
+            self.select(&generation)
+        })();
+        if result.is_err() {
+            drop(fs::remove_dir_all(&generation));
+        }
+        result
     }
 
     fn create_generation(&self) -> Result<PathBuf> {

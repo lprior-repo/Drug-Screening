@@ -74,6 +74,17 @@ Next ==
     \/ \E b \in {"True", "False", "None"}, r \in {"None", "Waiting", "Stabilized"} : AdvanceTrend(b, r)
     \/ DoneStutter
 
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ gates \in [1..5 -> {"Pass", "Fail", "Missing", "Review"}]
+    /\ f4Status \in {"Init", "Pass", "ValueTrap", "DataIncomplete", "ReviewRequired"}
+    /\ blockingReviews \in 0..5
+    /\ week \in 1..3
+    /\ priorWasWeakOrWait \in BOOLEAN
+    /\ curTiming \in {"None", "Unverified", "Weak", "WaitForStabilization", "Confirmed"}
+    /\ curStabReq \in BOOLEAN
+
 FailDominatesMissing ==
     (f4Status /= "Init" /\ \E i \in 1..5 : gates[i] = "Fail") => (f4Status = "ValueTrap")
 

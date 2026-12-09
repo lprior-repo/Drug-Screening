@@ -78,9 +78,13 @@ Recover ==
     /\ legacyExists' = FALSE
     /\ UNCHANGED <<destTarget, genCount, publishedGens, pc, everHadBundle>>
 
+StutterAtLimit ==
+    /\ pc = "Idle" /\ genCount = 2
+    /\ UNCHANGED vars
+
 Next ==
     \/ CreateGen \/ WriteFiles \/ WriteFilesFail \/ MoveLegacy
-    \/ RenameAlias \/ SyncOk \/ Crash \/ Recover
+    \/ RenameAlias \/ SyncOk \/ Crash \/ Recover \/ StutterAtLimit
 
 \* INVARIANT: Concurrent lock-free reader always sees a valid bundle once one existed
 ReaderAlwaysSeesValidBundle ==

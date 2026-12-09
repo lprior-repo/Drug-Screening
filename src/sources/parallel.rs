@@ -25,7 +25,9 @@ pub(super) fn collect<T: Send, R: Send>(
     fetch: impl Fn(T, &mut Provider, &mut Collector) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
     if workers == 0 {
-        return Err(Error::Invalid("parallel worker count must be at least 1".into()));
+        return Err(Error::Invalid(
+            "parallel worker count must be at least 1".into(),
+        ));
     }
     if provider.synthetic() {
         return jobs.map(|job| fetch(job, provider, collector)).collect();

@@ -58,10 +58,15 @@ FinishPool ==
     /\ done' = TRUE
     /\ UNCHANGED <<spawned, nextJob, stopFlag, inFlight, resultsCount, collectorDirty, hadFailure>>
 
+DoneStutter ==
+    /\ done
+    /\ UNCHANGED vars
+
 Next ==
     \/ StartJob
     \/ \E ok \in {TRUE, FALSE} : CompleteJob(ok)
     \/ FinishPool
+    \/ DoneStutter
 
 \* INVARIANTS
 NonEmptyJobsNeverSilentlyDropped ==

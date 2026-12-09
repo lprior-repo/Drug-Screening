@@ -69,6 +69,19 @@ Next ==
     \/ FinishPool
     \/ DoneStutter
 
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ spawned \in 1..Workers
+    /\ nextJob \in 1..(NumJobs + 1)
+    /\ stopFlag \in BOOLEAN
+    /\ inFlight \in 0..Workers
+    /\ stagedEvidence \in 0..NumJobs
+    /\ collectorDirty \in BOOLEAN
+    /\ resultsCount \in 0..NumJobs
+    /\ hadFailure \in BOOLEAN
+    /\ done \in BOOLEAN
+
 NonEmptyJobsNeverSilentlyDropped ==
     (done /\ ~hadFailure) => (resultsCount = NumJobs)
 

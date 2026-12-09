@@ -106,7 +106,6 @@ fn compute_with_semantics(
         };
         let mut context = context;
         let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &mut context, false)?;
-        context.light_answer_hash = None;
         let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &mut context, true)?;
         cards.insert(item.ticker.clone(), regular);
         if audit.deep_complete {
@@ -464,11 +463,12 @@ fn aggregate(
             .collect(),
         ctx.current_evidence,
     );
-    if ctx.light_answer_hash.is_none() {
-        ctx.light_answer_hash = verified_rows
-            .iter()
-            .find(|(row, _)| row.registered.part == Part::Light)
-            .map(|(row, _)| row.hash.clone());
+    if let Some(hash) = verified_rows
+        .iter()
+        .find(|(row, _)| row.registered.part == Part::Light)
+        .map(|(row, _)| row.hash.clone())
+    {
+        ctx.light_answer_hash = Some(hash);
     }
     let verified_rows: Vec<_> = verified_rows
         .into_iter()

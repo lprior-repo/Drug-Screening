@@ -61,9 +61,14 @@ FinishGates ==
     /\ UNCHANGED <<step, gates, blockingReviews, week, priorStatus, priorTiming,
                    priorStabReq, curTiming, curStabReq>>
 
+DoneStutter ==
+    /\ step = 6 /\ f4Status /= "Init"
+    /\ UNCHANGED vars
+
 Next ==
     \/ EvalNextGate
     \/ FinishGates
+    \/ DoneStutter
 
 \* INVARIANTS
 FailDominatesMissing ==

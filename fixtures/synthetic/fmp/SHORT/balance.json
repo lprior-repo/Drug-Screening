@@ -1,0 +1,42 @@
+[
+  {
+    "date": "2025-12-31",
+    "symbol": "SHORT",
+    "reportedCurrency": "USD",
+    "cik": null,
+    "filingDate": "2026-02-15",
+    "acceptedDate": "2026-02-15 08:00:00",
+    "fiscalYear": "2025",
+    "period": "FY",
+    "cashAndCashEquivalents": null,
+    "shortTermInvestments": 5000000,
+    "totalDebt": 20000000,
+    "preferredStock": 0,
+    "minorityInterest": 0,
+    "totalStockholdersEquity": 60000000,
+    "goodwill": 3000000,
+    "intangibleAssets": 2000000,
+    "totalCurrentAssets": 35000000,
+    "totalLiabilities": 40000000
+  },
+  {
+    "date": "2024-12-31",
+    "symbol": "SHORT",
+    "reportedCurrency": "USD",
+    "cik": null,
+    "filingDate": "2025-02-15",
+    "acceptedDate": "2025-02-15 08:00:00",
+    "fiscalYear": "2024",
+    "period": "FY",
+    "cashAndCashEquivalents": null,
+    "shortTermInvestments": 5000000,
+    "totalDebt": 20000000,
+    "preferredStock": 0,
+    "minorityInterest": 0,
+    "totalStockholdersEquity": 60000000,
+    "goodwill": 3000000,
+    "intangibleAssets": 2000000,
+    "totalCurrentAssets": 35000000,
+    "totalLiabilities": 40000000
+  }
+]

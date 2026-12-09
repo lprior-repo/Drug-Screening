@@ -74,6 +74,16 @@ Next ==
     \/ CreateGen \/ WriteFilesOk \/ WriteFilesFailCleanup
     \/ AtomicSwap \/ SyncDone \/ CrashAndRecover \/ StutterAtLimit
 
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ destKind \in {"LegacyDir", "Symlink"}
+    /\ destTarget \in 0..2
+    /\ genCount \in 0..2
+    /\ cleanGens \subseteq 1..2
+    /\ orphanedGens \subseteq 1..2
+    /\ pc \in {"Idle", "GenCreated", "FilesWritten", "Swapped"}
+
 ReaderAlwaysSeesValidBundle ==
     /\ destKind \in {"LegacyDir", "Symlink"}
     /\ (destKind = "Symlink") => (destTarget \in cleanGens)

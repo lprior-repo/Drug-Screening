@@ -176,6 +176,22 @@ Next ==
         \/ \E b \in {TRUE, FALSE}, t \in 1..MaxTime : Http429(w, b, t)
         \/ HttpOkFinish(w)
 
+Spec == Init /\ [][Next]_vars
+
+TypeOK ==
+    /\ now \in 1..MaxTime
+    /\ dbResOwner \in Workers \cup {"NONE"}
+    /\ dbResUntil \in 0..MaxTime
+    /\ dbCooldown \in {"NONE", "TIMED", "INDEFINITE"}
+    /\ dbCooldownUntil \in 0..MaxTime
+    /\ memActiveRes \in [Workers -> BOOLEAN]
+    /\ memCooldown \in [Workers -> {"NONE", "TIMED", "INDEFINITE"}]
+    /\ memCooldownUntil \in [Workers -> 0..MaxTime]
+    /\ pacingCooldown \in {"NONE", "TIMED", "INDEFINITE"}
+    /\ pacingLastStart \in 0..MaxTime
+    /\ Len(waitQueue) <= Cardinality(Workers)
+    /\ pc \in [Workers -> {"Idle", "DbReserved", "Queued", "Paced"}]
+
 \* SAFETY INVARIANTS
 NoLeakedReservationWhenIdle ==
     \A w \in Workers : (pc[w] = "Idle") => ~(dbResOwner = w /\ dbResUntil > now)
