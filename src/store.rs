@@ -132,8 +132,7 @@ CREATE TABLE IF NOT EXISTS snapshot_gaps (
     PRIMARY KEY(snapshot_id, subject, dataset, code, detail)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS gaps_lookup ON snapshot_gaps(subject, dataset, code);
-CREATE TABLE IF NOT EXISTS store_migrations (version INTEGER PRIMARY KEY);
-PRAGMA user_version = 3;";
+CREATE TABLE IF NOT EXISTS store_migrations (version INTEGER PRIMARY KEY);";
 
 /// An opened snapshot store. Only `open` grants a private write capability.
 pub struct Store {
@@ -2578,6 +2577,7 @@ fn sync_directory(directory: &Path, _capability: &WriteCapability) -> Result<()>
 
 fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) -> Result<()> {
     connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2586,6 +2586,9 @@ fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) 
         return Err(Error::Invalid("unsupported store database version".into()));
     }
     transaction.execute_batch(SCHEMA)?;
+    if version == 0 {
+        transaction.pragma_update(None, "user_version", DATABASE_VERSION)?;
+    }
     transaction.commit()?;
     validate_database_version(connection)
 }
@@ -2605,6 +2608,7 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
+    let mut verified = Vec::with_capacity(ids.len());
     for id_text in ids {
         let id = ContentHash::parse(&id_text)?;
         let bytes = read_object(&root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
@@ -2617,12 +2621,18 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
                 "manifest is not canonical during projection migration".into(),
             ));
         }
-        index_snapshot_parts(connection, &snapshot, &bytes, &id)?;
+        verified.push((id, snapshot, bytes));
     }
-    connection.execute(
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (id, snapshot, bytes) in &verified {
+        index_snapshot_parts_in_tx(&tx, snapshot, bytes, id)?;
+    }
+    tx.execute(
         "INSERT OR IGNORE INTO store_migrations(version) VALUES (3)",
         [],
     )?;
+    tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -2888,15 +2898,26 @@ fn index_snapshot_parts(
     manifest: &[u8],
     id: &ContentHash,
 ) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    index_snapshot_parts_in_tx(&transaction, snapshot, manifest, id)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn index_snapshot_parts_in_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    snapshot: &Snapshot,
+    manifest: &[u8],
+    id: &ContentHash,
+) -> Result<()> {
     let size =
         i64::try_from(manifest.len()).map_err(|_| Error::Limit("manifest index length".into()))?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO snapshots(id, as_of, captured_at, mode, policy_hash, manifest_bytes) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
         params![id.as_str(), snapshot.as_of, snapshot.captured_at,
             mode_name(&snapshot.mode), snapshot.policy_hash, size],
     )?;
-    read_index(&transaction, id)?.check(snapshot, manifest.len())?;
+    read_index(transaction, id)?.check(snapshot, manifest.len())?;
     transaction.execute(
         "DELETE FROM sec_financial_facts WHERE snapshot_id = ?1",
         [id.as_str()],
@@ -2913,10 +2934,9 @@ fn index_snapshot_parts(
         "DELETE FROM security_observations WHERE snapshot_id = ?1",
         [id.as_str()],
     )?;
-    index_sec_financial_facts(&transaction, snapshot, id)?;
-    index_security_observations(&transaction, snapshot, id)?;
-    index_snapshot_gaps(&transaction, snapshot, id)?;
-    transaction.commit()?;
+    index_sec_financial_facts(transaction, snapshot, id)?;
+    index_security_observations(transaction, snapshot, id)?;
+    index_snapshot_gaps(transaction, snapshot, id)?;
     Ok(())
 }
 

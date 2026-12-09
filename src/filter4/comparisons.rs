@@ -288,34 +288,16 @@ pub(super) fn compare_alternatives(
 ) {
     let ig = market.ig_yield.map(pct);
     let bills = market.tbill_3m.map(pct);
-    let mut issuer_yields = BTreeMap::new();
-    for item in work
-        .iter()
-        .filter(|item| item.result.status == F4Status::Pass)
-    {
-        if let Some(value) = cash_yield(item, evidence.get(&item.result.ticker)) {
-            issuer_yields
-                .entry(item.issuer.id.as_str())
-                .or_insert(value);
-        }
-    }
-    let comparables = Cohort::new(issuer_yields.into_iter().collect());
-    for item in work {
-        if item.result.valuation.intrinsic_value_per_share.is_none() {
+    // Pass 1: resolve alternatives approvals so declined/incomplete issuers do not contaminate the comparables cohort.
+    let mut review_indices: Vec<(usize, usize)> = Vec::new();
+    for (idx, item) in work.iter_mut().enumerate() {
+        if item.result.valuation.intrinsic_value_per_share.is_none()
+            || item.result.status != F4Status::Pass
+        {
             continue;
         }
         let review = evidence.get(&item.result.ticker);
         let yield_now = cash_yield(item, review);
-        let (median, count) = comparables.median_excluding(&item.issuer.id);
-        item.result.alternatives = Alternatives {
-            fcf_spread_over_ig: yield_now.zip(ig).and_then(|(y, i)| sub(y, i)),
-            fcf_spread_over_tbill: yield_now.zip(bills).and_then(|(y, t)| sub(y, t)),
-            fcf_spread_over_median_passer: yield_now.zip(median).and_then(|(y, m)| sub(y, m)),
-            comparable_issuers: count,
-        };
-        if item.result.status != F4Status::Pass {
-            continue;
-        }
         if ig.is_none() || bills.is_none() || yield_now.is_none() {
             decision::hold(
                 &mut item.result,
@@ -333,8 +315,39 @@ pub(super) fn compare_alternatives(
             );
         }
         if item.result.status == F4Status::ReviewRequired
-            && let Some(review) = reviews.last_mut()
+            && let Some(review_idx) = reviews.len().checked_sub(1)
         {
+            review_indices.push((idx, review_idx));
+        }
+    }
+    // Pass 2: build comparables strictly from issuers whose final status remains Pass.
+    let mut issuer_yields = BTreeMap::new();
+    for item in work
+        .iter()
+        .filter(|item| item.result.status == F4Status::Pass)
+    {
+        if let Some(value) = cash_yield(item, evidence.get(&item.result.ticker)) {
+            issuer_yields
+                .entry(item.issuer.id.as_str())
+                .or_insert(value);
+        }
+    }
+    let comparables = Cohort::new(issuer_yields.into_iter().collect());
+    for item in work.iter_mut() {
+        if item.result.valuation.intrinsic_value_per_share.is_none() {
+            continue;
+        }
+        let yield_now = cash_yield(item, evidence.get(&item.result.ticker));
+        let (median, count) = comparables.median_excluding(&item.issuer.id);
+        item.result.alternatives = Alternatives {
+            fcf_spread_over_ig: yield_now.zip(ig).and_then(|(y, i)| sub(y, i)),
+            fcf_spread_over_tbill: yield_now.zip(bills).and_then(|(y, t)| sub(y, t)),
+            fcf_spread_over_median_passer: yield_now.zip(median).and_then(|(y, m)| sub(y, m)),
+            comparable_issuers: count,
+        };
+    }
+    for (work_idx, review_idx) in review_indices {
+        if let (Some(item), Some(review)) = (work.get(work_idx), reviews.get_mut(review_idx)) {
             let a = &item.result.alternatives;
             review.evidence.extend([
                 ("ig_spread".into(), fmt(a.fcf_spread_over_ig)),

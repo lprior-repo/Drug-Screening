@@ -769,8 +769,24 @@ impl LiveProvider {
             None
         };
         if let Some(pacing) = self.pacing(request.service) {
-            if let Some(detail) = pacing.reserve()? {
-                return Ok(Delivery::Throttled { detail });
+            match pacing.reserve() {
+                Ok(Some(detail)) => {
+                    if let (Some(provider), Some(control)) =
+                        (reserved_provider, durable_control.as_deref_mut())
+                    {
+                        control.finish_request(provider)?;
+                    }
+                    return Ok(Delivery::Throttled { detail });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let (Some(provider), Some(control)) =
+                        (reserved_provider, durable_control.as_deref_mut())
+                    {
+                        drop(control.finish_request(provider));
+                    }
+                    return Err(error);
+                }
             }
         } else {
             self.throttle(request.service);
@@ -893,7 +909,13 @@ impl LiveProvider {
         if let Some(pacing) = self.pacing(service) {
             pacing.apply_cooldown(until)?;
         } else {
-            self.cooldowns.insert(service, until);
+            // Monotonic cooldown: never shorten an existing deadline or clear an indefinite hold (None).
+            let merged = match (self.cooldowns.get(&service).copied(), until) {
+                (Some(None), _) | (_, None) => None,
+                (Some(Some(existing)), Some(candidate)) => Some(existing.max(candidate)),
+                (None, Some(candidate)) => Some(candidate),
+            };
+            self.cooldowns.insert(service, merged);
         }
         Ok(cooldown)
     }

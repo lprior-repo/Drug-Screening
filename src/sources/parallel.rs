@@ -24,16 +24,27 @@ pub(super) fn collect<T: Send, R: Send>(
     jobs: impl Iterator<Item = T> + Send,
     fetch: impl Fn(T, &mut Provider, &mut Collector) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
+    if workers == 0 {
+        return Err(Error::Invalid(
+            "parallel worker count must be at least 1".into(),
+        ));
+    }
     if provider.synthetic() {
         return jobs.map(|job| fetch(job, provider, collector)).collect();
     }
 
+    let worker_providers = (0..workers)
+        .filter_map(|_| provider.worker())
+        .collect::<Vec<_>>();
+    if worker_providers.is_empty() {
+        return Err(Error::Invalid("provider produced zero live workers".into()));
+    }
     let jobs = Mutex::new(jobs.enumerate());
     let stop = AtomicBool::new(false);
-    let (send, receive) = mpsc::sync_channel(workers);
+    let (send, receive) = mpsc::sync_channel(worker_providers.len());
     thread::scope(|scope| {
-        let handles = (0..workers)
-            .filter_map(|_| provider.worker())
+        let handles = worker_providers
+            .into_iter()
             .map(|provider| {
                 let send = send.clone();
                 let (jobs, stop, fetch) = (&jobs, &stop, &fetch);
@@ -46,20 +57,17 @@ pub(super) fn collect<T: Send, R: Send>(
             stop.store(true, Ordering::Relaxed);
         }
         drop(send);
-        let (mut results, failure) = receive.into_iter().fold(
+        let (mut completed, failure) = receive.into_iter().fold(
             (Vec::new(), None),
-            |(mut results, failure), (index, evidence, result)| {
-                let error = match collector.merge(evidence).and(result) {
-                    Ok(value) => {
-                        results.push((index, value));
-                        None
-                    }
-                    Err(error) => {
-                        stop.store(true, Ordering::Relaxed);
-                        Some(error)
-                    }
-                };
-                (results, failure.or(error))
+            |(mut completed, failure), (index, evidence, result)| match result {
+                Ok(value) => {
+                    completed.push((index, evidence, value));
+                    (completed, failure)
+                }
+                Err(error) => {
+                    stop.store(true, Ordering::Relaxed);
+                    (completed, failure.or(Some(error)))
+                }
             },
         );
         let failure = handles.into_iter().fold(failure, |failure, handle| {
@@ -68,8 +76,13 @@ pub(super) fn collect<T: Send, R: Send>(
         if let Some(error) = failure {
             return Err(error);
         }
-        results.sort_unstable_by_key(|(index, _)| *index);
-        Ok(results.into_iter().map(|(_, value)| value).collect())
+        completed.sort_unstable_by_key(|(index, _, _)| *index);
+        let mut results = Vec::with_capacity(completed.len());
+        for (_, evidence, value) in completed {
+            collector.merge(evidence)?;
+            results.push(value);
+        }
+        Ok(results)
     })
 }
 

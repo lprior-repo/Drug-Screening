@@ -463,11 +463,12 @@ fn aggregate(
             .collect(),
         ctx.current_evidence,
     );
-    if ctx.light_answer_hash.is_none() {
-        ctx.light_answer_hash = verified_rows
-            .iter()
-            .find(|(row, _)| row.registered.part == Part::Light)
-            .map(|(row, _)| row.hash.clone());
+    if let Some(hash) = verified_rows
+        .iter()
+        .find(|(row, _)| row.registered.part == Part::Light)
+        .map(|(row, _)| row.hash.clone())
+    {
+        ctx.light_answer_hash = Some(hash);
     }
     let verified_rows: Vec<_> = verified_rows
         .into_iter()

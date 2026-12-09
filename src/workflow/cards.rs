@@ -1053,7 +1053,7 @@ pub(super) fn explain(a: &Archive, id: &str, ticker: &str, full: Option<&Path>) 
             continue;
         }
         if is_current_answer_engine(&saved.inputs.engine)
-            && r.pack.stage == "deep"
+            && r.part == Part::Deep4
             && r.pack
                 .computed_facts
                 .get("security_ticker")
@@ -1104,7 +1104,8 @@ pub(super) fn coverage(a: &Archive, id: &str) -> Result<()> {
     let mut output_tokens = 0_u64;
     for reference in &saved.inputs.answers {
         let rec: Accepted = serde_json::from_slice(&a.read(reference)?)?;
-        if !reference.key.ends_with("/research/light") {
+        let registered: RegisteredPack = serde_json::from_slice(&a.read(&rec.registered)?)?;
+        if registered.part != Part::Light || registered.audit {
             continue;
         }
         if let (Some(input), Some(output)) = (

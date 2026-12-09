@@ -1,0 +1,16 @@
+[
+  {
+    "symbol": "FULL",
+    "companyName": "Synthetic Complete Industrial",
+    "cik": "0000000002",
+    "sector": "Industrials",
+    "industry": "Industrial - Machinery",
+    "exchange": "NASDAQ",
+    "exchangeShortName": "NASDAQ",
+    "exchangeFullName": "Synthetic Nasdaq-shaped listing",
+    "currency": "USD",
+    "isEtf": false,
+    "isActivelyTrading": true,
+    "description": "Synthetic fixture. This is not a real issuer or security."
+  }
+]

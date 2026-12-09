@@ -12,7 +12,7 @@ use super::transport::{Received, Request, Service};
 
 pub(super) struct FilingCache {
     archive: PathBuf,
-    filings: BTreeMap<String, PayloadRef>,
+    filings: BTreeMap<(String, Dataset, Option<String>), PayloadRef>,
 }
 
 impl FilingCache {
@@ -28,7 +28,7 @@ impl FilingCache {
         })
     }
 
-    fn index(snapshot: Snapshot) -> BTreeMap<String, PayloadRef> {
+    fn index(snapshot: Snapshot) -> BTreeMap<(String, Dataset, Option<String>), PayloadRef> {
         let successful = snapshot
             .attempts
             .iter()
@@ -57,13 +57,18 @@ impl FilingCache {
                 ))
             })
             .fold(
-                BTreeMap::<String, PayloadRef>::new(),
+                BTreeMap::<(String, Dataset, Option<String>), PayloadRef>::new(),
                 |mut index, receipt| {
+                    let key = (
+                        receipt.source.clone(),
+                        receipt.dataset.clone(),
+                        receipt.subject.clone(),
+                    );
                     if index
-                        .get(&receipt.source)
+                        .get(&key)
                         .is_none_or(|prior| prior.retrieved_at < receipt.retrieved_at)
                     {
-                        index.insert(receipt.source.clone(), receipt);
+                        index.insert(key, receipt);
                     }
                     index
                 },
@@ -77,12 +82,12 @@ impl FilingCache {
         {
             return Ok(None);
         }
-        let source = request.source(false);
-        let Some(entry) = self
-            .filings
-            .get(&source)
-            .filter(|entry| entry.dataset == request.dataset && entry.subject == request.subject)
-        else {
+        let key = (
+            request.source(false),
+            request.dataset.clone(),
+            request.subject.clone(),
+        );
+        let Some(entry) = self.filings.get(&key) else {
             return Ok(None);
         };
         let bytes = read_archived_payload(&self.archive, &entry.hash)?;
@@ -131,7 +136,11 @@ mod tests {
         let cache = FilingCache {
             archive: root.path().to_owned(),
             filings: BTreeMap::from([(
-                original.reference.source.clone(),
+                (
+                    original.reference.source.clone(),
+                    original.reference.dataset.clone(),
+                    original.reference.subject.clone(),
+                ),
                 original.reference.clone(),
             )]),
         };

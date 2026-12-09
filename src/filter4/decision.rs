@@ -346,30 +346,40 @@ fn precheck(
             .push("The complete value composite is outside the cheapest third".into());
         return false;
     }
-    let mut ready = true;
-    for (code, gate, approval) in gates {
-        let detail = match gate {
+    // Pass 1: definitive trap failures (Fail or declined Review) take precedence and emit no orphan ReviewItems.
+    for (code, gate, approval) in &gates {
+        match gate {
             Gate::Fail(detail) => {
                 r.status = F4Status::ValueTrap;
-                r.reasons.push(detail);
+                r.reasons.push(detail.clone());
                 return false;
             }
-            Gate::Missing(detail) => {
-                r.status = F4Status::DataIncomplete;
-                r.reasons.push(detail);
+            Gate::Review(detail)
+                if approval.is_some_and(|review| review.value == Approval::Declined) =>
+            {
+                r.status = F4Status::ValueTrap;
+                r.reasons.push(format!(
+                    "Verified review declined the {code} exception: {detail}"
+                ));
                 return false;
             }
-            Gate::Review(detail) => detail,
-            Gate::Pass(_) | Gate::NotApplicable(_) => continue,
-        };
-        if approval.is_some_and(|review| review.value == Approval::Declined) {
-            r.status = F4Status::ValueTrap;
-            r.reasons.push(format!(
-                "Verified review declined the {code} exception: {detail}"
-            ));
+            _ => {}
+        }
+    }
+    // Pass 2: missing data takes precedence over review holds.
+    for (_, gate, _) in &gates {
+        if let Gate::Missing(detail) = gate {
+            r.status = F4Status::DataIncomplete;
+            r.reasons.push(detail.clone());
             return false;
         }
-        if !approved_or_hold(r, reviews, code, approval, &detail) {
+    }
+    // Pass 3: emit Review holds only when no Fail or Missing gate fired.
+    let mut ready = true;
+    for (code, gate, approval) in gates {
+        if let Gate::Review(detail) = gate
+            && !approved_or_hold(r, reviews, code, approval, &detail)
+        {
             ready = false;
         }
     }

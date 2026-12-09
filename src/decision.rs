@@ -1439,6 +1439,8 @@ pub fn require_revised_filter4(
         .iter()
         .filter(|company| company.choices.iter().any(|choice| choice.eligible))
         .count();
+    run.coverage = coverage(&run.companies, true);
+    run.near_misses = near_misses(&run.companies, policy, true);
     Ok(())
 }
 

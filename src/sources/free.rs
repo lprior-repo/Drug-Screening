@@ -185,10 +185,11 @@ fn capture_live_inputs(
             enrich::free_entities(options, policy, provider, collector, &mut entities.issuers);
         (parallel::join(prices), parallel::join(macro_data), sec)
     });
-    let prices = prices.and_then(|(evidence, result)| collector.merge(evidence).and(result));
-    let macro_data =
-        macro_data.and_then(|(evidence, result)| collector.merge(evidence).and(result));
-    sec.and(prices).and(macro_data)
+    let (price_evidence, price_result) = prices?;
+    let (macro_evidence, macro_result) = macro_data?;
+    collector.merge(price_evidence)?;
+    collector.merge(macro_evidence)?;
+    sec.and(price_result).and(macro_result)
 }
 
 fn acquire_market_data(

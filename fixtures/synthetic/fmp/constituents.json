@@ -1,0 +1,42 @@
+[
+  {
+    "symbol": "SYN.A",
+    "name": "Synthetic Dual Class Industries",
+    "sector": "Industrials",
+    "subSector": "Industrial - Machinery",
+    "headQuarter": "SYNTHETIC",
+    "dateFirstAdded": "2026-01-01",
+    "cik": "0000000001",
+    "founded": "2000"
+  },
+  {
+    "symbol": "SYN.B",
+    "name": "Synthetic Dual Class Industries",
+    "sector": "Industrials",
+    "subSector": "Industrial - Machinery",
+    "headQuarter": "SYNTHETIC",
+    "dateFirstAdded": "2026-01-01",
+    "cik": "0000000001",
+    "founded": "2000"
+  },
+  {
+    "symbol": "FULL",
+    "name": "Synthetic Complete Industrial",
+    "sector": "Industrials",
+    "subSector": "Industrial - Machinery",
+    "headQuarter": "SYNTHETIC",
+    "dateFirstAdded": "2026-01-01",
+    "cik": "0000000002",
+    "founded": "2000"
+  },
+  {
+    "symbol": "SHORT",
+    "name": "Synthetic Short History Labs",
+    "sector": "Technology",
+    "subSector": null,
+    "headQuarter": "SYNTHETIC",
+    "dateFirstAdded": "2026-01-01",
+    "cik": null,
+    "founded": "2000"
+  }
+]

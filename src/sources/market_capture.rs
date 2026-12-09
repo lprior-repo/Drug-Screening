@@ -573,20 +573,22 @@ fn acquire_one_provider(
         MarketProvider::Eodhd => Service::Eodhd,
     };
     let price_request = request_for(service, Dataset::Prices, symbol, as_of, as_of)?;
-    let price_fetch = fetch_and_clone(provider, collector, control, &price_request)?;
+    let mut price_fetch = fetch_and_clone(provider, collector, control, &price_request)?;
     let price_status = parse_price_for_provider(
         market_provider,
         price_fetch.payload.as_ref(),
+        &mut price_fetch.status,
         symbol,
         from_date,
         as_of,
         collector,
     )?;
     let split_request = request_for(service, Dataset::Splits, symbol, from_date, as_of)?;
-    let split_fetch = fetch_and_clone(provider, collector, control, &split_request)?;
+    let mut split_fetch = fetch_and_clone(provider, collector, control, &split_request)?;
     let (splits, split_status_row) = parse_splits_for_provider(
         market_provider,
         split_fetch.payload.as_ref(),
+        &mut split_fetch.status,
         symbol,
         from_date,
         as_of,
@@ -660,11 +662,17 @@ fn fetch_and_clone(
                     collector.gaps.iter().rev().find(|gap| {
                         gap.dataset == request.dataset && gap.subject == request.subject
                     });
-                MarketRequestStatus::Failed {
-                    code: gap
-                        .map_or("provider_failure", |gap| gap.code.as_str())
-                        .into(),
-                    detail: attempt.detail.clone(),
+                if gap.is_some_and(|gap| gap.code == "rate_limited") {
+                    MarketRequestStatus::Throttled {
+                        detail: attempt.detail.clone(),
+                    }
+                } else {
+                    MarketRequestStatus::Failed {
+                        code: gap
+                            .map_or("provider_failure", |gap| gap.code.as_str())
+                            .into(),
+                        detail: attempt.detail.clone(),
+                    }
                 }
             }
             AttemptState::Success => {
@@ -780,6 +788,7 @@ fn next_calendar_day(date: &str) -> Result<String> {
 fn parse_price_for_provider(
     provider: MarketProvider,
     payload: Option<&RawPayload>,
+    request_status: &mut MarketRequestStatus,
     symbol: &str,
     from_date: &str,
     as_of: &str,
@@ -799,21 +808,27 @@ fn parse_price_for_provider(
                     as_of,
                 )),
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(Service::Fmp, Dataset::Prices, symbol, from_date, as_of)?,
                         &error,
                     )?;
-                    Ok(MarketPriceStatus::Unavailable {
-                        reason: error.to_string(),
-                    })
+                    Ok(MarketPriceStatus::Unavailable { reason: detail })
                 }
             }
         }
         MarketProvider::TwelveData => {
             let parsed = twelve_data::parse_price(payload, symbol, as_of, RequestedAdjustment::Raw);
             match parsed {
-                Ok(parsed) => price_row(&parsed),
+                Ok(parsed) => Ok(exact_price_row(price_row(&parsed)?, as_of)),
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(
                             Service::TwelveData,
@@ -824,9 +839,7 @@ fn parse_price_for_provider(
                         )?,
                         &error,
                     )?;
-                    Ok(MarketPriceStatus::Unavailable {
-                        reason: error.to_string(),
-                    })
+                    Ok(MarketPriceStatus::Unavailable { reason: detail })
                 }
             }
         }
@@ -837,13 +850,15 @@ fn parse_price_for_provider(
             match parsed {
                 Ok(parsed) => Ok(exact_price_row(price_row(&parsed)?, as_of)),
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(Service::Eodhd, Dataset::Prices, symbol, from_date, as_of)?,
                         &error,
                     )?;
-                    Ok(MarketPriceStatus::Unavailable {
-                        reason: error.to_string(),
-                    })
+                    Ok(MarketPriceStatus::Unavailable { reason: detail })
                 }
             }
         }
@@ -853,6 +868,7 @@ fn parse_price_for_provider(
 fn parse_splits_for_provider(
     provider: MarketProvider,
     payload: Option<&RawPayload>,
+    request_status: &mut MarketRequestStatus,
     symbol: &str,
     from_date: &str,
     as_of: &str,
@@ -902,6 +918,10 @@ fn parse_splits_for_provider(
                     ))
                 }
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(Service::Fmp, Dataset::Splits, symbol, from_date, as_of)?,
                         &error,
@@ -910,7 +930,7 @@ fn parse_splits_for_provider(
                         Vec::new(),
                         MarketSplitStatus {
                             state: MarketSplitState::Unavailable,
-                            detail: Some(error.to_string()),
+                            detail: Some(detail),
                             requested_from: Some(from_date.into()),
                             requested_through: as_of.into(),
                             complete: false,
@@ -927,6 +947,10 @@ fn parse_splits_for_provider(
                     split_status(&parsed.status, &parsed.coverage),
                 )),
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(
                             Service::TwelveData,
@@ -941,7 +965,7 @@ fn parse_splits_for_provider(
                         Vec::new(),
                         MarketSplitStatus {
                             state: MarketSplitState::Unavailable,
-                            detail: Some(error.to_string()),
+                            detail: Some(detail),
                             requested_from: Some(from_date.into()),
                             requested_through: as_of.into(),
                             complete: false,
@@ -959,6 +983,10 @@ fn parse_splits_for_provider(
                     split_status(&parsed.status, &parsed.coverage),
                 )),
                 Err(error) => {
+                    let detail = error.to_string();
+                    *request_status = MarketRequestStatus::ParseFailed {
+                        detail: detail.clone(),
+                    };
                     collector.parse_gap(
                         &request_for(Service::Eodhd, Dataset::Splits, symbol, from_date, as_of)?,
                         &error,
@@ -967,7 +995,7 @@ fn parse_splits_for_provider(
                         Vec::new(),
                         MarketSplitStatus {
                             state: MarketSplitState::Unavailable,
-                            detail: Some(error.to_string()),
+                            detail: Some(detail),
                             requested_from: Some(from_date.into()),
                             requested_through: as_of.into(),
                             complete: false,
