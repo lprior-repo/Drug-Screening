@@ -62,6 +62,9 @@ impl<'a> Collector<'a> {
         request: &Request,
         control: Option<&mut dyn DurableRequestControl>,
     ) -> Result<Option<usize>> {
+        if self.max_attempts == 0 || self.max_attempts > 3 {
+            return Err(Error::Invalid("max_attempts must be within 1..=3".into()));
+        }
         let source = request.source(provider.synthetic());
         let mut control = control;
         for attempt in 1..=3_u32 {
@@ -251,11 +254,55 @@ impl<'a> Collector<'a> {
 
     /// Commit a completed worker's evidence in capture order.
     pub fn merge(&mut self, other: Collector<'_>) -> Result<()> {
+        if other.staging.is_some() && !other.references.is_empty() && other.payloads.is_empty() {
+            return Err(Error::Invalid("cannot merge a disk-staged worker collector".into()));
+        }
         self.attempts
             .len()
             .checked_add(other.attempts.len())
             .filter(|count| *count < MAX_ATTEMPTS_RECORDED)
             .ok_or_else(|| Error::Limit("recorded fetch-attempt count".into()))?;
+        self.gaps
+            .len()
+            .checked_add(other.gaps.len())
+            .filter(|count| *count <= crate::model::MAX_GAPS)
+            .ok_or_else(|| Error::Limit("recorded gap count".into()))?;
+        let max_bytes = if self.staging.is_some() {
+            MAX_STAGED_CAPTURE_BYTES
+        } else {
+            MAX_SNAPSHOT_PAYLOAD_BYTES
+        };
+        let next_refs = self
+            .references
+            .len()
+            .checked_add(other.payloads.len())
+            .ok_or_else(|| Error::Limit("payload attribution count overflow".into()))?;
+        if next_refs > MAX_PAYLOADS {
+            return Err(Error::Limit(
+                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
+            ));
+        }
+        let added_bytes = other.payloads.iter().try_fold(0_u64, |acc, p| {
+            acc.checked_add(p.reference.bytes)
+                .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))
+        })?;
+        let next_bytes = self
+            .bytes
+            .checked_add(added_bytes)
+            .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
+        if next_bytes > max_bytes {
+            return Err(Error::Limit(
+                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
+            ));
+        }
+        self.references
+            .try_reserve(other.payloads.len())
+            .map_err(|_| Error::Limit("payload reference allocation".into()))?;
+        if self.staging.is_none() {
+            self.payloads
+                .try_reserve(other.payloads.len())
+                .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
+        }
         self.attempts
             .try_reserve(other.attempts.len())
             .map_err(|_| Error::Limit("attempt allocation".into()))?;

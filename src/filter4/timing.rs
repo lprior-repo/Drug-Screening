@@ -46,6 +46,7 @@ pub(super) fn trend_ranks(
         .filter_map(|r| {
             r.trend
                 .state
+                .filter(|state| matches!(state, TimingState::Weak | TimingState::WaitForStabilization))
                 .map(|state| ((r.issuer_id.as_str(), r.ticker.as_str()), state))
         })
         .collect();

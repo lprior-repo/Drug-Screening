@@ -546,11 +546,13 @@ fn decide(
             excluded.map_or("", |x| x.reason.as_str())
         ));
         Status::Excluded
-    } else if !m.complete || price.is_none() || r.is_some_and(|x| !x.passed) || recon_pending {
+    } else if !m.complete || price.is_none() {
         Status::DataIncomplete
     } else if !rejected.is_empty() {
         reasons.push(hard_stop_reason(&rejected));
         Status::Rejected
+    } else if r.is_some_and(|x| !x.passed) || recon_pending {
+        Status::DataIncomplete
     } else if e.is_none_or(|x| !x.light_complete || !x.light_fresh || !x.light_pass) {
         reasons.push("current-filing light card missing, stale, or incomplete".into());
         Status::NeedsResearch
@@ -1439,6 +1441,8 @@ pub fn require_revised_filter4(
         .iter()
         .filter(|company| company.choices.iter().any(|choice| choice.eligible))
         .count();
+    run.coverage = coverage(&run.companies, true);
+    run.near_misses = near_misses(&run.companies, policy, true);
     Ok(())
 }
 

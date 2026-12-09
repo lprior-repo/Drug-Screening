@@ -1571,7 +1571,7 @@ impl MarketEvidenceStore {
     /// Clears a timed or indefinite provider hold after operator review.
     pub fn clear_cooldown(&mut self, provider: MarketProvider) -> Result<()> {
         self.connection.execute(
-            "UPDATE request_control SET cooldown_until=NULL,cooldown_indefinite=0 WHERE provider=?1",
+            "UPDATE request_control SET cooldown_until=NULL,cooldown_indefinite=0,reservation_until=NULL,reservation_token=NULL WHERE provider=?1",
             [provider.id()],
         )?;
         self.active_reservations.remove(&provider);
@@ -1744,6 +1744,9 @@ fn calculate_roster_status_from_rows(rows: &[RosterDbRow]) -> Result<RosterStatu
 }
 
 fn roster_status_from_states(states: &[String]) -> Result<RosterStatus> {
+    if states.is_empty() {
+        return Ok(RosterStatus::Incomplete);
+    }
     if states.iter().any(|state| state == "pending") {
         return Ok(RosterStatus::Incomplete);
     }

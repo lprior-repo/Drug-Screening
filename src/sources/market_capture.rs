@@ -660,11 +660,17 @@ fn fetch_and_clone(
                     collector.gaps.iter().rev().find(|gap| {
                         gap.dataset == request.dataset && gap.subject == request.subject
                     });
-                MarketRequestStatus::Failed {
-                    code: gap
-                        .map_or("provider_failure", |gap| gap.code.as_str())
-                        .into(),
-                    detail: attempt.detail.clone(),
+                if gap.is_some_and(|gap| gap.code == "rate_limited") {
+                    MarketRequestStatus::Throttled {
+                        detail: attempt.detail.clone(),
+                    }
+                } else {
+                    MarketRequestStatus::Failed {
+                        code: gap
+                            .map_or("provider_failure", |gap| gap.code.as_str())
+                            .into(),
+                        detail: attempt.detail.clone(),
+                    }
                 }
             }
             AttemptState::Success => {

@@ -50,6 +50,7 @@ pub(super) fn apply(path: &Path, data: &mut Snapshot, stage: &mut StagingStore) 
         &data.captured_at,
         bytes,
     )?;
+    let mut staged_annuals = issuer.annuals.clone();
     let mut seen = BTreeSet::new();
     for fact in supplement.facts {
         if ![
@@ -80,8 +81,7 @@ pub(super) fn apply(path: &Path, data: &mut Snapshot, stage: &mut StagingStore) 
                     .into(),
             ));
         }
-        let year = issuer
-            .annuals
+        let year = staged_annuals
             .iter_mut()
             .find(|y| y.period_end == fact.period_end && y.currency == fact.currency)
             .ok_or_else(|| {
@@ -106,6 +106,7 @@ pub(super) fn apply(path: &Path, data: &mut Snapshot, stage: &mut StagingStore) 
         }});
     }
     let reference = stage.put_payload(&raw)?;
+    issuer.annuals = staged_annuals;
     data.attempts.push(FetchAttempt {
         source: reference.source.clone(),
         dataset: reference.dataset.clone(),

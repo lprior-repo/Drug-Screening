@@ -106,6 +106,7 @@ fn compute_with_semantics(
         };
         let mut context = context;
         let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &mut context, false)?;
+        context.light_answer_hash = None;
         let audit = aggregate(accepted.get(&(iss.id.clone(), true)), &mut context, true)?;
         cards.insert(item.ticker.clone(), regular);
         if audit.deep_complete {

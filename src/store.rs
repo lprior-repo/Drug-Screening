@@ -132,8 +132,7 @@ CREATE TABLE IF NOT EXISTS snapshot_gaps (
     PRIMARY KEY(snapshot_id, subject, dataset, code, detail)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS gaps_lookup ON snapshot_gaps(subject, dataset, code);
-CREATE TABLE IF NOT EXISTS store_migrations (version INTEGER PRIMARY KEY);
-PRAGMA user_version = 3;";
+CREATE TABLE IF NOT EXISTS store_migrations (version INTEGER PRIMARY KEY);";
 
 /// An opened snapshot store. Only `open` grants a private write capability.
 pub struct Store {
@@ -2578,6 +2577,7 @@ fn sync_directory(directory: &Path, _capability: &WriteCapability) -> Result<()>
 
 fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) -> Result<()> {
     connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2586,6 +2586,9 @@ fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) 
         return Err(Error::Invalid("unsupported store database version".into()));
     }
     transaction.execute_batch(SCHEMA)?;
+    if version == 0 {
+        transaction.pragma_update(None, "user_version", DATABASE_VERSION)?;
+    }
     transaction.commit()?;
     validate_database_version(connection)
 }
@@ -2619,10 +2622,13 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
         }
         index_snapshot_parts(connection, &snapshot, &bytes, &id)?;
     }
-    connection.execute(
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT OR IGNORE INTO store_migrations(version) VALUES (3)",
         [],
     )?;
+    tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+    tx.commit()?;
     Ok(())
 }
 

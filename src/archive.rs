@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS artifact_hash ON artifacts(hash);
 CREATE TABLE IF NOT EXISTS current_artifacts (
   kind TEXT NOT NULL, artifact_key TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0),
-  PRIMARY KEY(kind, artifact_key)
+  PRIMARY KEY(kind, artifact_key),
+  FOREIGN KEY(kind, artifact_key, version) REFERENCES artifacts(kind, artifact_key, version)
 ) WITHOUT ROWID;
 PRAGMA user_version = 1;";
 
@@ -100,6 +101,7 @@ impl Archive {
                 "unsupported archive schema version".into(),
             ));
         }
+        connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "DELETE")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.execute_batch(SCHEMA)?;
@@ -380,6 +382,9 @@ impl Archive {
 
     /// Selects one existing version as the current version for its kind and key.
     pub fn select_current(&mut self, kind: ArtifactKind, key: &str, hash: &str) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Invalid("archive is read-only".into()));
+        }
         validate_key(key)?;
         validate_hash(hash)?;
         let tx = self
@@ -404,6 +409,9 @@ impl Archive {
         key: &str,
         version: u64,
     ) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Invalid("archive is read-only".into()));
+        }
         validate_key(key)?;
         let version_sql = i64::try_from(version)
             .map_err(|_| Error::Invalid("invalid artifact version".into()))?;
@@ -425,22 +433,36 @@ impl Archive {
     /// Returns the selected version, if one has been selected.
     pub fn current(&self, kind: ArtifactKind, key: &str) -> Result<Option<ArtifactRef>> {
         validate_key(key)?;
-        let version: Option<i64> = self
+        let row = self
             .connection
             .query_row(
-                "SELECT version FROM current_artifacts WHERE kind=?1 AND artifact_key=?2",
+                "SELECT a.version, a.hash, a.source_fingerprint, a.bytes FROM current_artifacts c JOIN artifacts a ON a.kind=c.kind AND a.artifact_key=c.artifact_key AND a.version=c.version WHERE c.kind=?1 AND c.artifact_key=?2",
                 params![kind.as_str(), key],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .optional()?;
-        match version {
-            Some(version) => Ok(Some(find_version(
-                &self.connection,
-                kind,
-                key,
-                u64::try_from(version)
-                    .map_err(|_| Error::Integrity("invalid current artifact version".into()))?,
-            )?)),
+        match row {
+            Some((version, hash, source_fingerprint, bytes)) => {
+                let reference = ArtifactRef {
+                    kind,
+                    key: key.into(),
+                    version: u64::try_from(version)
+                        .map_err(|_| Error::Integrity("invalid current artifact version".into()))?,
+                    hash,
+                    source_fingerprint,
+                    bytes: u64::try_from(bytes)
+                        .map_err(|_| Error::Integrity("invalid artifact size".into()))?,
+                };
+                validate_artifact_ref(&reference)?;
+                Ok(Some(reference))
+            }
             None => Ok(None),
         }
     }

@@ -164,10 +164,12 @@ pub(super) fn standard_value(
         v.epv_per_share
     };
     let (value, lens) = match (per_share(supported_floor), earning_value) {
-        (Some(floor), ev) if ev.is_none_or(|e| floor > e) => {
+        (Some(floor), ev) if floor > Decimal::ZERO && ev.is_none_or(|e| floor > e) => {
             (Some(floor), "verified realizable NCAV")
         }
-        (_, value) if v.growth_allowed => (value, "growth value (verified Filter 6)"),
+        (_, Some(value)) if v.growth_allowed && value > Decimal::ZERO => {
+            (Some(value), "growth value (verified Filter 6)")
+        }
         (_, Some(value)) if value > Decimal::ZERO => {
             (Some(value), "earnings power value (no growth)")
         }

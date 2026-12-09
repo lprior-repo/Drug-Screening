@@ -786,7 +786,7 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
         .checked_mul(providers.len())
         .and_then(|count| count.checked_mul(2))
         .ok_or_else(|| Error::Limit("market roster request estimate overflow".into()))?;
-    if request_budget < maximum_requests || request_budget == 0 {
+    if request_budget < maximum_requests || (maximum_requests > 0 && request_budget == 0) {
         return Err(Error::Invalid(format!(
             "--request-budget must cover at least {maximum_requests} possible provider requests for this roster"
         )));
@@ -813,14 +813,15 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
     };
     let roster_id = archive.begin_roster(&definition)?;
     let mut stored = archive.roster(&roster_id)?;
-    let mut receipt_by_symbol = BTreeMap::<String, (RosterRowState, String, Option<String>)>::new();
+    let mut receipt_by_symbol =
+        BTreeMap::<String, (RosterRowState, Option<String>, Option<String>)>::new();
     for row in &stored.rows {
         if row.state == RosterRowState::Captured
             && let Some(receipt) = row.receipt_id.as_ref()
         {
             receipt_by_symbol.insert(
                 row.symbol.clone(),
-                (RosterRowState::Captured, receipt.clone(), None),
+                (RosterRowState::Captured, Some(receipt.clone()), None),
             );
         }
     }
@@ -864,7 +865,7 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                 &roster_id,
                 ordinal,
                 *state,
-                Some(existing),
+                existing.as_deref(),
                 reason.as_deref(),
                 captured_at,
             )?;
@@ -915,7 +916,10 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                     reason.as_deref(),
                     captured_at,
                 )?;
-                receipt_by_symbol.insert(parsed.member.symbol.clone(), (state, receipt, reason));
+                receipt_by_symbol.insert(
+                    parsed.member.symbol.clone(),
+                    (state, Some(receipt), reason),
+                );
             }
             Err(error) => {
                 let detail = sanitize_market_error(&error.to_string());
@@ -927,6 +931,10 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                     Some(&detail),
                     captured_at,
                 )?;
+                receipt_by_symbol.insert(
+                    parsed.member.symbol.clone(),
+                    (RosterRowState::Failed, None, Some(detail)),
+                );
             }
         }
         stored = archive.roster(&roster_id)?;

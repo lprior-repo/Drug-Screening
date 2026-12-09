@@ -445,19 +445,27 @@ pub fn qualify(
                     gap.starts_with("annual_report_amendment_without_requested_section:")
                         || gap.starts_with("annual_report_amendment_chronology_ambiguous:")
                 });
-                if amendment_unresolved {
+                let acceptable = crate::research::group_source_evidence_acceptable(pack);
+                if amendment_unresolved || !acceptable {
                     extracted_sources.retain(|source| source != "annual_report");
                 }
-                let source_failures = if amendment_unresolved {
-                    vec![(
+                let mut source_failures = Vec::new();
+                if amendment_unresolved {
+                    source_failures.push((
                         "annual_report".to_string(),
                         Error::NotFound(
                             "annual amendment excerpt is absent or amendment chronology is unresolved".into(),
                         ),
-                    )]
-                } else {
-                    Vec::new()
-                };
+                    ));
+                }
+                if !acceptable {
+                    source_failures.push((
+                        "annual_report".to_string(),
+                        Error::NotFound(
+                            "annual excerpt does not satisfy this group's source evidence contract".into(),
+                        ),
+                    ));
+                }
                 (extracted_sources, source_failures, pack.sections.len())
             } else {
                 (Vec::new(), Vec::new(), 0)

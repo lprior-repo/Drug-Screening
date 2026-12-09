@@ -235,7 +235,7 @@ fn reconcile_companyfacts_for_accession_inner(
             strict_latest_conflicts,
         };
         let (filing, filing_reason) = if combine {
-            (sum_concepts(us_gaap, concepts, query), None)
+            sum_concepts(us_gaap, concepts, query)
         } else {
             select_concepts(us_gaap, concepts, query)
         };
@@ -304,19 +304,26 @@ fn sum_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
     query: FactQuery<'_>,
-) -> Option<Decimal> {
+) -> (Option<Decimal>, Option<String>) {
     let mut sum = Decimal::ZERO;
     let mut found = false;
     for (concept, _) in concepts {
         let (amount, conflicted) = fact_value(taxonomy, concept, query);
         if conflicted {
-            return None;
+            return (
+                None,
+                Some("SEC companyfacts concept has conflicting values for this period".into()),
+            );
         }
-        let amount = amount?;
-        sum = sum.checked_add(amount)?;
-        found = true;
+        if let Some(amount) = amount {
+            let Some(next) = sum.checked_add(amount) else {
+                return (None, Some("SEC companyfacts sum overflowed".into()));
+            };
+            sum = next;
+            found = true;
+        }
     }
-    found.then_some(sum)
+    (found.then_some(sum), None)
 }
 
 fn select_concepts(
@@ -419,7 +426,7 @@ fn fact_value(
             value
         } else {
             let Some(raw_value) = row.get("val") else {
-                return (None, false);
+                continue;
             };
             let Some(value) = decimal_value(raw_value) else {
                 continue;
