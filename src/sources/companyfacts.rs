@@ -568,7 +568,7 @@ pub fn map_companyfacts_annual_with_documents(
             notice.non_reliance
                 && notice.filing_date > filing.filing_date
                 && notice.filing_date.as_str() <= as_of
-                && !documents::resolved_notice(&documents, filings, notice)
+                && !documents::resolved_notice(&documents, filings, notice, &period_end)
         });
         if unbound_non_reliance {
             result.gaps.push(CompanyFactsMappingGap {
@@ -627,9 +627,14 @@ pub fn map_companyfacts_annual_with_documents(
             });
         }
         let mut fields = BTreeMap::new();
-        let currency = gaap
-            .and_then(|taxonomy| infer_currency(taxonomy, filing, &period_end, as_of))
-            .or_else(|| annual_cash.currency(filing, &period_end));
+        let currency = match gaap
+            .map(|taxonomy| infer_currency_status(taxonomy, filing, &period_end, as_of))
+            .unwrap_or(CurrencyInference::Absent)
+        {
+            CurrencyInference::Single(unit) => Some(unit),
+            CurrencyInference::Absent => annual_cash.currency(filing, &period_end),
+            CurrencyInference::Ambiguous => None,
+        };
         let duration_starts = gaap.map_or_else(BTreeSet::new, |taxonomy| {
             period_duration_starts(taxonomy, filing, &period_end, currency.as_deref(), as_of)
         });
@@ -1105,17 +1110,27 @@ fn financial_anchor_present(
     !primary_currencies(gaap, filing, period_end, as_of).is_empty()
 }
 
-fn infer_currency(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CurrencyInference {
+    Single(String),
+    Absent,
+    Ambiguous,
+}
+
+fn infer_currency_status(
     gaap: &Map<String, Value>,
     filing: &FilingChoice,
     period_end: &str,
     as_of: &str,
-) -> Option<String> {
+) -> CurrencyInference {
     let units = primary_currencies(gaap, filing, period_end, as_of);
-    if units.len() == 1 {
-        units.into_iter().next()
-    } else {
-        None
+    match units.len() {
+        0 => CurrencyInference::Absent,
+        1 => units
+            .into_iter()
+            .next()
+            .map_or(CurrencyInference::Absent, CurrencyInference::Single),
+        _ => CurrencyInference::Ambiguous,
     }
 }
 

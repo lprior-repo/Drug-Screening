@@ -1642,7 +1642,7 @@ fn extract_proxy_filter6_sections(html: &str, max_bytes: usize) -> Result<Vec<Ev
             // locations remain verifiable after inserting the neutral title.
             start_line: line.saturating_sub(1).max(1),
             end_line: end_line.max(line.saturating_sub(1).max(1).saturating_add(1)),
-            source: "annual_report".into(),
+            source: "proxy".into(),
             source_reference: String::new(),
             text,
         });
@@ -4044,6 +4044,7 @@ impl EvidencePack {
         for amendment in &amendments {
             if amendment.reference.is_empty()
                 || amendment.reference.len() > 2_048
+                || amendment.reference == input.filing_id
                 || amendment.html.len() > 32 * 1024 * 1024
                 || !is_sha256(&amendment.hash)
                 || !amendment_references.insert(amendment.reference.as_str())
@@ -4055,6 +4056,7 @@ impl EvidencePack {
             }
         }
         let scope: BTreeSet<u8> = input.group_filters.iter().copied().collect();
+        let canonical_filters: Vec<u8> = scope.iter().copied().collect();
         let questions: Vec<&Question> = registry
             .stage_questions(&input.stage)
             .into_iter()
@@ -4121,7 +4123,7 @@ impl EvidencePack {
             if input.current_extraction
                 && !current_annual_source_acceptable(
                     &input.stage,
-                    &input.group_filters,
+                    &canonical_filters,
                     &extracted.iter().collect::<Vec<_>>(),
                 )
             {
@@ -4181,7 +4183,7 @@ impl EvidencePack {
                 if input.current_extraction
                     && !current_annual_source_acceptable(
                         &input.stage,
-                        &input.group_filters,
+                        &canonical_filters,
                         &extracted.iter().collect::<Vec<_>>(),
                     )
                 {
@@ -4212,6 +4214,11 @@ impl EvidencePack {
                 .proxy_id
                 .as_deref()
                 .ok_or_else(|| Error::NotFound("proxy source identifier missing".into()))?;
+            if proxy_id.is_empty() || proxy_id.len() > 2_048 {
+                return Err(Error::Invalid(
+                    "proxy source identifier is empty or exceeds size bound".into(),
+                ));
+            }
             for section in &mut extracted {
                 section.source = "proxy".into();
                 section.source_reference = proxy_id.into();
@@ -4286,6 +4293,15 @@ impl EvidencePack {
                 },
             )?
         };
+        if input.stage != "deep" {
+            pack.questions.retain(|q| scope.contains(&q.filter));
+            if pack.questions.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "stage {} scope matches no registered questions",
+                    input.stage
+                )));
+            }
+        }
         pack.scope_filters = scope.into_iter().collect();
         pack.source_refs = source_refs;
         pack.extraction_gaps = extraction_gaps;

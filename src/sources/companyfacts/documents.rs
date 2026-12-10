@@ -274,19 +274,13 @@ pub(super) fn resolved_notice(
     documents: &BTreeMap<String, FilingDocument<'_>>,
     filings: &[FilingEvidence],
     notice: &FilingEvidence,
+    period_end: &str,
 ) -> bool {
     filings.iter().any(|filing| {
         filing.filing_date == notice.filing_date
-            && documents.get(&filing.accession).is_some_and(|document| {
-                filings
-                    .iter()
-                    .filter_map(|previous| {
-                        super::is_annual_form(&previous.form)
-                            .then_some(previous.report_date.as_deref())
-                            .flatten()
-                    })
-                    .any(|period| document.restates(period))
-            })
+            && documents
+                .get(&filing.accession)
+                .is_some_and(|document| document.restates(period_end))
     })
 }
 
@@ -564,5 +558,56 @@ mod payout_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn resolved_notice_is_scoped_to_specific_restated_period() {
+        let filing_2024 = FilingEvidence {
+            form: "10-K".into(),
+            accession: "0001-25-000001".into(),
+            filing_date: "2025-02-20".into(),
+            report_date: Some("2024-12-31".into()),
+            primary_document: "k24.htm".into(),
+            non_reliance: false,
+            amended_annual: false,
+            items: None,
+        };
+        let filing_2025 = FilingEvidence {
+            form: "10-K".into(),
+            accession: "0001-26-000001".into(),
+            filing_date: "2026-02-20".into(),
+            report_date: Some("2025-12-31".into()),
+            primary_document: "k25.htm".into(),
+            non_reliance: false,
+            amended_annual: false,
+            items: None,
+        };
+        let notice = FilingEvidence {
+            form: "8-K".into(),
+            accession: "0001-26-000002".into(),
+            filing_date: "2026-02-20".into(),
+            report_date: None,
+            primary_document: "k8.htm".into(),
+            non_reliance: true,
+            amended_annual: false,
+            items: Some("4.02".into()),
+        };
+        let filings = vec![filing_2024, filing_2025.clone(), notice.clone()];
+        let doc = FilingDocument {
+            hash: "0".repeat(64),
+            filing: FilingChoice::from(&filing_2025),
+            issuer_cik: "0000000001".into(),
+            note: "our previously issued financial statements for the year ended december 31, 2024 should no longer be relied upon. this filing includes restated consolidated financial statements as of and for the year ended december 31, 2024.".into(),
+            no_common_dividends: None,
+            html: "",
+        };
+        let documents = BTreeMap::from([(filing_2025.accession.clone(), doc)]);
+        assert!(resolved_notice(&documents, &filings, &notice, "2024-12-31"));
+        assert!(!resolved_notice(
+            &documents,
+            &filings,
+            &notice,
+            "2023-12-31"
+        ));
     }
 }

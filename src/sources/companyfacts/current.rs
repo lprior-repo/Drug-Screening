@@ -57,9 +57,9 @@ pub(super) fn current_balance(
         other.0 == period_end && other.1 == filing_date && other.2.accession != selected.accession
     }) || filings.iter().any(|filing| {
         filing.non_reliance
-            && filing.filing_date.as_str() > filing_date.as_str()
+            && filing.filing_date.as_str() >= filing_date.as_str()
             && filing.filing_date.as_str() <= as_of
-            && !super::documents::resolved_notice(documents, filings, filing)
+            && !super::documents::resolved_notice(documents, filings, filing, period_end)
     }) {
         return None;
     }
@@ -81,12 +81,17 @@ pub(super) fn current_balance(
         })
         .flatten();
     let asset_statement = inline.as_ref().or(independently_scoped_assets.as_ref());
-    let reported = super::infer_currency(gaap, &filing, period_end, as_of);
+    let reported = super::infer_currency_status(gaap, &filing, period_end, as_of);
     let currency = match (reported, asset_statement) {
-        (Some(reported), Some(statement)) if reported != statement.currency => return None,
-        (Some(reported), _) => reported,
-        (None, Some(statement)) => statement.currency.clone(),
-        (None, None) => return None,
+        (super::CurrencyInference::Ambiguous, _) => return None,
+        (super::CurrencyInference::Single(reported), Some(statement))
+            if reported != statement.currency =>
+        {
+            return None;
+        }
+        (super::CurrencyInference::Single(reported), _) => reported,
+        (super::CurrencyInference::Absent, Some(statement)) => statement.currency.clone(),
+        (super::CurrencyInference::Absent, None) => return None,
     };
     let scope = Scope {
         gaap,

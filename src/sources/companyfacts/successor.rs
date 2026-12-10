@@ -116,10 +116,33 @@ pub fn map_xom_successor_history(
         evidence.predecessor_documents,
         PREDECESSOR_CUTOFF,
     )?;
+    let predecessor_unresolved_non_reliance = mapped.gaps.iter().any(|gap| {
+        gap.period_end == "2025-12-31"
+            && gap.code == "sec_companyfacts_non_reliance_scope_unresolved"
+    });
+    let successor_unresolved_non_reliance = issuer.filings.iter().any(|notice| {
+        notice.non_reliance
+            && notice.filing_date.as_str() >= XOM_SUCCESSION_DATE
+            && notice.filing_date.as_str() <= as_of
+            && !documents::resolved_notice(
+                &successor_documents,
+                &issuer.filings,
+                notice,
+                "2025-12-31",
+            )
+    });
     let Some(latest) = mapped.sec_annuals.last_mut() else {
         return Ok(None);
     };
-    if latest.period_end != "2025-12-31" || latest.currency != "USD" {
+    if latest.period_end != "2025-12-31"
+        || latest.currency != "USD"
+        || predecessor_unresolved_non_reliance
+        || successor_unresolved_non_reliance
+        || !latest
+            .fields
+            .values()
+            .any(|field| field.state == SecFactState::Value)
+    {
         return Ok(None);
     }
     latest.current_balance = Some(balance);

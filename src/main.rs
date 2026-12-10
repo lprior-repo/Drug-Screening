@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 // Clap emits a large stack-frame `Subcommand` adapter for this complete CLI.
-#![allow(unknown_lints, clippy::large_stack_frames)]
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

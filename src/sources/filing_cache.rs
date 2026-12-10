@@ -10,16 +10,18 @@ use crate::store::{Store, read_archived_payload};
 
 use super::transport::{Received, Request, Service};
 
+type FilingIndex = BTreeMap<(String, Dataset, Option<String>), PayloadRef>;
+
 pub(super) struct FilingCache {
     archive: PathBuf,
-    filings: BTreeMap<(String, Dataset, Option<String>), PayloadRef>,
+    filings: FilingIndex,
 }
 
 impl FilingCache {
     pub(super) fn open(archive: &Path) -> Result<Self> {
         let store = Store::open_read_only(archive)?;
         let filings = match store.latest_live_snapshot()? {
-            Some(id) => Self::index(store.verify_manifest(&id)?),
+            Some(id) => Self::index(store.verify_manifest(&id)?)?,
             None => BTreeMap::new(),
         };
         Ok(Self {
@@ -28,7 +30,7 @@ impl FilingCache {
         })
     }
 
-    fn index(snapshot: Snapshot) -> BTreeMap<(String, Dataset, Option<String>), PayloadRef> {
+    fn index(snapshot: Snapshot) -> Result<FilingIndex> {
         let successful = snapshot
             .attempts
             .iter()
@@ -42,7 +44,8 @@ impl FilingCache {
                 ))
             })
             .collect::<BTreeSet<_>>();
-        snapshot
+        let mut index = BTreeMap::<(String, Dataset, Option<String>), PayloadRef>::new();
+        for receipt in snapshot
             .payloads
             .into_iter()
             .filter(|receipt| {
@@ -56,23 +59,23 @@ impl FilingCache {
                     receipt.hash.as_str(),
                 ))
             })
-            .fold(
-                BTreeMap::<(String, Dataset, Option<String>), PayloadRef>::new(),
-                |mut index, receipt| {
-                    let key = (
-                        receipt.source.clone(),
-                        receipt.dataset.clone(),
-                        receipt.subject.clone(),
-                    );
-                    if index
-                        .get(&key)
-                        .is_none_or(|prior| prior.retrieved_at < receipt.retrieved_at)
-                    {
-                        index.insert(key, receipt);
-                    }
-                    index
-                },
-            )
+        {
+            let key = (
+                receipt.source.clone(),
+                receipt.dataset.clone(),
+                receipt.subject.clone(),
+            );
+            let replace = match index.get(&key) {
+                None => true,
+                Some(prior) => {
+                    parse_rfc3339(&prior.retrieved_at)? < parse_rfc3339(&receipt.retrieved_at)?
+                }
+            };
+            if replace {
+                index.insert(key, receipt);
+            }
+        }
+        Ok(index)
     }
 
     pub(super) fn find(&self, request: &Request) -> Result<Option<Received>> {
@@ -101,6 +104,16 @@ impl FilingCache {
             retrieved_at: entry.retrieved_at.clone(),
         }))
     }
+}
+
+fn parse_rfc3339(value: &str) -> Result<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).map_err(
+        |_| {
+            Error::Integrity(format!(
+                "cached SEC filing receipt has invalid timestamp {value}"
+            ))
+        },
+    )
 }
 
 fn is_primary_filing(dataset: &Dataset, source: &str) -> bool {
@@ -243,7 +256,7 @@ mod tests {
         };
         let cache = FilingCache {
             archive: root.path().to_owned(),
-            filings: FilingCache::index(snapshot),
+            filings: FilingCache::index(snapshot)?,
         };
         assert_eq!(cache.filings.len(), 3);
         for expected in [&p1, &p2, &p3] {
@@ -259,6 +272,87 @@ mod tests {
                 .ok_or_else(|| Error::Integrity("expected cache hit".into()))?;
             assert_eq!(hit.bytes, expected.bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn index_orders_retrieved_at_by_rfc3339_instant_not_lexicographic_string() -> Result<()> {
+        let endpoint = "Archives/edgar/data/123/000000012326000001/subsec.htm";
+        let source = format!("sec/{endpoint}");
+        let older_whole_second = RawPayload::new(
+            &source,
+            Dataset::AnnualReport,
+            Some("cik:0000000123".into()),
+            "2026-12-03T12:00:00Z",
+            b"<html>older</html>".to_vec(),
+        )?;
+        let newer_subsecond = RawPayload::new(
+            &source,
+            Dataset::AnnualReport,
+            Some("cik:0000000123".into()),
+            "2026-12-03T12:00:00.123456789Z",
+            b"<html>newer subsecond</html>".to_vec(),
+        )?;
+        let newest_offset = RawPayload::new(
+            &source,
+            Dataset::AnnualReport,
+            Some("cik:0000000123".into()),
+            "2026-12-03T11:00:00-05:00",
+            b"<html>newest offset (16:00Z)</html>".to_vec(),
+        )?;
+        let make_attempt = |p: &RawPayload| crate::model::FetchAttempt {
+            source: p.reference.source.clone(),
+            dataset: p.reference.dataset.clone(),
+            subject: p.reference.subject.clone(),
+            state: AttemptState::Success,
+            payload_hash: Some(p.reference.hash.clone()),
+            detail: "ok".into(),
+        };
+        let make_snap = |payloads: Vec<&RawPayload>| Snapshot {
+            schema_version: crate::model::SCHEMA_VERSION,
+            producer_version: crate::ENGINE_VERSION.into(),
+            as_of: "2026-12-04".into(),
+            captured_at: "2026-12-04T00:00:00Z".into(),
+            mode: crate::model::SnapshotMode::Live,
+            policy_hash: "0".repeat(64),
+            derived_from_snapshot: None,
+            universe: crate::model::Universe {
+                source: "test".into(),
+                membership_complete: true,
+                cross_check: "none".into(),
+                etf_only: Vec::new(),
+                feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
+            },
+            issuers: Vec::new(),
+            securities: Vec::new(),
+            macro_series: Vec::new(),
+            payloads: payloads.iter().map(|p| p.reference.clone()).collect(),
+            attempts: payloads.iter().map(|p| make_attempt(p)).collect(),
+            gaps: Vec::new(),
+            financial_basis: None,
+        };
+        let key = (
+            source.clone(),
+            Dataset::AnnualReport,
+            Some("cik:0000000123".into()),
+        );
+        let subsec_index =
+            FilingCache::index(make_snap(vec![&older_whole_second, &newer_subsecond]))?;
+        assert_eq!(
+            subsec_index.get(&key).map(|r| r.hash.as_str()),
+            Some(newer_subsecond.reference.hash.as_str())
+        );
+        let offset_index = FilingCache::index(make_snap(vec![
+            &newer_subsecond,
+            &newest_offset,
+            &older_whole_second,
+        ]))?;
+        assert_eq!(
+            offset_index.get(&key).map(|r| r.hash.as_str()),
+            Some(newest_offset.reference.hash.as_str())
+        );
         Ok(())
     }
 }

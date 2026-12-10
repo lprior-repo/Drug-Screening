@@ -68,11 +68,15 @@ pub(super) fn augment(
             fact.state = SecFactState::Conflict;
             fact.amount = None;
             fact.reason = Some("the primary statement has a separate positive finance-lease line; full overlap with the tagged debt is unresolved".into());
-            if let Some(row) = evidence
-                .statement
-                .and_then(|table| table.get("FinanceLeaseLiabilityNoncurrent"))
-            {
-                fact.locations.push(row.location.clone());
+            if let Some(table) = evidence.statement {
+                for tag in [
+                    "FinanceLeaseLiabilityNoncurrent",
+                    "FinanceLeaseLiabilityCurrent",
+                ] {
+                    if let Some(row) = table.get(tag) {
+                        fact.locations.push(row.location.clone());
+                    }
+                }
             }
         }
     } else {

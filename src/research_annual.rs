@@ -89,14 +89,23 @@ pub(crate) fn extract_annual_source_sections(
     if ordinary_sections.is_some() && (!acceptance_required || ordinary_acceptable) {
         return ordinary;
     }
-    if stage == "light"
-        && !ordinary_acceptable
-        && let Ok(mut section) = crate::research::extract_business_body(html, max_bytes)
-        && crate::research::light_business_description_candidate(&section)
-        && crate::research::group_sections_acceptable(stage, &filter_values, &[&section])
-    {
-        section.source = "annual_report".into();
-        return Ok(vec![section]);
+    if stage == "light" && !ordinary_acceptable {
+        match crate::research::extract_business_body(html, max_bytes) {
+            Ok(mut section) => {
+                if crate::research::light_business_description_candidate(&section)
+                    && crate::research::group_sections_acceptable(
+                        stage,
+                        &filter_values,
+                        &[&section],
+                    )
+                {
+                    section.source = "annual_report".into();
+                    return Ok(vec![section]);
+                }
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
 
     let candidates = recoverable_headings(html, &terms, stage == "light")?;
@@ -1223,5 +1232,18 @@ mod tests {
 
         let deal = "<div style=\"font-weight:bold\">Business Acquisition</div><div>The transaction was completed during the year after the buyer acquired a regional distributor and transferred employees and customer contracts.</div>";
         assert!(extract("light", &[], deal).is_err());
+    }
+
+    #[test]
+    fn light_business_body_limit_error_propagates_without_fallback() {
+        let deep_nest = format!(
+            "<div>{}<p>Our software platform serves customers in the energy and manufacturing markets.</p>{}</div>",
+            "<div>".repeat(140),
+            "</div>".repeat(140)
+        );
+        assert!(matches!(
+            extract("light", &[1, 2], &deep_nest),
+            Err(Error::Limit(_))
+        ));
     }
 }

@@ -15,6 +15,7 @@ use crate::{
 
 pub const ANSWERS_SCHEMA_VERSION: u32 = 1;
 const MAX_ANSWER_WORDS: usize = 120;
+const MAX_ANSWER_BYTES: usize = 2_000;
 const MAX_ANSWERS: usize = 5_000;
 const WATCHLIST_ROWS: usize = 25;
 const TRAP_ROWS: usize = 15;
@@ -93,6 +94,9 @@ pub fn validate_answers(run: &F4Run, f4_sha256: &str, answers: &ReviewAnswers) -
                 "answer {} must be 1–{MAX_ANSWER_WORDS} words",
                 answer.id
             )));
+        }
+        if answer.answer.len() > MAX_ANSWER_BYTES || answer.answer.chars().any(char::is_control) {
+            return Err(Error::Limit(format!("answer text for {}", answer.id)));
         }
         if answer.verdict != Verdict::Unsure && answer.sources.is_empty() {
             return Err(Error::Invalid(format!(
@@ -600,21 +604,45 @@ pub fn render(
             && previous.policy_hash == run.policy_hash
     }) {
         let identity = |item: &SecurityResult| (item.ticker.clone(), item.issuer_id.clone());
+        let prev_blockers: BTreeSet<&str> = previous
+            .review_items
+            .iter()
+            .filter(|item| item.blocking)
+            .map(|item| item.ticker.as_str())
+            .collect();
+        let effective_status = |item: &SecurityResult, blocked: bool| {
+            if item.status == F4Status::Pass && blocked {
+                F4Status::ReviewRequired
+            } else {
+                item.status
+            }
+        };
         let before: BTreeMap<_, F4Status> = previous
             .securities
             .iter()
-            .map(|item| (identity(item), item.status))
+            .map(|item| {
+                (
+                    identity(item),
+                    effective_status(item, prev_blockers.contains(item.ticker.as_str())),
+                )
+            })
             .collect();
         let mut changes = Vec::new();
         for item in &run.securities {
+            let current_status =
+                effective_status(item, blockers.contains_key(item.ticker.as_str()));
             match before.get(&identity(item)) {
-                Some(old) if *old != item.status => changes.push(format!(
+                Some(old) if *old != current_status => changes.push(format!(
                     "- {}: {} → {}",
                     item.ticker,
                     old.label(),
-                    item.status.label()
+                    current_status.label()
                 )),
-                None => changes.push(format!("- {}: new → {}", item.ticker, item.status.label())),
+                None => changes.push(format!(
+                    "- {}: new → {}",
+                    item.ticker,
+                    current_status.label()
+                )),
                 _ => {}
             }
         }

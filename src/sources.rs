@@ -200,6 +200,7 @@ fn capture_sec_documents(
                     Dataset::QuarterlyReport
                         | Dataset::AnnualReport
                         | Dataset::AnnualReportAmendment
+                        | Dataset::Proxy
                         | Dataset::SecCompanyFacts
                         | Dataset::SecSubmissions
                 )
@@ -208,6 +209,7 @@ fn capture_sec_documents(
             (
                 payload.subject.as_deref(),
                 payload.source.as_str(),
+                &payload.dataset,
                 payload.hash.as_str(),
             )
         })
@@ -217,9 +219,17 @@ fn capture_sec_documents(
         .iter()
         .filter_map(|attempt| {
             let hash = attempt.payload_hash.as_deref()?;
-            let key = (attempt.subject.as_deref(), attempt.source.as_str(), hash);
-            (attempt.state == AttemptState::Success && existing.contains(&key))
-                .then_some((attempt.subject.as_deref(), attempt.source.as_str()))
+            let key = (
+                attempt.subject.as_deref(),
+                attempt.source.as_str(),
+                &attempt.dataset,
+                hash,
+            );
+            (attempt.state == AttemptState::Success && existing.contains(&key)).then_some((
+                attempt.subject.as_deref(),
+                attempt.source.as_str(),
+                &attempt.dataset,
+            ))
         })
         .collect::<std::collections::BTreeSet<_>>();
     let mut provider = Provider::live_free(policy);
@@ -231,7 +241,11 @@ fn capture_sec_documents(
         8,
         policy.data.max_attempts,
         requests.filter(|request| {
-            !successful.contains(&(request.subject.as_deref(), request.source(false).as_str()))
+            !successful.contains(&(
+                request.subject.as_deref(),
+                request.source(false).as_str(),
+                &request.dataset,
+            ))
         }),
         |request, provider, collector| collector.fetch(provider, &request).map(|_| ()),
     )?;

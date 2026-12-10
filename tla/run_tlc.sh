@@ -35,17 +35,21 @@ MODELS=(
   UsUniverseAndGrouping
   GroupedPricesAndMacro
   FullUsPipeline
+  FilingCache
+  WeeklyCalendarAndAnswers
+  ResearchSourceAcceptance
+  CompanyFactsAndSuccessor
 )
 
-echo "=== SANY syntax/semantic check on all 44 TLA+ modules ==="
+echo "=== SANY syntax/semantic check on all 52 TLA+ modules ==="
 for dir in fixed buggy; do
   for m in "${MODELS[@]}"; do
     (cd "${SCRIPT_DIR}/${dir}" && java -cp "$TLA_JAR" tla2sany.SANY "${m}.tla" > /dev/null)
   done
 done
-echo "  [PASS] All 44 modules parsed and type-checked by SANY"
+echo "  [PASS] All 52 modules parsed and type-checked by SANY"
 
-echo "=== Verifying 22 FIXED explicit state machines (must pass with 0 errors, 0 deadlocks) ==="
+echo "=== Verifying 26 FIXED explicit state machines (must pass with 0 errors, 0 deadlocks) ==="
 for m in "${MODELS[@]}"; do
   meta="${TMP_META}/fixed_${m}"
   mkdir -p "$meta"
@@ -62,7 +66,7 @@ for m in "${MODELS[@]}"; do
   echo "  [PASS] fixed/${m} | ${stats} | ${depth}"
 done
 
-echo "=== Verifying 22 BUGGY models reproduce invariant/property violations (rc=12|13) ==="
+echo "=== Verifying 26 BUGGY models reproduce invariant/property violations (rc=12|13) ==="
 for m in "${MODELS[@]}"; do
   meta="${TMP_META}/buggy_${m}"
   mkdir -p "$meta"
@@ -85,4 +89,4 @@ for m in "${MODELS[@]}"; do
   echo "  [COUNTEREXAMPLE CONFIRMED] buggy/${m} | ${violation}"
 done
 
-echo "All 44 SANY + TLC checks succeeded."
+echo "All 52 SANY + TLC checks succeeded."
