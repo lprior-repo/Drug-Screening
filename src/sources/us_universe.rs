@@ -1072,13 +1072,23 @@ pub(super) fn collect_full_us(
     provider: &mut Provider,
     collector: &mut Collector,
 ) -> Result<UsUniverseDiscovery> {
+    let empty_metadata = BTreeMap::new();
+    collect_full_us_with_metadata(as_of, config, &empty_metadata, provider, collector)
+}
+
+pub(super) fn collect_full_us_with_metadata(
+    as_of: &str,
+    config: &UsUniverseFilterConfig,
+    metadata: &BTreeMap<String, CikMetadata>,
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<UsUniverseDiscovery> {
     validate_date(as_of)?;
     let feeds = fetch_raw_us_feeds(config, provider, collector)?;
     record_discovery_gaps(provider, collector, &feeds)?;
 
-    let empty_metadata = BTreeMap::new();
     let filtered =
-        filter_us_operating_equities(&feeds.listings, &feeds.sec_entries, &empty_metadata, config)?;
+        filter_us_operating_equities(&feeds.listings, &feeds.sec_entries, metadata, config)?;
     if filtered.listings.is_empty() {
         return Err(Error::Source(
             "full-US operating equity filter produced an empty universe".into(),
@@ -1092,6 +1102,56 @@ pub(super) fn collect_full_us(
         filtered,
         groups,
     ))
+}
+
+/// Classifies an issuer's `SecFilerType` from its indexed SEC filing forms.
+pub(super) fn classify_filer_type_from_forms<'a>(
+    forms: impl IntoIterator<Item = &'a str>,
+) -> SecFilerType {
+    let mut has_10k = false;
+    let mut has_40f = false;
+    let mut has_20f = false;
+    for form in forms {
+        match form.trim() {
+            "10-K" | "10-K/A" | "10-KT" | "10-KT/A" => has_10k = true,
+            "40-F" | "40-F/A" => has_40f = true,
+            "20-F" | "20-F/A" => has_20f = true,
+            _ => {}
+        }
+    }
+    if has_10k {
+        SecFilerType::Domestic10K
+    } else if has_40f {
+        SecFilerType::Canadian40F
+    } else if has_20f {
+        SecFilerType::Foreign20F
+    } else {
+        SecFilerType::Unknown
+    }
+}
+
+/// Applies deterministic SIC-6770 SPAC and foreign-private (`20-F`/`40-F`)
+/// exclusions after live SEC submissions populate `issuer.industry` and `filings`.
+pub(super) fn post_enrichment_exclusion_reason(
+    issuer: &crate::model::Issuer,
+    config: &UsUniverseFilterConfig,
+) -> Option<&'static str> {
+    let sic = crate::filter4::determinism::SicCode::parse(issuer.industry.as_deref())
+        .map(crate::filter4::determinism::SicCode::value);
+    if sic == Some(6770) {
+        return Some("spac_or_shell_sic_6770");
+    }
+    if config.foreign_issuers == ForeignIssuerPolicy::Exclude {
+        let filer_type =
+            classify_filer_type_from_forms(issuer.filings.iter().map(|f| f.form.as_str()));
+        if matches!(
+            filer_type,
+            SecFilerType::Foreign20F | SecFilerType::Canadian40F
+        ) {
+            return Some("foreign_private_issuer_20f_40f");
+        }
+    }
+    None
 }
 
 fn fetch_raw_us_feeds(
@@ -1342,7 +1402,7 @@ mod tests {
         );
         let nasdaq_rows = parse_nasdaq_listed(&raw_payload(
             Dataset::NasdaqListed,
-            "nasdaq_trader/Dynamic/SymDirectory/nasdaqlisted.txt",
+            "nasdaq_trader/dynamic/SymDir/nasdaqlisted.txt",
             nasdaq_body.as_bytes(),
         )?)?;
         assert_eq!(nasdaq_rows.len(), 4);
@@ -1378,7 +1438,7 @@ mod tests {
         );
         let other_rows = parse_other_listed(&raw_payload(
             Dataset::OtherListed,
-            "nasdaq_trader/Dynamic/SymDirectory/otherlisted.txt",
+            "nasdaq_trader/dynamic/SymDir/otherlisted.txt",
             other_body.as_bytes(),
         )?)?;
         let exchanges: Vec<&str> = other_rows.iter().map(|r| r.exchange.as_str()).collect();
@@ -1677,7 +1737,7 @@ mod tests {
 
         let bad_header = raw_payload(
             Dataset::NasdaqListed,
-            "nasdaq_trader/Dynamic/SymDirectory/nasdaqlisted.txt",
+            "nasdaq_trader/dynamic/SymDir/nasdaqlisted.txt",
             b"Wrong|Header\n",
         )?;
         assert!(matches!(
@@ -1687,7 +1747,7 @@ mod tests {
 
         let extra_col = raw_payload(
             Dataset::NasdaqListed,
-            "nasdaq_trader/Dynamic/SymDirectory/nasdaqlisted.txt",
+            "nasdaq_trader/dynamic/SymDir/nasdaqlisted.txt",
             concat!(
                 "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n",
                 "AAPL|Apple Inc.|Q|N|N|100|N|N|EXTRA\n",
@@ -1756,30 +1816,46 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn investable_floor_matches_verified_kernel(
-            cap in -10_000_000_i64..=500_000_000_i64,
-            floor in -10_000_000_i64..=200_000_000_i64,
+        fn investable_floor_handles_integers_fractions_and_none(
+            cap_cents in proptest::option::of(-10_000_000_00_i64..=50_000_000_000_i64),
+            floor_cents in proptest::option::of(-10_000_000_00_i64..=20_000_000_000_i64),
         ) {
-            let actual = is_investable_for_ranking(
-                Some(Decimal::from(cap)),
-                Some(Decimal::from(floor)),
-            );
-            let expected = kernel::meets_investable_floor_usd(cap, floor);
+            let cap = cap_cents.map(|c| Decimal::new(c, 2));
+            let floor = floor_cents.map(|f| Decimal::new(f, 2));
+            let actual = is_investable_for_ranking(cap, floor);
+            let expected = match (cap, floor) {
+                (Some(c), Some(f)) => c > Decimal::ZERO && (f <= Decimal::ZERO || c >= f),
+                (Some(c), None) => c > Decimal::ZERO,
+                (None, Some(_)) => false,
+                (None, None) => true,
+            };
             prop_assert_eq!(actual, expected);
+            if let (Some(c), Some(f)) = (cap, floor)
+                && c.fract().is_zero()
+                && f.fract().is_zero()
+                && let (Ok(ci), Ok(fi)) = (i64::try_from(c), i64::try_from(f))
+            {
+                prop_assert_eq!(actual, kernel::meets_investable_floor_usd(ci, fi));
+            }
         }
 
         #[test]
-        fn sum_class_market_caps_sums_strictly_positive_classes_and_assigns_consistent_tier(
-            caps in prop::collection::vec(1_i64..=100_000_000_000_i64, 1..=5),
+        fn sum_class_market_caps_handles_positive_nonpositive_empty_and_overflow(
+            caps in prop::collection::vec(-1_000_000_i64..=100_000_000_000_i64, 0..=6),
         ) {
             let decs: Vec<Decimal> = caps.iter().map(|c| Decimal::from(*c)).collect();
-            let expected_sum: i128 = caps.iter().map(|c| i128::from(*c)).sum();
             let summed = sum_class_market_caps(&decs);
-            prop_assert!(summed.is_some());
-            if let Some((total, tier)) = summed {
-                prop_assert_eq!(total, Decimal::from(expected_sum));
-                prop_assert_eq!(tier, assign_market_cap_tier(total));
+            if caps.is_empty() || caps.iter().any(|c| *c <= 0) {
+                prop_assert_eq!(summed, None);
+            } else {
+                let expected_sum: i128 = caps.iter().map(|c| i128::from(*c)).sum();
+                prop_assert!(summed.is_some());
+                if let Some((total, tier)) = summed {
+                    prop_assert_eq!(total, Decimal::from(expected_sum));
+                    prop_assert_eq!(tier, assign_market_cap_tier(total));
+                }
             }
+            prop_assert_eq!(sum_class_market_caps(&[Decimal::MAX, Decimal::ONE]), None);
         }
     }
 }

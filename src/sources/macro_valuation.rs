@@ -518,16 +518,48 @@ fn locate_shiller_xls_columns(range: &calamine::Range<Data>) -> Result<(usize, B
 fn xls_date_text(cell: &Data) -> Option<String> {
     match cell {
         Data::Float(value) => {
-            let dec = Decimal::try_from(*value).ok()?.round_dp(2);
-            Some(format!("{dec:.2}"))
+            if !value.is_finite() {
+                return None;
+            }
+            let dec = Decimal::try_from(*value).ok()?;
+            let rounded = dec.round_dp(2);
+            // Allow IEEE-754 binary-float noise (~1e-12) around `YYYY.MM`
+            // while rejecting genuinely non-hundredth values such as `2026.104`.
+            let delta = dec.checked_sub(rounded)?.abs();
+            if delta > Decimal::new(1, 4) {
+                return None;
+            }
+            Some(format!("{rounded:.2}"))
         }
         Data::Int(value) => Some(value.to_string()),
-        Data::String(text) => {
+        Data::DateTimeIso(text) | Data::String(text) => {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
+        Data::DateTime(excel_dt) => excel_dt
+            .as_f64()
+            .is_finite()
+            .then(|| excel_serial_to_iso_date(excel_dt.as_f64()))
+            .flatten(),
         _ => None,
     }
+}
+
+fn excel_serial_to_iso_date(serial: f64) -> Option<String> {
+    if !(1.0..=2_958_465.0).contains(&serial) {
+        return None;
+    }
+    let whole_days = i64::try_from(Decimal::try_from(serial).ok()?.floor()).ok()?;
+    // Excel 1900 epoch (adjusting for Excel's fictional 1900-02-29 leap day).
+    let adjusted = if whole_days >= 60 {
+        whole_days.checked_sub(2)?
+    } else {
+        whole_days.checked_sub(1)?
+    };
+    let epoch = Date::from_calendar_date(1900, time::Month::January, 1).ok()?;
+    let date = epoch.checked_add(time::Duration::days(adjusted))?;
+    let format = format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
+    date.format(&format).ok()
 }
 
 fn xls_value_text(cell: &Data) -> Option<String> {
@@ -621,19 +653,21 @@ fn resolve_tbill_observation(
     as_of: &str,
     max_trading_days: u32,
 ) -> Result<Option<TbillObservation>> {
-    if let Some(yield_pct) =
-        latest_fresh_yield(macro_series, SERIES_TBILL_3M, as_of, max_trading_days)?
-    {
-        return Ok(Some(TbillObservation {
-            series: TbillSeries::Dtb3,
-            yield_pct,
-        }));
-    }
+    // Same precedence as `filter4::market_context`: the constant-maturity
+    // `DGS3MO` series wins over the discount-basis `DTB3` series.
     if let Some(yield_pct) =
         latest_fresh_yield(macro_series, SERIES_TBILL_3M_CMT, as_of, max_trading_days)?
     {
         return Ok(Some(TbillObservation {
             series: TbillSeries::Dgs3Mo,
+            yield_pct,
+        }));
+    }
+    if let Some(yield_pct) =
+        latest_fresh_yield(macro_series, SERIES_TBILL_3M, as_of, max_trading_days)?
+    {
+        return Ok(Some(TbillObservation {
+            series: TbillSeries::Dtb3,
             yield_pct,
         }));
     }
@@ -645,7 +679,7 @@ fn percent_to_decimal(pct: Decimal, label: &str) -> Result<Decimal> {
         .ok_or_else(|| Error::Invalid(format!("{label} decimal overflow")))
 }
 
-fn compute_fcf_yield_hurdle(
+pub(crate) fn compute_fcf_yield_hurdle(
     ig_yield_pct: Option<Decimal>,
     policy: &Filter4Policy,
 ) -> Result<Option<Decimal>> {
@@ -1237,13 +1271,12 @@ fn record_missing_gap(
     gaps: &mut Vec<Gap>,
 ) -> Result<Observation> {
     let reason = format!("{} {key}: {cause}", ctx.date);
-    add_gap(
-        gaps,
-        Some(subject),
-        ctx.payload.reference.dataset.clone(),
-        "missing_field",
-        &reason,
-    )?;
+    let dataset = match subject {
+        SERIES_SP500_EARNINGS_YIELD => Dataset::Sp500EarningsYield,
+        SERIES_SHILLER_CAPE => Dataset::ShillerCape,
+        _ => ctx.payload.reference.dataset.clone(),
+    };
+    add_gap(gaps, Some(subject), dataset, "missing_field", &reason)?;
     Ok(Observation::Missing { reason })
 }
 
@@ -1915,7 +1948,6 @@ mod proptests {
         SERIES_TREASURY_10Y, evaluate_macro_triggers,
     };
     use crate::{
-        kernel,
         model::{DatedObservation, MacroSeries, Observation, Provenance},
         policy::Filter4Policy,
     };
@@ -1943,33 +1975,71 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn macro_triggers_obey_defensive_lattice_and_hurdle_floor(
-            ig_bps in 0_i64..=2_500_i64,
-            dgs10_bps in 0_i64..=2_500_i64,
-            cape_x10 in 50_i64..=600_i64,
-            ey_bps in 50_i64..=2_000_i64,
+        fn macro_triggers_cover_custom_policies_sub_bps_indeterminate_and_tbill_precedence(
+            ig_micro in proptest::option::of(0_i64..=250_000_i64),
+            dgs10_bps in proptest::option::of(0_i64..=2_500_i64),
+            dgs3mo_bps in proptest::option::of(1_i64..=2_500_i64),
+            dtb3_bps in proptest::option::of(1_i64..=2_500_i64),
+            cape_x10 in proptest::option::of(50_i64..=600_i64),
+            ey_bps in proptest::option::of(50_i64..=2_000_i64),
+            spread_bps in 50_i64..=400_i64,
+            min_hurdle_bps in 300_i64..=1_200_i64,
+            cape_stale in any::<bool>(),
         ) {
-            let policy = Filter4Policy::default();
-            let series = vec![
-                test_series(SERIES_IG_YIELD, "2026-12-08", Decimal::new(ig_bps, 2), "percent"),
-                test_series(SERIES_TREASURY_10Y, "2026-12-08", Decimal::new(dgs10_bps, 2), "percent"),
-                test_series(SERIES_SHILLER_CAPE, "2026-11-30", Decimal::new(cape_x10, 1), "ratio"),
-                test_series(SERIES_SP500_EARNINGS_YIELD, "2026-11-30", Decimal::new(ey_bps, 4), "ratio"),
-            ];
-            let summary = evaluate_macro_triggers(&series, "2026-12-09", &policy, 10, 120);
+            let mut policy = Filter4Policy::default();
+            policy.fcf_spread_over_ig = Decimal::new(spread_bps, 4);
+            policy.min_fcf_yield = Decimal::new(min_hurdle_bps, 4);
+            let mut series = Vec::new();
+            if let Some(ig) = ig_micro {
+                series.push(test_series(SERIES_IG_YIELD, "2026-12-08", Decimal::new(ig, 4), "percent"));
+            }
+            if let Some(y10) = dgs10_bps {
+                series.push(test_series(SERIES_TREASURY_10Y, "2026-12-08", Decimal::new(y10, 2), "percent"));
+            }
+            if let Some(y3m) = dgs3mo_bps {
+                series.push(test_series(super::SERIES_TBILL_3M_CMT, "2026-12-08", Decimal::new(y3m, 2), "percent"));
+            }
+            if let Some(tb3) = dtb3_bps {
+                series.push(test_series(super::SERIES_TBILL_3M, "2026-12-08", Decimal::new(tb3, 2), "percent"));
+            }
+            let cape_date = if cape_stale { "2025-01-31" } else { "2026-11-30" };
+            if let Some(c) = cape_x10 {
+                series.push(test_series(SERIES_SHILLER_CAPE, cape_date, Decimal::new(c, 1), "ratio"));
+            }
+            if let Some(ey) = ey_bps {
+                series.push(test_series(SERIES_SP500_EARNINGS_YIELD, "2026-11-30", Decimal::new(ey, 4), "ratio"));
+            }
+            let summary = evaluate_macro_triggers(&series, "2026-12-09", &policy, 10, 90);
             prop_assert!(summary.is_ok());
             if let Ok(summary) = summary {
-                let expected_bps = kernel::hurdle_rate_bps(ig_bps, 150, 600);
-                prop_assert_eq!(summary.fcf_yield_hurdle, Some(Decimal::new(expected_bps, 4)));
-                if let Some(hurdle) = summary.fcf_yield_hurdle {
-                    prop_assert!(hurdle >= policy.min_fcf_yield);
+                match ig_micro {
+                    None => prop_assert_eq!(summary.fcf_yield_hurdle, None),
+                    Some(ig) => {
+                        let expected = (Decimal::new(ig, 6) + policy.fcf_spread_over_ig)
+                            .max(policy.min_fcf_yield);
+                        prop_assert_eq!(summary.fcf_yield_hurdle, Some(expected));
+                    }
                 }
-                let cape_def = Decimal::new(cape_x10, 1) > policy.defensive_cape;
-                let ey_def = Decimal::new(ey_bps, 4) < Decimal::new(dgs10_bps, 4);
-                let expected_status = if cape_def || ey_def {
-                    DefensiveMarketStatus::Defensive
-                } else {
-                    DefensiveMarketStatus::NonDefensive
+                match (dgs3mo_bps, dtb3_bps) {
+                    (Some(y3m), _) => {
+                        prop_assert_eq!(summary.tbill_3m.map(|t| t.series), Some(super::TbillSeries::Dgs3Mo));
+                        prop_assert_eq!(summary.tbill_3m.map(|t| t.yield_pct), Some(Decimal::new(y3m, 2)));
+                    }
+                    (None, Some(tb3)) => {
+                        prop_assert_eq!(summary.tbill_3m.map(|t| t.series), Some(super::TbillSeries::Dtb3));
+                        prop_assert_eq!(summary.tbill_3m.map(|t| t.yield_pct), Some(Decimal::new(tb3, 2)));
+                    }
+                    (None, None) => prop_assert_eq!(summary.tbill_3m, None),
+                }
+                let cape_eff = if cape_stale { None } else { cape_x10 };
+                let cape_def = cape_eff.map(|c| Decimal::new(c, 1) > policy.defensive_cape);
+                let ey_def = ey_bps
+                    .zip(dgs10_bps)
+                    .map(|(ey, y10)| Decimal::new(ey, 4) < Decimal::new(y10, 4));
+                let expected_status = match (cape_def, ey_def) {
+                    (Some(true), _) | (_, Some(true)) => DefensiveMarketStatus::Defensive,
+                    (Some(false), Some(false)) => DefensiveMarketStatus::NonDefensive,
+                    _ => DefensiveMarketStatus::Indeterminate,
                 };
                 prop_assert_eq!(summary.defensive_market, expected_status);
             }

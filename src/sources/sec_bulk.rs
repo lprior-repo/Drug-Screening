@@ -846,6 +846,73 @@ impl SecBulkStore {
                 .query_row("SELECT COUNT(*) FROM sec_bulk_issuers", [], |r| r.get(0))?;
         usize::try_from(count).map_err(|_| Error::Integrity("negative issuer count".into()))
     }
+
+    /// Loads per-CIK SIC codes and SEC filer types (`10-K` vs `20-F`/`40-F`) from
+    /// bulk submissions tables for deterministic full-US universe filtering.
+    pub fn load_cik_metadata(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, super::us_universe::CikMetadata>> {
+        let mut metadata = std::collections::BTreeMap::new();
+        {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT cik, sic FROM sec_bulk_issuers ORDER BY cik ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if metadata.len() >= MAX_ZIP_MEMBERS {
+                    return Err(Error::Limit(format!(
+                        "bulk CIK metadata exceeds {MAX_ZIP_MEMBERS} issuers"
+                    )));
+                }
+                let cik: String = row.get(0)?;
+                let sic_text: Option<String> = row.get(1)?;
+                let sic_code = sic_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u32>().ok());
+                metadata.insert(
+                    cik,
+                    super::us_universe::CikMetadata {
+                        sic_code,
+                        filer_type: crate::model::SecFilerType::Unknown,
+                    },
+                );
+            }
+        }
+        let mut form_flags = std::collections::BTreeMap::<String, (bool, bool, bool)>::new();
+        {
+            let mut stmt = self
+                .connection
+                .prepare("SELECT DISTINCT cik, form FROM sec_bulk_filings")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cik: String = row.get(0)?;
+                let form: String = row.get(1)?;
+                let entry = form_flags.entry(cik).or_insert((false, false, false));
+                match form.trim() {
+                    "10-K" | "10-K/A" | "10-KT" | "10-KT/A" => entry.0 = true,
+                    "40-F" | "40-F/A" => entry.1 = true,
+                    "20-F" | "20-F/A" => entry.2 = true,
+                    _ => {}
+                }
+            }
+        }
+        for (cik, (has_10k, has_40f, has_20f)) in form_flags {
+            if let Some(entry) = metadata.get_mut(&cik) {
+                entry.filer_type = if has_10k {
+                    crate::model::SecFilerType::Domestic10K
+                } else if has_40f {
+                    crate::model::SecFilerType::Canadian40F
+                } else if has_20f {
+                    crate::model::SecFilerType::Foreign20F
+                } else {
+                    crate::model::SecFilerType::Unknown
+                };
+            }
+        }
+        Ok(metadata)
+    }
 }
 
 fn verify_regular_or_missing(path: &Path) -> Result<()> {

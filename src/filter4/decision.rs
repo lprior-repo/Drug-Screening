@@ -356,6 +356,14 @@ fn precheck(
             .push("The complete value composite is outside the cheapest third".into());
         return false;
     }
+    apply_value_trap_gates(r, reviews, &gates)
+}
+
+fn apply_value_trap_gates(
+    r: &mut SecurityResult,
+    reviews: &mut Vec<ReviewItem>,
+    gates: &[(&str, Gate, Option<&Verified<Approval>>)],
+) -> bool {
     let has_fail = gates.iter().any(|(_, gate, approval)| {
         matches!(gate, Gate::Fail(_))
             || (matches!(gate, Gate::Review(_))
@@ -364,12 +372,13 @@ fn precheck(
     let has_missing = gates
         .iter()
         .any(|(_, gate, _)| matches!(gate, Gate::Missing(_)));
-    let has_review = gates
-        .iter()
-        .any(|(_, gate, _)| matches!(gate, Gate::Review(_)));
+    let has_review = gates.iter().any(|(_, gate, approval)| {
+        matches!(gate, Gate::Review(_))
+            && !approval.is_some_and(|review| review.value == Approval::Approved)
+    });
     match crate::kernel::resolve_filter4_gate_status(has_fail, has_missing, has_review) {
         crate::kernel::GATE_VALUE_TRAP => {
-            for (code, gate, approval) in &gates {
+            for (code, gate, approval) in gates {
                 match gate {
                     Gate::Fail(detail) => {
                         r.status = F4Status::ValueTrap;
@@ -391,7 +400,7 @@ fn precheck(
             false
         }
         crate::kernel::GATE_DATA_INCOMPLETE => {
-            for (_, gate, _) in &gates {
+            for (_, gate, _) in gates {
                 if let Gate::Missing(detail) = gate {
                     r.status = F4Status::DataIncomplete;
                     r.reasons.push(detail.clone());
@@ -400,16 +409,21 @@ fn precheck(
             }
             false
         }
-        crate::kernel::GATE_REVIEW_REQUIRED | crate::kernel::GATE_PASS => {
-            let mut ready = true;
+        crate::kernel::GATE_REVIEW_REQUIRED => {
             for (code, gate, approval) in gates {
-                if let Gate::Review(detail) = gate
-                    && !approved_or_hold(r, reviews, code, approval, &detail)
-                {
-                    ready = false;
+                if let Gate::Review(detail) = gate {
+                    let _ = approved_or_hold(r, reviews, code, *approval, detail);
                 }
             }
-            ready
+            false
+        }
+        crate::kernel::GATE_PASS => {
+            for (code, gate, approval) in gates {
+                if let Gate::Review(detail) = gate {
+                    let _ = approved_or_hold(r, reviews, code, *approval, detail);
+                }
+            }
+            true
         }
         _ => false,
     }
@@ -688,26 +702,121 @@ pub(super) fn review_item(
 mod proptests {
     use proptest::prelude::*;
 
-    use crate::kernel;
+    use super::{
+        Approval, F4Status, Gate, ReviewItem, SecurityResult, Verified, apply_value_trap_gates,
+    };
+    use crate::filter4::{
+        Alternatives, AnchorResults, CheapnessMetrics, Ranking, Trend, Valuation, ValueTrapGates,
+    };
+
+    fn make_gate(kind: u8) -> Gate {
+        match kind % 4 {
+            0 => Gate::Pass("ok".into()),
+            1 => Gate::Fail("hard trap".into()),
+            2 => Gate::Missing("missing data".into()),
+            _ => Gate::Review("needs review".into()),
+        }
+    }
+
+    fn make_approval(kind: u8) -> Option<Verified<Approval>> {
+        match kind % 3 {
+            0 => None,
+            1 => Some(Verified {
+                value: Approval::Approved,
+                reference: "ref:ok".into(),
+            }),
+            _ => Some(Verified {
+                value: Approval::Declined,
+                reference: "ref:no".into(),
+            }),
+        }
+    }
+
+    fn blank_result() -> SecurityResult {
+        SecurityResult {
+            ticker: "TST".into(),
+            issuer_id: "cik:0000000001".into(),
+            name: "Test Corp".into(),
+            sector_group: "standard".into(),
+            exchange: None,
+            status: F4Status::Pass,
+            reasons: Vec::new(),
+            price: None,
+            shares: None,
+            market_cap: None,
+            market_cap_tier: None,
+            market_cap_lower_bound: None,
+            enterprise_value: None,
+            annual_years: 5,
+            latest_fiscal_period: None,
+            metrics: CheapnessMetrics::default(),
+            ranking: Ranking::default(),
+            fcf_gate: Gate::Pass("ok".into()),
+            gates: ValueTrapGates {
+                cash_profitability: Gate::Pass("ok".into()),
+                cash_conversion: Gate::Pass("ok".into()),
+                accruals: Gate::Pass("ok".into()),
+                dilution: Gate::Pass("ok".into()),
+                asset_growth: Gate::Pass("ok".into()),
+            },
+            valuation: Valuation::default(),
+            anchors: AnchorResults::default(),
+            alternatives: Alternatives::default(),
+            trend: Trend::default(),
+            mispricing_signals: Vec::new(),
+            mispricing_tags: Vec::new(),
+            caveats: Vec::new(),
+        }
+    }
 
     proptest! {
         #[test]
-        fn filter4_gate_precedence_obeys_strict_total_order(
-            has_fail in any::<bool>(),
-            has_missing in any::<bool>(),
-            has_review in any::<bool>(),
+        fn apply_value_trap_gates_enforces_precedence_and_no_orphan_reviews(
+            g0 in 0_u8..4, a0 in 0_u8..3,
+            g1 in 0_u8..4, a1 in 0_u8..3,
+            g2 in 0_u8..4, a2 in 0_u8..3,
+            g3 in 0_u8..4, a3 in 0_u8..3,
         ) {
-            let status = kernel::resolve_filter4_gate_status(has_fail, has_missing, has_review);
-            let expected = if has_fail {
-                kernel::GATE_VALUE_TRAP
+            let ap0 = make_approval(a0);
+            let ap1 = make_approval(a1);
+            let ap2 = make_approval(a2);
+            let ap3 = make_approval(a3);
+            let gates = [
+                ("cash_conversion", make_gate(g0), ap0.as_ref()),
+                ("asset_growth", make_gate(g1), ap1.as_ref()),
+                ("dilution", make_gate(g2), ap2.as_ref()),
+                ("accruals", make_gate(g3), ap3.as_ref()),
+            ];
+            let has_fail = gates.iter().any(|(_, g, a)| {
+                matches!(g, Gate::Fail(_))
+                    || (matches!(g, Gate::Review(_)) && a.is_some_and(|v| v.value == Approval::Declined))
+            });
+            let has_missing = gates.iter().any(|(_, g, _)| matches!(g, Gate::Missing(_)));
+            let has_open_review = gates.iter().any(|(_, g, a)| {
+                matches!(g, Gate::Review(_)) && !a.is_some_and(|v| v.value == Approval::Approved)
+            });
+
+            let mut result = blank_result();
+            let mut reviews: Vec<ReviewItem> = Vec::new();
+            let passed = apply_value_trap_gates(&mut result, &mut reviews, &gates);
+
+            if has_fail {
+                prop_assert!(!passed);
+                prop_assert_eq!(result.status, F4Status::ValueTrap);
+                prop_assert!(reviews.is_empty());
             } else if has_missing {
-                kernel::GATE_DATA_INCOMPLETE
-            } else if has_review {
-                kernel::GATE_REVIEW_REQUIRED
+                prop_assert!(!passed);
+                prop_assert_eq!(result.status, F4Status::DataIncomplete);
+                prop_assert!(reviews.is_empty());
+            } else if has_open_review {
+                prop_assert!(!passed);
+                prop_assert_eq!(result.status, F4Status::ReviewRequired);
+                prop_assert!(!reviews.is_empty());
             } else {
-                kernel::GATE_PASS
-            };
-            prop_assert_eq!(status, expected);
+                prop_assert!(passed);
+                prop_assert_eq!(result.status, F4Status::Pass);
+                prop_assert!(reviews.is_empty());
+            }
         }
     }
 }

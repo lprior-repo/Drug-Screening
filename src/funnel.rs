@@ -377,7 +377,7 @@ fn classify_issuer_outcome(
 
     if let Some(floor) = lookup.min_investable_market_cap
         && let Some(cap) = ctx.market_cap
-        && cap < floor
+        && !crate::sources::us_universe::is_investable_for_ranking(Some(cap), Some(floor))
     {
         acc.investable_excluded_count = acc.investable_excluded_count.saturating_add(1);
         let lead = format!(

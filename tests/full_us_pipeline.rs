@@ -384,12 +384,12 @@ fn area1_us_universe_filter_cik_grouping_and_investable_tiering() -> Result<()> 
 
     let mut listings = parse_nasdaq_listed(&raw_payload(
         Dataset::NasdaqListed,
-        "nasdaq_trader/Dynamic/SymDirectory/nasdaqlisted.txt",
+        "nasdaq_trader/dynamic/SymDir/nasdaqlisted.txt",
         nasdaq_txt.as_bytes(),
     )?)?;
     listings.extend(parse_other_listed(&raw_payload(
         Dataset::OtherListed,
-        "nasdaq_trader/Dynamic/SymDirectory/otherlisted.txt",
+        "nasdaq_trader/dynamic/SymDir/otherlisted.txt",
         other_txt.as_bytes(),
     )?)?);
 

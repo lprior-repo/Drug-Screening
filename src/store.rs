@@ -2224,7 +2224,9 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
         validate_share_basis_override(override_basis, security, snapshot)?;
     }
     if let Some(history) = &security.price_history {
-        bounded(history.daily_endpoints.len(), 14, "daily timing anchors")?;
+        // Two daily timing windows (14 calendar days current + 21 calendar days prior year)
+        // yield at most 37 calendar days (~27 trading sessions); bound cleanly at 40.
+        bounded(history.daily_endpoints.len(), 40, "daily timing anchors")?;
         unique_by(
             &history.daily_endpoints,
             |left, right| left.date == right.date,
@@ -2396,10 +2398,17 @@ impl ObservationContext<'_> {
                 payload.dataset == Dataset::Splits && payload.subject.as_deref() == Some(*ticker)
             }
             Self::Macro { series, .. } => {
-                matches!(
+                (matches!(
                     payload.dataset,
-                    Dataset::IgYield | Dataset::Cpi | Dataset::TreasuryYield
-                ) && payload.subject.as_deref() == Some(*series)
+                    Dataset::IgYield
+                        | Dataset::Cpi
+                        | Dataset::TreasuryYield
+                        | Dataset::ShillerCape
+                        | Dataset::Sp500EarningsYield
+                ) && payload.subject.as_deref() == Some(*series))
+                    || (*series == "SP500_EARNINGS_YIELD"
+                        && payload.dataset == Dataset::ShillerCape
+                        && payload.subject.as_deref() == Some("SHILLER_CAPE"))
             }
         }
     }

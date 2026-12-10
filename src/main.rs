@@ -2299,13 +2299,15 @@ fn run_full_us(
     };
     let captured_at = acquisition_time(None)?;
     let (policy, policy_bytes) = policy::load(policy_path)?;
+    policy.validate_filter4()?;
     let policy_hash = model::sha256(&policy_bytes);
     let mut universe_filter = sources::us_universe::UsUniverseFilterConfig::default();
-    if include_adrs {
+    if include_adrs || policy.filter4.include_foreign_private_issuers {
         universe_filter.foreign_issuers = sources::us_universe::ForeignIssuerPolicy::Include;
     }
     let endpoint =
         shiller_endpoint.unwrap_or(sources::macro_valuation::DEFAULT_SHILLER_XLS_ENDPOINT);
+    let sec_bulk_path = root.join("sec_bulk.sqlite3");
     let config = sources::FullUsLiveConfig {
         as_of: &resolved_as_of,
         captured_at: &captured_at,
@@ -2313,8 +2315,25 @@ fn run_full_us(
         shiller_endpoint: endpoint,
         max_tickers,
         universe_filter,
+        sec_bulk_db: sec_bulk_path.exists().then_some(sec_bulk_path.as_path()),
     };
-    let output = sources::acquire_full_us_live(&config, &policy)?;
+    let mut store = Store::open(root)?;
+    let mut stage = store.begin_stage()?;
+    let mut output = sources::acquire_full_us_live_staged(&config, &policy, Some(&mut stage))?;
+    let policy_raw = RawPayload::new(
+        "local:policy.toml",
+        Dataset::Policy,
+        None,
+        &captured_at,
+        policy_bytes,
+    )?;
+    output
+        .snapshot
+        .payloads
+        .push(stage.put_payload(&policy_raw)?);
+    output.snapshot.attempts.push(policy_attempt(&policy_hash));
+    let archive_snapshot_id = store.publish_staged(output.snapshot.clone(), &stage)?;
+    let _ = store.verify(&archive_snapshot_id)?;
     let mut partitioned =
         screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
     let snapshot_id = partitioned.publish_snapshot(&output.snapshot)?;
@@ -2329,14 +2348,27 @@ fn run_full_us(
         context: None,
         prior: None,
     })?;
+    let mut incomplete_reasons = std::collections::BTreeMap::<String, usize>::new();
+    for rejection in &stage1.rejections {
+        if rejection.rejection_code == screener::funnel::Stage1RejectionCode::DataIncomplete {
+            for reason in &rejection.reasons {
+                let key: String = reason.chars().take(140).collect();
+                let slot = incomplete_reasons.entry(key).or_insert(0);
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
     let report = serde_json::json!({
         "as_of": resolved_as_of,
+        "archive_snapshot_id": archive_snapshot_id,
         "snapshot_id": verified.snapshot_id,
         "merkle_root": verified.merkle_root,
         "verified_issuer_objects": verified.verified_issuer_objects,
         "verified_market_objects": verified.verified_market_objects,
+        "archived_payload_refs": output.snapshot.payloads.len(),
         "discovered_operating_equities": output.discovery.listings.len(),
         "excluded_non_operating": output.discovery.excluded.len(),
+        "post_enrichment_excluded": output.post_enrichment_excluded,
         "cik_groups": output.discovery.groups.len(),
         "requested_alpaca_tickers": output.requested_tickers,
         "priced_alpaca_tickers": output.priced_tickers,
@@ -2346,6 +2378,7 @@ fn run_full_us(
         "stage1_survivors": stage1.survivors.len(),
         "stage1_status_counts": stage1.telemetry.status_counts,
         "stage1_rejection_counts": stage1.telemetry.rejection_code_counts,
+        "stage1_data_incomplete_reasons": incomplete_reasons,
     });
     emit(&format!("{}\n", serde_json::to_string_pretty(&report)?))
 }

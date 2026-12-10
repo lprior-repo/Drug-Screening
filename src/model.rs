@@ -723,16 +723,60 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn market_cap_tier_matches_verified_kernel_and_is_monotonic(
-            a in -1_000_000_000_i64..=500_000_000_000_i64,
-            b in -1_000_000_000_i64..=500_000_000_000_i64,
+        fn market_cap_tier_matches_exact_usd_thresholds_with_fractional_flooring(
+            a_cents in -100_000_000_000_i64..=30_000_000_000_000_i64,
+            b_cents in -100_000_000_000_i64..=30_000_000_000_000_i64,
         ) {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            let rank_lo = tier_rank(MarketCapTier::from_market_cap(Decimal::from(lo)));
-            let rank_hi = tier_rank(MarketCapTier::from_market_cap(Decimal::from(hi)));
-            prop_assert_eq!(rank_lo, kernel::classify_market_cap_tier_usd(lo));
-            prop_assert_eq!(rank_hi, kernel::classify_market_cap_tier_usd(hi));
-            prop_assert!(rank_lo <= rank_hi);
+            let (lo_c, hi_c) = if a_cents <= b_cents { (a_cents, b_cents) } else { (b_cents, a_cents) };
+            let lo = Decimal::new(lo_c, 2);
+            let hi = Decimal::new(hi_c, 2);
+            let tier_lo = MarketCapTier::from_market_cap(lo);
+            let tier_hi = MarketCapTier::from_market_cap(hi);
+            prop_assert!(tier_rank(tier_lo) <= tier_rank(tier_hi));
+
+            let expected = |d: Decimal| {
+                if d >= Decimal::from(200_000_000_000_i64) {
+                    MarketCapTier::Mega
+                } else if d >= Decimal::from(10_000_000_000_i64) {
+                    MarketCapTier::Large
+                } else if d >= Decimal::from(2_000_000_000_i64) {
+                    MarketCapTier::Mid
+                } else if d >= Decimal::from(300_000_000_i64) {
+                    MarketCapTier::Small
+                } else if d >= Decimal::from(50_000_000_i64) {
+                    MarketCapTier::Micro
+                } else {
+                    MarketCapTier::Nano
+                }
+            };
+            prop_assert_eq!(tier_lo, expected(lo));
+            prop_assert_eq!(tier_hi, expected(hi));
+        }
+
+        #[test]
+        fn market_cap_tier_handles_exact_boundary_fractions_and_extremes(
+            sub_cent in 1_i64..=99_i64,
+        ) {
+            let thresholds = [
+                (50_000_000_i64, MarketCapTier::Nano, MarketCapTier::Micro),
+                (300_000_000_i64, MarketCapTier::Micro, MarketCapTier::Small),
+                (2_000_000_000_i64, MarketCapTier::Small, MarketCapTier::Mid),
+                (10_000_000_000_i64, MarketCapTier::Mid, MarketCapTier::Large),
+                (200_000_000_000_i64, MarketCapTier::Large, MarketCapTier::Mega),
+            ];
+            for (bound, below, at_or_above) in thresholds {
+                let frac = Decimal::new(sub_cent, 2);
+                let just_below = Decimal::from(bound).checked_sub(frac);
+                let just_above = Decimal::from(bound).checked_add(frac);
+                prop_assert!(just_below.is_some() && just_above.is_some());
+                if let (Some(b), Some(a)) = (just_below, just_above) {
+                    prop_assert_eq!(MarketCapTier::from_market_cap(b), below);
+                    prop_assert_eq!(MarketCapTier::from_market_cap(Decimal::from(bound)), at_or_above);
+                    prop_assert_eq!(MarketCapTier::from_market_cap(a), at_or_above);
+                }
+            }
+            prop_assert_eq!(MarketCapTier::from_market_cap(Decimal::MAX), MarketCapTier::Mega);
+            prop_assert_eq!(MarketCapTier::from_market_cap(Decimal::MIN), MarketCapTier::Nano);
         }
     }
 }

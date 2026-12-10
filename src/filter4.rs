@@ -1131,15 +1131,21 @@ fn market_context(
         .map(|input| input.value)
         .or_else(|| auto_sp500.as_ref().map(|(value, _, _)| *value));
     let ten_year = treasury_10y.map(pct);
-    let defensive = match (
-        cape_used.map(|cape| cape > p.defensive_cape),
-        sp500_yield
+    let defensive = {
+        let tri = |flag: Option<bool>| match flag {
+            None => crate::kernel::TRI_ABSENT,
+            Some(false) => crate::kernel::TRI_FALSE,
+            Some(true) => crate::kernel::TRI_TRUE,
+        };
+        let cape_trigger = cape_used.map(|cape| cape > p.defensive_cape);
+        let yield_trigger = sp500_yield
             .zip(ten_year)
-            .map(|(earnings, treasury)| earnings < treasury),
-    ) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
+            .map(|(earnings, treasury)| earnings < treasury);
+        match crate::kernel::defensive_market_state(tri(cape_trigger), tri(yield_trigger)) {
+            crate::kernel::MARKET_DEFENSIVE => Some(true),
+            crate::kernel::MARKET_NON_DEFENSIVE => Some(false),
+            _ => None,
+        }
     };
     let (universe_cape, universe_earnings_yield, universe_cape_issuers) =
         universe_proxies(work, policy);
@@ -1172,10 +1178,9 @@ fn market_context(
             fmt(sp500_yield),
             fmt(ten_year)
         ),
-        fcf_yield_hurdle: ig_yield
-            .map(pct)
-            .and_then(|yield_now| add(yield_now, p.fcf_spread_over_ig))
-            .map(|value| value.max(p.min_fcf_yield)),
+        fcf_yield_hurdle: crate::sources::macro_valuation::compute_fcf_yield_hurdle(ig_yield, p)
+            .ok()
+            .flatten(),
     }
 }
 
@@ -2003,8 +2008,10 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
             item.representative
                 && item.group == "standard"
                 && item.blocking_data.is_empty()
-                && p.min_investable_market_cap
-                    .is_none_or(|floor| item.result.market_cap.is_some_and(|cap| cap >= floor))
+                && crate::sources::us_universe::is_investable_for_ranking(
+                    item.result.market_cap,
+                    p.min_investable_market_cap,
+                )
         })
         .map(|(index, _)| index)
         .collect();

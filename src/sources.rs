@@ -712,29 +712,41 @@ fn collect_macro_valuation_series(
     if let Some(endpoint) = shiller_cape_endpoint {
         let request = macro_valuation::shiller_cape_request(endpoint);
         if let Some(index) = collector.fetch(provider, &request)? {
-            let payload = collector.payload(index)?;
             let lower = endpoint.to_ascii_lowercase();
-            if lower.ends_with(".xls") || lower.ends_with(".xlsx") {
-                let (cape, ey) =
-                    macro_valuation::parse_shiller_ie_data_xls(payload, as_of, &mut gaps)?;
-                series.push(cape);
-                if sp500_ey_endpoint.is_none() {
-                    series.push(ey);
+            let parsed = {
+                let payload = collector.payload(index)?;
+                if lower.ends_with(".xls") || lower.ends_with(".xlsx") {
+                    macro_valuation::parse_shiller_ie_data_xls(payload, as_of, &mut gaps).map(
+                        |(cape, ey)| {
+                            let mut out = vec![cape];
+                            if sp500_ey_endpoint.is_none() {
+                                out.push(ey);
+                            }
+                            out
+                        },
+                    )
+                } else {
+                    macro_valuation::parse_shiller_cape_csv(payload, as_of, &mut gaps)
+                        .map(|cape| vec![cape])
                 }
-            } else {
-                series.push(macro_valuation::parse_shiller_cape_csv(
-                    payload, as_of, &mut gaps,
-                )?);
+            };
+            match parsed {
+                Ok(parsed_series) => series.extend(parsed_series),
+                Err(error) => collector.parse_gap(&request, &error)?,
             }
         }
     }
     if let Some(endpoint) = sp500_ey_endpoint {
         let request = macro_valuation::sp500_earnings_yield_request(endpoint);
         if let Some(index) = collector.fetch(provider, &request)? {
-            let payload = collector.payload(index)?;
-            series.push(macro_valuation::parse_sp500_earnings_yield_csv(
-                payload, as_of, &mut gaps,
-            )?);
+            let parsed = {
+                let payload = collector.payload(index)?;
+                macro_valuation::parse_sp500_earnings_yield_csv(payload, as_of, &mut gaps)
+            };
+            match parsed {
+                Ok(ey) => series.push(ey),
+                Err(error) => collector.parse_gap(&request, &error)?,
+            }
         }
     }
     collector.gaps.extend(gaps);
@@ -767,6 +779,9 @@ pub struct FullUsLiveConfig<'a> {
     pub shiller_endpoint: &'a str,
     pub max_tickers: usize,
     pub universe_filter: us_universe::UsUniverseFilterConfig,
+    /// Optional local `sec_bulk.sqlite3` database providing upfront per-CIK SIC
+    /// codes and `10-K`/`20-F`/`40-F` filer classifications.
+    pub sec_bulk_db: Option<&'a Path>,
 }
 
 /// Result of a live full-US acquisition run prior to partitioned Merkle publication.
@@ -776,28 +791,47 @@ pub struct FullUsLiveOutput {
     pub macro_summary: macro_valuation::MacroValuationSummary,
     pub priced_tickers: usize,
     pub requested_tickers: usize,
+    pub post_enrichment_excluded: usize,
 }
 
-/// Executes the live full-US acquisition pipeline:
-/// 1. Full-US operating-equity discovery (SEC `company_tickers_exchange.json` +
-///    Nasdaq Trader `nasdaqlisted.txt` & `otherlisted.txt`).
-/// 2. Live FRED macro series (`BAMLC0A0CMEY`, `DGS10`, `DTB3`, `DGS3MO`, `CPIAUCSL`)
-///    plus Yale Shiller `ie_data.xls` (`SHILLER_CAPE` + `SP500_EARNINGS_YIELD`).
-/// 3. Live Alpaca batch bars + splits (`v2/stocks/bars`, 100 symbols/query) across
-///    the discovered operating-equity universe (up to `max_tickers`, cap `10_000`).
+/// Executes the live full-US acquisition pipeline without disk staging.
 pub fn acquire_full_us_live(
     config: &FullUsLiveConfig<'_>,
     policy: &Policy,
+) -> Result<FullUsLiveOutput> {
+    acquire_full_us_live_staged(config, policy, None)
+}
+
+/// Executes the live full-US acquisition pipeline, persisting raw payloads into
+/// `staging` when supplied so the archive store can verify and retain raw bytes:
+/// 1. Full-US operating-equity discovery (SEC `company_tickers_exchange.json` +
+///    Nasdaq Trader `dynamic/SymDir/nasdaqlisted.txt` & `otherlisted.txt`),
+///    enriched with upfront `SecBulkStore` SIC/`20-F`/`40-F` metadata when available.
+/// 2. Live FRED macro series (`BAMLC0A0CMEY`, `DGS10`, `DTB3`, `DGS3MO`, `CPIAUCSL`)
+///    plus Yale Shiller `ie_data.xls` (`SHILLER_CAPE` + `SP500_EARNINGS_YIELD`).
+/// 3. Live SEC submissions + companyfacts (`SecTextMode::IndexOnly`) with
+///    post-enrichment SIC-6770 SPAC & `20-F`/`40-F` exclusion.
+/// 4. Live Alpaca batch bars, splits, and monthly history across retained tickers.
+pub fn acquire_full_us_live_staged(
+    config: &FullUsLiveConfig<'_>,
+    policy: &Policy,
+    staging: Option<&mut StagingStore>,
 ) -> Result<FullUsLiveOutput> {
     validate_date(config.as_of)?;
     validate_timestamp(config.captured_at)?;
     validate_hash(config.policy_hash)?;
     policy.validate()?;
+    policy.validate_filter4()?;
+    let bulk_metadata = match config.sec_bulk_db {
+        Some(path) if path.exists() => sec_bulk::SecBulkStore::open(path)?.load_cik_metadata()?,
+        _ => std::collections::BTreeMap::new(),
+    };
     let mut provider = Provider::live_free(policy);
-    let mut collector = Collector::new(policy.data.max_attempts, None);
-    let discovery = us_universe::collect_full_us(
+    let mut collector = Collector::new(policy.data.max_attempts, staging);
+    let mut discovery = us_universe::collect_full_us_with_metadata(
         config.as_of,
         &config.universe_filter,
+        &bulk_metadata,
         &mut provider,
         &mut collector,
     )?;
@@ -825,7 +859,7 @@ pub fn acquire_full_us_live(
         policy.data.oldest_price_trading_days,
         90,
     )?;
-    let (issuers, securities, tickers) = build_full_us_entities(&discovery, config.max_tickers);
+    let (issuers, securities, _) = build_full_us_entities(&discovery, config.max_tickers);
     let mut issuer_work = issuers
         .into_iter()
         .map(|issuer| {
@@ -847,10 +881,31 @@ pub fn acquire_full_us_live(
         &mut collector,
         &mut issuer_work,
     )?;
+    let mut excluded_issuer_ids = std::collections::BTreeSet::new();
+    let mut post_enrichment_excluded = 0_usize;
+    for (issuer_id, work) in &issuer_work {
+        if let Some(reason) =
+            us_universe::post_enrichment_exclusion_reason(&work.issuer, &config.universe_filter)
+        {
+            excluded_issuer_ids.insert(issuer_id.clone());
+            post_enrichment_excluded = post_enrichment_excluded.saturating_add(1);
+            discovery
+                .excluded
+                .push(crate::model::ExcludedSponsorPosition {
+                    row_id: format!("sec_post:{issuer_id}"),
+                    ticker: Some(work.representative.clone()),
+                    name: work.issuer.name.clone(),
+                    reason: reason.into(),
+                });
+        }
+    }
+    issuer_work.retain(|id, _| !excluded_issuer_ids.contains(id));
     let mut security_work: Vec<entities::SecurityWork> = securities
         .into_iter()
+        .filter(|security| !excluded_issuer_ids.contains(&security.issuer_id))
         .map(entities::SecurityWork::new)
         .collect();
+    let requested_tickers = security_work.len();
     free::acquire_market_data(
         &options,
         policy,
@@ -893,7 +948,8 @@ pub fn acquire_full_us_live(
         discovery,
         macro_summary,
         priced_tickers,
-        requested_tickers: tickers.len(),
+        requested_tickers,
+        post_enrichment_excluded,
     })
 }
 

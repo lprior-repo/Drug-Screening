@@ -21,6 +21,7 @@ const POLICY_RESERVE_BYTES: u64 = 256 * 1024;
 pub(super) struct Collector<'a> {
     pub payloads: Vec<RawPayload>,
     pub references: Vec<PayloadRef>,
+    batch_attributions: Vec<(PayloadRef, PayloadRef)>,
     current: Option<(usize, RawPayload)>,
     pub attempts: Vec<FetchAttempt>,
     pub gaps: Vec<Gap>,
@@ -34,6 +35,7 @@ impl<'a> Collector<'a> {
         Self {
             payloads: Vec::new(),
             references: Vec::new(),
+            batch_attributions: Vec::new(),
             current: None,
             attempts: Vec::new(),
             gaps: Vec::new(),
@@ -274,10 +276,15 @@ impl<'a> Collector<'a> {
         } else {
             MAX_SNAPSHOT_PAYLOAD_BYTES
         };
+        let added_refs = other
+            .payloads
+            .len()
+            .checked_add(other.batch_attributions.len())
+            .ok_or_else(|| Error::Limit("payload attribution count overflow".into()))?;
         let next_refs = self
             .references
             .len()
-            .checked_add(other.payloads.len())
+            .checked_add(added_refs)
             .ok_or_else(|| Error::Limit("payload attribution count overflow".into()))?;
         if next_refs > MAX_PAYLOADS {
             return Err(Error::Limit(format!(
@@ -298,12 +305,15 @@ impl<'a> Collector<'a> {
             )));
         }
         self.references
-            .try_reserve(other.payloads.len())
+            .try_reserve(added_refs)
             .map_err(|_| Error::Limit("payload reference allocation".into()))?;
         if self.staging.is_none() {
             self.payloads
                 .try_reserve(other.payloads.len())
                 .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
+            self.batch_attributions
+                .try_reserve(other.batch_attributions.len())
+                .map_err(|_| Error::Limit("batch attribution allocation".into()))?;
         }
         self.attempts
             .try_reserve(other.attempts.len())
@@ -313,15 +323,29 @@ impl<'a> Collector<'a> {
             .map_err(|_| Error::Limit("gap allocation".into()))?;
         let initial_refs = self.references.len();
         let initial_payloads = self.payloads.len();
+        let initial_batch_attrs = self.batch_attributions.len();
         let initial_bytes = self.bytes;
         let initial_current = self.current.clone();
-        if let Err(error) = other
+        let replay = other
             .payloads
             .into_iter()
             .try_for_each(|payload| self.record_payload(payload).map(|_| ()))
-        {
+            .and_then(|()| {
+                for (batch_ref, subject_ref) in other.batch_attributions {
+                    if let Some(stage) = self.staging.as_deref_mut() {
+                        stage.attribute_batch_subject(&batch_ref, &subject_ref)?;
+                    } else {
+                        self.batch_attributions
+                            .push((batch_ref, subject_ref.clone()));
+                    }
+                    self.references.push(subject_ref);
+                }
+                Ok(())
+            });
+        if let Err(error) = replay {
             self.references.truncate(initial_refs);
             self.payloads.truncate(initial_payloads);
+            self.batch_attributions.truncate(initial_batch_attrs);
             self.bytes = initial_bytes;
             self.current = initial_current;
             return Err(error);
@@ -331,7 +355,8 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
-    /// Records a symbol present in a parsed batch without another HTTP call.
+    /// Records a symbol present in a parsed batch without another HTTP call
+    /// and without duplicating batch bytes in memory or against byte ceilings.
     pub fn attribute_batch_subject(&mut self, batch: &RawPayload, ticker: &str) -> Result<()> {
         self.preflight()?;
         self.references
@@ -346,17 +371,27 @@ impl<'a> Collector<'a> {
         if let Some(stage) = self.staging.as_deref_mut() {
             stage.attribute_batch_subject(&batch.reference, &reference)?;
         } else {
-            self.payloads
+            // Ensure the underlying batch bytes exist once (zero-copy for the
+            // remaining 99 symbols in a 100-symbol batch).
+            if !self
+                .payloads
+                .iter()
+                .any(|existing| existing.reference.hash == batch.reference.hash)
+            {
+                self.payloads
+                    .try_reserve(1)
+                    .map_err(|_| Error::Limit("batch payload allocation".into()))?;
+                self.bytes = self
+                    .bytes
+                    .checked_add(batch.reference.bytes)
+                    .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
+                self.payloads.push(batch.clone());
+            }
+            self.batch_attributions
                 .try_reserve(1)
-                .map_err(|_| Error::Limit("batch payload allocation".into()))?;
-            self.bytes = self
-                .bytes
-                .checked_add(reference.bytes)
-                .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
-            self.payloads.push(RawPayload {
-                reference: reference.clone(),
-                bytes: batch.bytes.clone(),
-            });
+                .map_err(|_| Error::Limit("batch attribution allocation".into()))?;
+            self.batch_attributions
+                .push((batch.reference.clone(), reference.clone()));
         }
         self.attempts.push(FetchAttempt {
             source: reference.source.clone(),
@@ -481,7 +516,11 @@ impl<'a> Collector<'a> {
                 .try_reserve(1)
                 .map_err(|_| Error::Limit("payload attribution allocation".into()))?;
         }
-        let index = self.references.len();
+        let index = if self.staging.is_some() {
+            self.references.len()
+        } else {
+            self.payloads.len()
+        };
         let reference = match self.staging.as_deref_mut() {
             Some(staging) => staging.put_payload(&payload)?,
             None => payload.reference.clone(),
@@ -594,6 +633,47 @@ mod tests {
             clean_target.merge(staged_worker),
             Err(Error::Invalid(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_attributions_avoid_byte_amplification_and_preserve_subsequent_payload_indices()
+    -> Result<()> {
+        let mut worker = Collector::new(1, None);
+        let batch_body = vec![b'x'; 4096];
+        let batch = RawPayload::new(
+            "alpaca:historical_sip",
+            Dataset::Prices,
+            None,
+            "2026-12-09T00:00:00Z",
+            batch_body.clone(),
+        )?;
+        let idx0 = worker.record_payload(batch.clone())?;
+        assert_eq!(worker.payload(idx0)?.bytes.len(), 4096);
+        for i in 0..100_u32 {
+            worker.attribute_batch_subject(&batch, &format!("T{i:03}"))?;
+        }
+        assert_eq!(worker.payloads.len(), 1);
+        assert_eq!(worker.bytes, 4096);
+        assert_eq!(worker.references.len(), 101);
+
+        let second = RawPayload::new(
+            "alpaca:corporate_actions",
+            Dataset::Splits,
+            None,
+            "2026-12-09T00:00:01Z",
+            b"{\"splits\":[]}".to_vec(),
+        )?;
+        let idx1 = worker.record_payload(second)?;
+        assert_eq!(worker.payload(idx1)?.bytes, b"{\"splits\":[]}");
+
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::Store::open(dir.path())?;
+        let mut stage = store.begin_stage()?;
+        let mut main_collector = Collector::new(1, Some(&mut stage));
+        main_collector.merge(worker)?;
+        assert_eq!(main_collector.references.len(), 102);
+        assert_eq!(main_collector.bytes, 4096 + 13);
         Ok(())
     }
 }

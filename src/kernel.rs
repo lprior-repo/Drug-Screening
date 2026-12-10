@@ -82,6 +82,10 @@ pub const fn pb_ranking_enabled_for_sic_code(sic: u32) -> bool {
     flux,
     flux::sig(fn(market_cap_usd: i64) -> u8{v: v <= 5
         && (market_cap_usd >= 200_000_000_000 => v == 5)
+        && ((10_000_000_000 <= market_cap_usd && market_cap_usd < 200_000_000_000) => v == 4)
+        && ((2_000_000_000 <= market_cap_usd && market_cap_usd < 10_000_000_000) => v == 3)
+        && ((300_000_000 <= market_cap_usd && market_cap_usd < 2_000_000_000) => v == 2)
+        && ((50_000_000 <= market_cap_usd && market_cap_usd < 300_000_000) => v == 1)
         && (market_cap_usd < 50_000_000 => v == 0)})
 )]
 pub const fn classify_market_cap_tier_usd(market_cap_usd: i64) -> u8 {
@@ -177,7 +181,8 @@ pub const fn hurdle_rate_bps(ig_yield_bps: i64, spread_bps: i64, min_hurdle_bps:
     flux::sig(fn(cape_state: u8{cape_state <= 2}, ey_state: u8{ey_state <= 2})
               -> u8{v: v <= 2
                     && ((cape_state == 2 || ey_state == 2) => v == 2)
-                    && ((cape_state == 1 && ey_state == 1) => v == 1)})
+                    && ((cape_state == 1 && ey_state == 1) => v == 1)
+                    && ((!(cape_state == 2 || ey_state == 2) && !(cape_state == 1 && ey_state == 1)) => v == 0)})
 )]
 pub const fn defensive_market_state(cape_state: u8, ey_state: u8) -> u8 {
     if cape_state == 2 || ey_state == 2 {
@@ -236,6 +241,7 @@ pub const fn stress_test_price_margin_ok(price_scaled: i64, intrinsic_scaled: i6
     flux::sig(fn(price_state: u8{price_state <= 2}, epv_state: u8{epv_state <= 2})
               -> u8{v: v <= 2
                     && ((price_state == 2 || epv_state == 2) => v == 2)
+                    && ((!(price_state == 2 || epv_state == 2) && (price_state == 1 || epv_state == 1)) => v == 1)
                     && ((price_state == 0 && epv_state == 0) => v == 0)})
 )]
 pub const fn combine_stress_test_outcomes(price_state: u8, epv_state: u8) -> u8 {

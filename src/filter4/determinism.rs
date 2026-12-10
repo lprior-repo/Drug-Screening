@@ -102,16 +102,25 @@ fn floor_with_depreciation(
 ) -> Option<Decimal> {
     match (greenwald_estimate, depreciation_floor) {
         (Some(greenwald), Some(depr)) => {
-            let scale = Decimal::from(10_000_i64);
-            if greenwald >= Decimal::ZERO
-                && depr >= Decimal::ZERO
-                && let (Some(g_scaled), Some(d_scaled)) = (mul(greenwald, scale), mul(depr, scale))
-                && g_scaled.fract().is_zero()
-                && d_scaled.fract().is_zero()
-                && let (Ok(g_i64), Ok(d_i64)) = (i64::try_from(g_scaled), i64::try_from(d_scaled))
-            {
-                let floored = crate::kernel::maintenance_capex_floor_scaled(g_i64, d_i64);
-                return Some(Decimal::new(floored, 4).normalize());
+            if greenwald >= Decimal::ZERO && depr >= Decimal::ZERO {
+                if let (Ok(g_whole), Ok(d_whole)) = (
+                    i64::try_from(greenwald.floor()),
+                    i64::try_from(depr.floor()),
+                ) && g_whole != d_whole
+                {
+                    let winner = crate::kernel::maintenance_capex_floor_scaled(g_whole, d_whole);
+                    return Some(if winner == g_whole { greenwald } else { depr });
+                }
+                let scale = Decimal::from(10_000_i64);
+                if let (Some(g_scaled), Some(d_scaled)) = (mul(greenwald, scale), mul(depr, scale))
+                    && g_scaled.fract().is_zero()
+                    && d_scaled.fract().is_zero()
+                    && let (Ok(g_i64), Ok(d_i64)) =
+                        (i64::try_from(g_scaled), i64::try_from(d_scaled))
+                {
+                    let floored = crate::kernel::maintenance_capex_floor_scaled(g_i64, d_i64);
+                    return Some(Decimal::new(floored, 4).normalize());
+                }
             }
             Some(greenwald.max(depr))
         }
@@ -538,6 +547,7 @@ pub fn evaluate_stress_test_25pct(input: &StressTestInput) -> StressTestOutcome 
 
     let price_clears = input
         .current_price
+        .filter(|price| *price >= Decimal::ZERO)
         .zip(
             input
                 .intrinsic_value_per_share
@@ -545,8 +555,7 @@ pub fn evaluate_stress_test_25pct(input: &StressTestInput) -> StressTestOutcome 
         )
         .and_then(|(price, iv)| {
             let scale = Decimal::from(10_000_i64);
-            if price >= Decimal::ZERO
-                && let (Some(p_s), Some(iv_s)) = (mul(price, scale), mul(iv, scale))
+            if let (Some(p_s), Some(iv_s)) = (mul(price, scale), mul(iv, scale))
                 && p_s.fract().is_zero()
                 && iv_s.fract().is_zero()
                 && let (Ok(p_i64), Ok(iv_i64)) = (i64::try_from(p_s), i64::try_from(iv_s))
@@ -1153,69 +1162,89 @@ mod proptests {
 
     proptest! {
         #[test]
-        fn sic_pb_ranking_matches_verified_kernel_for_all_four_digit_codes(
+        fn sic_pb_ranking_matches_exact_industry_ranges_and_sector_overrides(
             sic in 0_u32..=9999_u32,
         ) {
             let label = format!("SIC {sic:04} Sample Industry");
             let parsed = SicCode::parse(Some(&label));
             prop_assert_eq!(parsed.map(SicCode::value), Some(sic));
-            let enabled = pb_ranking_enabled_for_sic(parsed, "industrial");
-            prop_assert_eq!(enabled, kernel::pb_ranking_enabled_for_sic_code(sic));
+            let expected_by_sic = (6000..=6799).contains(&sic)
+                || (4900..=4999).contains(&sic)
+                || (4000..=4799).contains(&sic);
+            prop_assert_eq!(pb_ranking_enabled_for_sic(parsed, "standard"), expected_by_sic);
+            prop_assert_eq!(pb_ranking_enabled_for_sic(parsed, "industrial"), expected_by_sic);
+            prop_assert_eq!(kernel::pb_ranking_enabled_for_sic_code(sic), expected_by_sic);
             prop_assert!(pb_ranking_enabled_for_sic(parsed, "bank"));
             prop_assert!(pb_ranking_enabled_for_sic(parsed, "insurer"));
             prop_assert!(pb_ranking_enabled_for_sic(parsed, "equity_reit"));
         }
 
         #[test]
-        fn stress_test_25pct_price_monotonic_and_exact_boundary(
-            price_cents in 1_i64..=500_000_i64,
-            iv_cents in 1_i64..=500_000_i64,
-            lower_delta in 0_i64..=50_000_i64,
+        fn stress_test_25pct_covers_price_epv_negative_and_fractional_fallback(
+            price_micro in -50_000_i64..=5_000_000_i64,
+            iv_micro in 0_i64..=5_000_000_i64,
+            epv_cash in proptest::option::of(0_i64..=5_000_000_i64),
+            mcap in 1_i64..=50_000_000_i64,
+            hurdle_bps in 100_i64..=2_000_i64,
         ) {
-            let p = Decimal::new(price_cents, 2);
-            let iv = Decimal::new(iv_cents, 2);
+            let price = Decimal::new(price_micro, 5);
+            let iv = Decimal::new(iv_micro, 5);
+            let hurdle = Decimal::new(hurdle_bps, 4);
             let outcome = evaluate_stress_test_25pct(&StressTestInput {
-                current_price: Some(p),
+                current_price: Some(price),
                 intrinsic_value_per_share: Some(iv),
-                ..StressTestInput::default()
+                normalized_cycle_distributable_cash: epv_cash.map(Decimal::from),
+                market_cap: Some(Decimal::from(mcap)),
+                fcf_yield_hurdle: Some(hurdle),
             });
-            let expected_pass = kernel::stress_test_price_margin_ok(price_cents, iv_cents);
-            prop_assert_eq!(outcome == StressTestOutcome::Passed, expected_pass);
-            if outcome == StressTestOutcome::Passed {
-                let lower_p = Decimal::new(price_cents.saturating_sub(lower_delta).max(1), 2);
-                let lower_outcome = evaluate_stress_test_25pct(&StressTestInput {
-                    current_price: Some(lower_p),
-                    intrinsic_value_per_share: Some(iv),
-                    ..StressTestInput::default()
-                });
-                prop_assert_eq!(lower_outcome, StressTestOutcome::Passed);
+            let price_ok = if price_micro >= 0 && iv_micro > 0 {
+                Some(i128::from(price_micro) * 4 <= i128::from(iv_micro) * 3)
+            } else {
+                None
+            };
+            let epv_ok = epv_cash.map(|cash| {
+                let stressed_cash = Decimal::from(cash) * Decimal::new(75, 2);
+                stressed_cash / Decimal::from(mcap) >= hurdle
+            });
+            let expected = match (price_ok, epv_ok) {
+                (Some(true), _) | (_, Some(true)) => StressTestOutcome::Passed,
+                (Some(false), _) | (_, Some(false)) => StressTestOutcome::Failed,
+                (None, None) => StressTestOutcome::InsufficientData,
+            };
+            prop_assert_eq!(outcome, expected);
+            if price_micro < 0 && epv_cash.is_none() {
+                prop_assert_eq!(outcome, StressTestOutcome::InsufficientData);
             }
         }
 
         #[test]
-        fn greenwald_maintenance_capex_always_floors_at_depreciation(
-            rev in 100_i64..=10_000_000_i64,
-            capex in 0_i64..=5_000_000_i64,
-            depr in 1_i64..=5_000_000_i64,
+        fn greenwald_maintenance_capex_multi_year_lookback_and_depreciation_floor(
+            rows in prop::collection::vec((100_i64..=10_000_000_i64, 0_i64..=5_000_000_i64, 1_i64..=5_000_000_i64), 1..=8),
             fcf_ni_bps in 0_i64..=20_000_i64,
         ) {
-            let sample = MaintenanceCapexSample {
-                period_end: "2025-12-31".into(),
-                revenue: Some(Decimal::from(rev)),
-                capex: Some(Decimal::from(capex)),
-                depreciation: Some(Decimal::from(depr)),
-            };
+            let samples: Vec<MaintenanceCapexSample> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, (rev, capex, depr))| MaintenanceCapexSample {
+                    period_end: format!("{}-12-31", 2018_usize.saturating_add(idx)),
+                    revenue: Some(Decimal::from(*rev)),
+                    capex: Some(Decimal::from(*capex)),
+                    depreciation: Some(Decimal::from(*depr)),
+                })
+                .collect();
             let threshold = Decimal::new(35, 2);
             let min_conv = Decimal::new(80, 2);
             let fcf_ni = Decimal::new(fcf_ni_bps, 4);
-            let out = estimate_greenwald_maintenance_capex(&[sample], Some(fcf_ni), threshold, min_conv);
+            let out = estimate_greenwald_maintenance_capex(&samples, Some(fcf_ni), threshold, min_conv);
             prop_assert!(out.estimated_maintenance_capex.is_some());
-            if let Some(est) = out.estimated_maintenance_capex {
-                prop_assert!(est >= Decimal::from(depr));
+            if let (Some(est), Some((_, _, latest_depr))) = (out.estimated_maintenance_capex, rows.last()) {
+                prop_assert!(est >= Decimal::from(*latest_depr));
                 if let Some(g) = out.greenwald_estimate {
                     prop_assert!(est >= g);
+                    prop_assert_eq!(est, g.max(Decimal::from(*latest_depr)));
                 }
             }
+            prop_assert!(out.avg_5yr_capex_to_revenue.is_some());
             prop_assert_eq!(out.needs_review, out.diverges_sharply || out.fcf_conversion_below_min);
             prop_assert_eq!(out.fcf_conversion_below_min, fcf_ni < min_conv);
         }
