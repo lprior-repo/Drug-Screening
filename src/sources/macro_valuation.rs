@@ -6,7 +6,9 @@
 //! explicit source-addressed provenance.
 
 use std::collections::BTreeSet;
+use std::io::Cursor;
 
+use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +30,8 @@ pub const SERIES_TBILL_3M_CMT: &str = "DGS3MO";
 pub const SERIES_CPI: &str = "CPIAUCSL";
 pub const SERIES_SHILLER_CAPE: &str = "SHILLER_CAPE";
 pub const SERIES_SP500_EARNINGS_YIELD: &str = "SP500_EARNINGS_YIELD";
+pub const DEFAULT_SHILLER_XLS_ENDPOINT: &str =
+    "blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls";
 
 const MAX_OBSERVATIONS: usize = 20_000;
 const MAX_COLUMNS: usize = 64;
@@ -359,6 +363,163 @@ pub fn parse_shiller_bundle_csv(
     Ok((cape_series, ey_series))
 }
 
+/// Parses Yale's official Shiller Excel workbook (`ie_data.xls` / `.xlsx`),
+/// reading the `"Data"` worksheet (`Date`, `P`, `E`, `CAPE` columns) into
+/// `(SHILLER_CAPE, SP500_EARNINGS_YIELD)` with exact decimal conversion.
+pub fn parse_shiller_ie_data_xls(
+    payload: &RawPayload,
+    as_of: &str,
+    gaps: &mut Vec<Gap>,
+) -> Result<(MacroSeries, MacroSeries)> {
+    validate_date(as_of)?;
+    let range = open_shiller_sheet(&payload.bytes)?;
+    let (header_row, cols) = locate_shiller_xls_columns(&range)?;
+    let mut cape_obs = Vec::new();
+    let mut ey_obs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (row_offset, row) in range
+        .rows()
+        .enumerate()
+        .skip(header_row.saturating_add(1))
+        .take(MAX_OBSERVATIONS)
+    {
+        let Some(date_raw) = row.get(cols.date).and_then(xls_date_text) else {
+            continue;
+        };
+        let Ok(date) = normalize_shiller_date(&date_raw) else {
+            continue;
+        };
+        if date.as_str() > as_of {
+            continue;
+        }
+        if !seen.insert(date.clone()) {
+            return Err(Error::Source(format!(
+                "duplicate Shiller XLS date {date} at row {}",
+                row_offset.saturating_add(1)
+            )));
+        }
+        let location = format!("Data!row:{}", row_offset.saturating_add(1));
+        let ctx = CellContext {
+            payload,
+            date: &date,
+            location: &location,
+        };
+        let cape_text = row.get(cols.cape).and_then(xls_value_text);
+        let earnings_text = row.get(cols.earnings).and_then(xls_value_text);
+        let price_text = row.get(cols.price).and_then(xls_value_text);
+        let cape = parse_cape_cell(cape_text.as_deref(), &ctx, gaps)?;
+        let ey = derive_earnings_over_price(
+            earnings_text.as_deref(),
+            price_text.as_deref(),
+            &ctx,
+            gaps,
+        )?;
+        push_observation(&mut cape_obs, date.clone(), cape, "Shiller CAPE")?;
+        push_observation(&mut ey_obs, date, ey, "S&P 500 earnings yield")?;
+    }
+    let cape_series = finish_series_dataset(
+        SERIES_SHILLER_CAPE,
+        cape_obs,
+        Dataset::ShillerCape,
+        gaps,
+        "Shiller CAPE",
+    )?;
+    let ey_series = finish_series_dataset(
+        SERIES_SP500_EARNINGS_YIELD,
+        ey_obs,
+        Dataset::Sp500EarningsYield,
+        gaps,
+        "S&P 500 earnings yield",
+    )?;
+    Ok((cape_series, ey_series))
+}
+
+fn open_shiller_sheet(bytes: &[u8]) -> Result<calamine::Range<Data>> {
+    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|_| Error::Source("Shiller workbook is not a valid XLS/XLSX file".into()))?;
+    let sheets = workbook.sheet_names().to_vec();
+    let sheet_name = sheets
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case("Data"))
+        .or_else(|| sheets.first())
+        .cloned()
+        .ok_or_else(|| Error::Source("Shiller workbook has no worksheets".into()))?;
+    let range = workbook
+        .worksheet_range(&sheet_name)
+        .map_err(|_| Error::Source("Shiller workbook worksheet is unreadable".into()))?;
+    if range.height() > MAX_OBSERVATIONS || range.width() > 128 {
+        return Err(Error::Limit("Shiller workbook dimensions".into()));
+    }
+    Ok(range)
+}
+
+fn locate_shiller_xls_columns(range: &calamine::Range<Data>) -> Result<(usize, BundleColumns)> {
+    for (row_idx, row) in range.rows().enumerate().take(20) {
+        let headers: Vec<String> = row
+            .iter()
+            .map(|cell| {
+                xls_value_text(cell)
+                    .map(|text| text.trim().to_ascii_lowercase())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let date = headers
+            .iter()
+            .position(|h| h == "date" || h == "observation_date");
+        let price = headers
+            .iter()
+            .position(|h| h == "p" || h == "price" || h == "sp500_price");
+        let earnings = headers.iter().position(|h| h == "e" || h == "earnings");
+        let cape = headers
+            .iter()
+            .position(|h| h == "cape" || h == "shiller_cape" || h.starts_with("cape"));
+        if let (Some(date), Some(price), Some(earnings), Some(cape)) = (date, price, earnings, cape)
+        {
+            return Ok((
+                row_idx,
+                BundleColumns {
+                    date,
+                    price,
+                    earnings,
+                    cape,
+                },
+            ));
+        }
+    }
+    Err(Error::Source(
+        "Shiller workbook Data sheet missing Date/P/E/CAPE header row".into(),
+    ))
+}
+
+fn xls_date_text(cell: &Data) -> Option<String> {
+    match cell {
+        Data::Float(value) => {
+            let dec = Decimal::try_from(*value).ok()?.round_dp(2);
+            Some(format!("{dec:.2}"))
+        }
+        Data::Int(value) => Some(value.to_string()),
+        Data::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn xls_value_text(cell: &Data) -> Option<String> {
+    match cell {
+        Data::Float(value) => Decimal::try_from(*value)
+            .ok()
+            .map(|d| d.normalize().to_string()),
+        Data::Int(value) => Some(value.to_string()),
+        Data::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Evaluates Filter 4 macro triggers, hurdle rate, and defensive-market lock
 /// from canonical `MacroSeries` inputs on or before `as_of`.
 pub fn evaluate_macro_triggers(
@@ -467,6 +628,26 @@ fn compute_fcf_yield_hurdle(
     ig_yield_pct
         .map(|ig_pct| {
             let ig_dec = percent_to_decimal(ig_pct, "IG yield")?;
+            let bps_scale = Decimal::from(10_000_i64);
+            if let (Some(ig_s), Some(sp_s), Some(min_s)) = (
+                ig_dec.checked_mul(bps_scale),
+                policy.fcf_spread_over_ig.checked_mul(bps_scale),
+                policy.min_fcf_yield.checked_mul(bps_scale),
+            ) && ig_s.fract().is_zero()
+                && sp_s.fract().is_zero()
+                && min_s.fract().is_zero()
+                && let (Ok(ig_b), Ok(sp_b), Ok(min_b)) = (
+                    i64::try_from(ig_s),
+                    i64::try_from(sp_s),
+                    i64::try_from(min_s),
+                )
+                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&ig_b)
+                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&sp_b)
+                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&min_b)
+            {
+                let out_bps = crate::kernel::hurdle_rate_bps(ig_b, sp_b, min_b);
+                return Ok(Decimal::new(out_bps, 4));
+            }
             let spread = ig_dec
                 .checked_add(policy.fcf_spread_over_ig)
                 .ok_or_else(|| Error::Invalid("FCF yield hurdle overflow".into()))?;
@@ -497,9 +678,17 @@ fn classify_defensive_market(
             "S&P 500 earnings yield {ey} is below 10-year Treasury yield {dgs10}"
         ));
     }
-    let status = match (cape_triggered, ey_triggered) {
-        (Some(true), _) | (_, Some(true)) => DefensiveMarketStatus::Defensive,
-        (Some(false), Some(false)) => {
+    let encode = |opt: Option<bool>| match opt {
+        None => crate::kernel::TRI_ABSENT,
+        Some(false) => crate::kernel::TRI_FALSE,
+        Some(true) => crate::kernel::TRI_TRUE,
+    };
+    let status = match crate::kernel::defensive_market_state(
+        encode(cape_triggered),
+        encode(ey_triggered),
+    ) {
+        crate::kernel::MARKET_DEFENSIVE => DefensiveMarketStatus::Defensive,
+        crate::kernel::MARKET_NON_DEFENSIVE => {
             if let (Some(c), Some(ey), Some(dgs10)) = (cape_val, ey_val, dgs10_decimal) {
                 reasons.push(format!(
                     "Non-defensive market: Shiller CAPE {c} <= {} and S&P 500 earnings yield {ey} >= 10-year Treasury {dgs10}",
@@ -1662,5 +1851,104 @@ mod tests {
         let decoded: MacroValuationSummary = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, summary);
         Ok(())
+    }
+
+    #[test]
+    fn parse_shiller_ie_data_xls_rejects_invalid_workbook_and_formats_dates() -> Result<()> {
+        let bad = raw(
+            Dataset::ShillerCape,
+            "ie_data.xls",
+            b"not an excel workbook",
+        )?;
+        let mut gaps = Vec::new();
+        assert!(matches!(
+            parse_shiller_ie_data_xls(&bad, "2026-12-10", &mut gaps),
+            Err(Error::Source(_))
+        ));
+        assert_eq!(
+            xls_date_text(&calamine::Data::Float(2026.01)).as_deref(),
+            Some("2026.01")
+        );
+        assert_eq!(
+            xls_date_text(&calamine::Data::Float(2026.1)).as_deref(),
+            Some("2026.10")
+        );
+        assert_eq!(
+            xls_date_text(&calamine::Data::String(" 2025.12 ".into())).as_deref(),
+            Some("2025.12")
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use rust_decimal::Decimal;
+
+    use super::{
+        DefensiveMarketStatus, SERIES_IG_YIELD, SERIES_SHILLER_CAPE, SERIES_SP500_EARNINGS_YIELD,
+        SERIES_TREASURY_10Y, evaluate_macro_triggers,
+    };
+    use crate::{
+        kernel,
+        model::{DatedObservation, MacroSeries, Observation, Provenance},
+        policy::Filter4Policy,
+    };
+
+    fn test_series(id: &str, date: &str, value: Decimal, unit: &str) -> MacroSeries {
+        MacroSeries {
+            series_id: id.into(),
+            observations: vec![DatedObservation {
+                date: date.into(),
+                value: Observation::Value {
+                    amount: value,
+                    provenance: Provenance {
+                        source: "proptest".into(),
+                        location: id.into(),
+                        retrieved_at: "2026-12-09T00:00:00Z".into(),
+                        payload_hash: "0".repeat(64),
+                        fiscal_period: None,
+                        unit: unit.into(),
+                        transformations: Vec::new(),
+                    },
+                },
+            }],
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn macro_triggers_obey_defensive_lattice_and_hurdle_floor(
+            ig_bps in 0_i64..=2_500_i64,
+            dgs10_bps in 0_i64..=2_500_i64,
+            cape_x10 in 50_i64..=600_i64,
+            ey_bps in 50_i64..=2_000_i64,
+        ) {
+            let policy = Filter4Policy::default();
+            let series = vec![
+                test_series(SERIES_IG_YIELD, "2026-12-08", Decimal::new(ig_bps, 2), "percent"),
+                test_series(SERIES_TREASURY_10Y, "2026-12-08", Decimal::new(dgs10_bps, 2), "percent"),
+                test_series(SERIES_SHILLER_CAPE, "2026-11-30", Decimal::new(cape_x10, 1), "ratio"),
+                test_series(SERIES_SP500_EARNINGS_YIELD, "2026-11-30", Decimal::new(ey_bps, 4), "ratio"),
+            ];
+            let summary = evaluate_macro_triggers(&series, "2026-12-09", &policy, 10, 120);
+            prop_assert!(summary.is_ok());
+            if let Ok(summary) = summary {
+                let expected_bps = kernel::hurdle_rate_bps(ig_bps, 150, 600);
+                prop_assert_eq!(summary.fcf_yield_hurdle, Some(Decimal::new(expected_bps, 4)));
+                if let Some(hurdle) = summary.fcf_yield_hurdle {
+                    prop_assert!(hurdle >= policy.min_fcf_yield);
+                }
+                let cape_def = Decimal::new(cape_x10, 1) > policy.defensive_cape;
+                let ey_def = Decimal::new(ey_bps, 4) < Decimal::new(dgs10_bps, 4);
+                let expected_status = if cape_def || ey_def {
+                    DefensiveMarketStatus::Defensive
+                } else {
+                    DefensiveMarketStatus::NonDefensive
+                };
+                prop_assert_eq!(summary.defensive_market, expected_status);
+            }
+        }
     }
 }

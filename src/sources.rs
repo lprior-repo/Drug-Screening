@@ -696,9 +696,19 @@ pub fn fetch_macro_valuation_series(
         let request = macro_valuation::shiller_cape_request(endpoint);
         if let Some(index) = collector.fetch(&mut provider, &request)? {
             let payload = collector.payload(index)?;
-            series.push(macro_valuation::parse_shiller_cape_csv(
-                payload, as_of, &mut gaps,
-            )?);
+            let lower = endpoint.to_ascii_lowercase();
+            if lower.ends_with(".xls") || lower.ends_with(".xlsx") {
+                let (cape, ey) =
+                    macro_valuation::parse_shiller_ie_data_xls(payload, as_of, &mut gaps)?;
+                series.push(cape);
+                if sp500_ey_endpoint.is_none() {
+                    series.push(ey);
+                }
+            } else {
+                series.push(macro_valuation::parse_shiller_cape_csv(
+                    payload, as_of, &mut gaps,
+                )?);
+            }
         }
     }
     if let Some(endpoint) = sp500_ey_endpoint {
@@ -729,4 +739,214 @@ pub fn load_grouped_daily_prices(
     let payloads =
         grouped_prices::load_grouped_daily_directory(dir, dates, retrieved_at, &mut collector)?;
     grouped_prices::build_grouped_daily_market_data(&payloads, tickers, as_of)
+}
+
+/// Configuration for a live full-US acquisition run (`FullUsPipeline.tla`).
+pub struct FullUsLiveConfig<'a> {
+    pub as_of: &'a str,
+    pub captured_at: &'a str,
+    pub policy_hash: &'a str,
+    pub shiller_endpoint: &'a str,
+    pub max_tickers: usize,
+    pub universe_filter: us_universe::UsUniverseFilterConfig,
+}
+
+/// Result of a live full-US acquisition run prior to partitioned Merkle publication.
+pub struct FullUsLiveOutput {
+    pub snapshot: Snapshot,
+    pub discovery: us_universe::UsUniverseDiscovery,
+    pub macro_summary: macro_valuation::MacroValuationSummary,
+    pub priced_tickers: usize,
+    pub requested_tickers: usize,
+}
+
+/// Executes the live full-US acquisition pipeline:
+/// 1. Full-US operating-equity discovery (SEC `company_tickers_exchange.json` +
+///    Nasdaq Trader `nasdaqlisted.txt` & `otherlisted.txt`).
+/// 2. Live FRED macro series (`BAMLC0A0CMEY`, `DGS10`, `DTB3`, `DGS3MO`, `CPIAUCSL`)
+///    plus Yale Shiller `ie_data.xls` (`SHILLER_CAPE` + `SP500_EARNINGS_YIELD`).
+/// 3. Live Alpaca batch bars + splits (`v2/stocks/bars`, 100 symbols/query) across
+///    the discovered operating-equity universe (up to `max_tickers`, cap `10_000`).
+pub fn acquire_full_us_live(
+    config: &FullUsLiveConfig<'_>,
+    policy: &Policy,
+) -> Result<FullUsLiveOutput> {
+    validate_date(config.as_of)?;
+    validate_timestamp(config.captured_at)?;
+    validate_hash(config.policy_hash)?;
+    policy.validate()?;
+    let mut provider = Provider::live_free(policy);
+    let mut collector = Collector::new(policy.data.max_attempts, None);
+    let discovery = us_universe::collect_full_us(
+        config.as_of,
+        &config.universe_filter,
+        &mut provider,
+        &mut collector,
+    )?;
+    let options = RefreshOptions {
+        as_of: config.as_of.into(),
+        captured_at: config.captured_at.into(),
+        fixture: None,
+        etf_holdings: None,
+        sec_text: SecTextMode::IndexOnly,
+    };
+    let mut macro_series =
+        enrich::free_macro_series(&options, policy, &mut provider, &mut collector)?;
+    let (shiller_series, shiller_gaps) =
+        fetch_macro_valuation_series(Some(config.shiller_endpoint), None, config.as_of, policy)?;
+    macro_series.extend(shiller_series);
+    collector.gaps.extend(shiller_gaps);
+    let macro_summary = macro_valuation::evaluate_macro_triggers(
+        &macro_series,
+        config.as_of,
+        &policy.filter4,
+        policy.data.oldest_price_trading_days,
+        120,
+    )?;
+    let (mut issuers, mut securities, tickers) =
+        build_full_us_entities(&discovery, config.max_tickers);
+    let priced_tickers = fetch_full_us_alpaca_bars(
+        &mut provider,
+        &mut collector,
+        &tickers,
+        config.as_of,
+        policy,
+        &mut securities,
+    )?;
+    let snapshot = Snapshot {
+        schema_version: SCHEMA_VERSION,
+        producer_version: crate::ENGINE_VERSION.into(),
+        as_of: config.as_of.into(),
+        captured_at: config.captured_at.into(),
+        mode: SnapshotMode::Live,
+        policy_hash: config.policy_hash.into(),
+        derived_from_snapshot: None,
+        universe: discovery.universe.clone(),
+        issuers: std::mem::take(&mut issuers),
+        securities,
+        macro_series,
+        payloads: collector.references,
+        attempts: collector.attempts,
+        gaps: collector.gaps,
+        financial_basis: None,
+    };
+    Ok(FullUsLiveOutput {
+        snapshot,
+        discovery,
+        macro_summary,
+        priced_tickers,
+        requested_tickers: tickers.len(),
+    })
+}
+
+fn build_full_us_entities(
+    discovery: &us_universe::UsUniverseDiscovery,
+    max_tickers: usize,
+) -> (
+    Vec<crate::model::Issuer>,
+    Vec<crate::model::Security>,
+    Vec<String>,
+) {
+    let cap = max_tickers.min(10_000);
+    let mut issuers = Vec::new();
+    let mut securities = Vec::new();
+    let mut tickers = Vec::new();
+    let mut seen_issuers = std::collections::BTreeSet::new();
+    for entry in discovery.listings.iter().take(cap) {
+        let issuer_id = match &entry.cik {
+            Some(cik) => format!("cik:{cik}"),
+            None => format!("provisional:{}", entry.ticker),
+        };
+        if seen_issuers.insert(issuer_id.clone()) {
+            issuers.push(crate::model::Issuer {
+                id: issuer_id.clone(),
+                cik: entry.cik.clone(),
+                cik_provenance: None,
+                name: entry.name.clone(),
+                sector: None,
+                industry: entry.sic_code.map(|sic| format!("SIC {sic:04}")),
+                annuals: Vec::new(),
+                sec_annuals: Vec::new(),
+                filings: Vec::new(),
+                filing_history_complete: None,
+            });
+        }
+        tickers.push(entry.ticker.clone());
+        securities.push(crate::model::Security {
+            ticker: entry.ticker.clone(),
+            issuer_id,
+            exchange: Some(entry.exchange.clone()),
+            price: crate::model::Observation::Missing {
+                reason: "not yet fetched".into(),
+            },
+            price_date: None,
+            splits: Vec::new(),
+            split_history_coverage: None,
+            share_basis: None,
+            share_basis_override: None,
+            price_history: None,
+        });
+    }
+    (issuers, securities, tickers)
+}
+
+fn fetch_full_us_alpaca_bars(
+    provider: &mut Provider,
+    collector: &mut Collector,
+    tickers: &[String],
+    as_of: &str,
+    policy: &Policy,
+    securities: &mut [crate::model::Security],
+) -> Result<usize> {
+    if tickers.is_empty() {
+        return Ok(0);
+    }
+    let price_start = offset_iso_date(as_of, 14)?;
+    let split_start = offset_iso_date(as_of, 366)?;
+    let batches = parallel::collect(
+        provider,
+        collector,
+        4,
+        policy.data.max_attempts,
+        tickers.chunks(alpaca::MAX_SYMBOLS_PER_BAR_QUERY),
+        |symbols, provider, collector| {
+            alpaca::acquire_free_market_data(
+                provider,
+                collector,
+                symbols,
+                &price_start,
+                &split_start,
+                as_of,
+            )
+        },
+    )?;
+    let mut market = batches
+        .into_iter()
+        .flatten()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut priced: usize = 0;
+    for sec in securities.iter_mut() {
+        if let Some(parsed) = market.remove(&sec.ticker) {
+            if matches!(parsed.price, crate::model::Observation::Value { .. }) {
+                priced = priced.saturating_add(1);
+            }
+            sec.price = parsed.price;
+            sec.price_date = parsed.price_date;
+            sec.splits = parsed.splits;
+        }
+    }
+    Ok(priced)
+}
+
+fn offset_iso_date(as_of: &str, days: i64) -> Result<String> {
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("ISO date format".into()))?;
+    let date = time::Date::parse(as_of, &format)
+        .map_err(|_| Error::Invalid(format!("invalid date {as_of}")))?;
+    let shifted = date
+        .checked_sub(time::Duration::days(days))
+        .ok_or_else(|| Error::Invalid("date subtraction overflow".into()))?;
+    shifted
+        .format(&format)
+        .map_err(|_| Error::Invalid("date format error".into()))
 }

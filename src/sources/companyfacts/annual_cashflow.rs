@@ -650,13 +650,15 @@ mod tests {
         let Ok(body) = body else { return };
         let filings = [newer, earlier.clone()];
         let source = [body];
-        let docs = super::super::documents::filing_documents(
+        let Ok(docs) = super::super::documents::filing_documents(
             "0000000001",
             "cik:0000000001",
             &filings,
             &source,
             "2026-12-07",
-        );
+        ) else {
+            panic!("filing_documents should succeed");
+        };
         let ends = std::collections::BTreeSet::from(["2024-12-31", "2025-12-31"]);
         let data = AnnualCashFlowEvidence::collect(&docs, "0000000001", &ends);
         let old = FilingChoice::from(&earlier);

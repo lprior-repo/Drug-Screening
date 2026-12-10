@@ -412,6 +412,25 @@ enum Command {
         #[arg(long)]
         issuer: Option<String>,
     },
+    /// Run the live full-US pipeline: discover US operating equities (SEC + Nasdaq Trader),
+    /// fetch FRED + Yale Shiller ie_data.xls + Alpaca batch bars, publish to PartitionedStore,
+    /// verify the Merkle root, and execute Stage 1 deterministic funnel.
+    FullUs {
+        /// Trading date (`YYYY-MM-DD`); defaults to the last NYSE session before today.
+        #[arg(long)]
+        as_of: Option<String>,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        /// Optional Shiller workbook/CSV endpoint on img1.wsimg.com (defaults to official ie_data.xls).
+        #[arg(long)]
+        shiller_endpoint: Option<String>,
+        /// Maximum operating tickers to fetch live Alpaca bars for (default 10_000 for full US).
+        #[arg(long, default_value_t = 10_000)]
+        max_tickers: usize,
+        /// Include foreign-private 20-F/40-F ADRs in the discovered universe.
+        #[arg(long)]
+        include_adrs: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -761,6 +780,20 @@ fn execute(cli: Cli) -> Result<()> {
             };
             run_verify_partition(&cli.store, &snapshot, scope)
         }
+        Command::FullUs {
+            as_of,
+            policy,
+            shiller_endpoint,
+            max_tickers,
+            include_adrs,
+        } => run_full_us(
+            &cli.store,
+            as_of.as_deref(),
+            &policy,
+            shiller_endpoint.as_deref(),
+            max_tickers,
+            include_adrs,
+        ),
         other => read_command(&cli.store, other),
     }
 }
@@ -1483,6 +1516,27 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             && let Some(facts) = predecessor_receipt(Dataset::SecCompanyFacts)
             && let Some(submissions) = predecessor_receipt(Dataset::SecSubmissions)
         {
+            let pred_subject = format!("cik:{}", sources::XOM_PREDECESSOR_CIK);
+            let predecessor_documents = snapshot
+                .payloads
+                .iter()
+                .filter(|reference| {
+                    reference.subject.as_deref() == Some(pred_subject.as_str())
+                        && matches!(
+                            reference.dataset,
+                            Dataset::AnnualReport
+                                | Dataset::AnnualReportAmendment
+                                | Dataset::QuarterlyReport
+                        )
+                        && successful.contains(&(
+                            pred_subject.as_str(),
+                            &reference.dataset,
+                            reference.source.as_str(),
+                            reference.hash.as_str(),
+                        ))
+                })
+                .map(|reference| archived_payload(&store, reference))
+                .collect::<Result<Vec<_>>>()?;
             sources::map_xom_successor_history(
                 issuer,
                 &sources::XomPredecessorEvidence {
@@ -1490,7 +1544,7 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
                     successor_documents: &documents,
                     predecessor_company_facts: &archived_payload(&store, facts)?,
                     predecessor_submissions: &archived_payload(&store, submissions)?,
-                    predecessor_documents: &[],
+                    predecessor_documents: &predecessor_documents,
                 },
                 &snapshot.as_of,
             )?
@@ -2223,6 +2277,77 @@ fn attach_answers(dir: &Path, answers_path: &Path) -> Result<()> {
         answers.answers.len(),
         dir.join(REPORT_FILE).display()
     ))
+}
+
+fn run_full_us(
+    root: &Path,
+    as_of: Option<&str>,
+    policy_path: &Path,
+    shiller_endpoint: Option<&str>,
+    max_tickers: usize,
+    include_adrs: bool,
+) -> Result<()> {
+    let resolved_as_of = match as_of {
+        Some(value) => {
+            model::validate_date(value)?;
+            value.to_owned()
+        }
+        None => {
+            let today = time::OffsetDateTime::now_utc().date().to_string();
+            screener::calendar::last_session_before(&today)?
+        }
+    };
+    let captured_at = acquisition_time(None)?;
+    let (policy, policy_bytes) = policy::load(policy_path)?;
+    let policy_hash = model::sha256(&policy_bytes);
+    let mut universe_filter = sources::us_universe::UsUniverseFilterConfig::default();
+    if include_adrs {
+        universe_filter.foreign_issuers = sources::us_universe::ForeignIssuerPolicy::Include;
+    }
+    let endpoint =
+        shiller_endpoint.unwrap_or(sources::macro_valuation::DEFAULT_SHILLER_XLS_ENDPOINT);
+    let config = sources::FullUsLiveConfig {
+        as_of: &resolved_as_of,
+        captured_at: &captured_at,
+        policy_hash: &policy_hash,
+        shiller_endpoint: endpoint,
+        max_tickers,
+        universe_filter,
+    };
+    let output = sources::acquire_full_us_live(&config, &policy)?;
+    let mut partitioned =
+        screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
+    let snapshot_id = partitioned.publish_snapshot(&output.snapshot)?;
+    let verified = partitioned.verify_all(&snapshot_id)?;
+    let owner_inputs = screener::filter4::OwnerInputs::default();
+    let stage1 = screener::funnel::run_stage1(&screener::funnel::StageInputs {
+        snapshot: &output.snapshot,
+        snapshot_id: &snapshot_id,
+        policy: &policy,
+        policy_hash: &policy_hash,
+        owner: &owner_inputs,
+        context: None,
+        prior: None,
+    })?;
+    let report = serde_json::json!({
+        "as_of": resolved_as_of,
+        "snapshot_id": verified.snapshot_id,
+        "merkle_root": verified.merkle_root,
+        "verified_issuer_objects": verified.verified_issuer_objects,
+        "verified_market_objects": verified.verified_market_objects,
+        "discovered_operating_equities": output.discovery.listings.len(),
+        "excluded_non_operating": output.discovery.excluded.len(),
+        "cik_groups": output.discovery.groups.len(),
+        "requested_alpaca_tickers": output.requested_tickers,
+        "priced_alpaca_tickers": output.priced_tickers,
+        "macro_summary": output.macro_summary,
+        "stage1_issuers": stage1.telemetry.total_issuers,
+        "stage1_securities": stage1.telemetry.total_securities,
+        "stage1_survivors": stage1.survivors.len(),
+        "stage1_status_counts": stage1.telemetry.status_counts,
+        "stage1_rejection_counts": stage1.telemetry.rejection_code_counts,
+    });
+    emit(&format!("{}\n", serde_json::to_string_pretty(&report)?))
 }
 
 fn policy_attempt(hash: &str) -> FetchAttempt {

@@ -356,44 +356,63 @@ fn precheck(
             .push("The complete value composite is outside the cheapest third".into());
         return false;
     }
-    // Pass 1: definitive trap failures (Fail or declined Review) take precedence and emit no orphan ReviewItems.
-    for (code, gate, approval) in &gates {
-        match gate {
-            Gate::Fail(detail) => {
-                r.status = F4Status::ValueTrap;
-                r.reasons.push(detail.clone());
-                return false;
+    let has_fail = gates.iter().any(|(_, gate, approval)| {
+        matches!(gate, Gate::Fail(_))
+            || (matches!(gate, Gate::Review(_))
+                && approval.is_some_and(|review| review.value == Approval::Declined))
+    });
+    let has_missing = gates
+        .iter()
+        .any(|(_, gate, _)| matches!(gate, Gate::Missing(_)));
+    let has_review = gates
+        .iter()
+        .any(|(_, gate, _)| matches!(gate, Gate::Review(_)));
+    match crate::kernel::resolve_filter4_gate_status(has_fail, has_missing, has_review) {
+        crate::kernel::GATE_VALUE_TRAP => {
+            for (code, gate, approval) in &gates {
+                match gate {
+                    Gate::Fail(detail) => {
+                        r.status = F4Status::ValueTrap;
+                        r.reasons.push(detail.clone());
+                        return false;
+                    }
+                    Gate::Review(detail)
+                        if approval.is_some_and(|review| review.value == Approval::Declined) =>
+                    {
+                        r.status = F4Status::ValueTrap;
+                        r.reasons.push(format!(
+                            "Verified review declined the {code} exception: {detail}"
+                        ));
+                        return false;
+                    }
+                    _ => {}
+                }
             }
-            Gate::Review(detail)
-                if approval.is_some_and(|review| review.value == Approval::Declined) =>
-            {
-                r.status = F4Status::ValueTrap;
-                r.reasons.push(format!(
-                    "Verified review declined the {code} exception: {detail}"
-                ));
-                return false;
+            false
+        }
+        crate::kernel::GATE_DATA_INCOMPLETE => {
+            for (_, gate, _) in &gates {
+                if let Gate::Missing(detail) = gate {
+                    r.status = F4Status::DataIncomplete;
+                    r.reasons.push(detail.clone());
+                    return false;
+                }
             }
-            _ => {}
+            false
         }
-    }
-    // Pass 2: missing data takes precedence over review holds.
-    for (_, gate, _) in &gates {
-        if let Gate::Missing(detail) = gate {
-            r.status = F4Status::DataIncomplete;
-            r.reasons.push(detail.clone());
-            return false;
+        crate::kernel::GATE_REVIEW_REQUIRED | crate::kernel::GATE_PASS => {
+            let mut ready = true;
+            for (code, gate, approval) in gates {
+                if let Gate::Review(detail) = gate
+                    && !approved_or_hold(r, reviews, code, approval, &detail)
+                {
+                    ready = false;
+                }
+            }
+            ready
         }
+        _ => false,
     }
-    // Pass 3: emit Review holds only when no Fail or Missing gate fired.
-    let mut ready = true;
-    for (code, gate, approval) in gates {
-        if let Gate::Review(detail) = gate
-            && !approved_or_hold(r, reviews, code, approval, &detail)
-        {
-            ready = false;
-        }
-    }
-    ready
 }
 
 fn definitive_relative_failure<'a>(
@@ -663,4 +682,32 @@ pub(super) fn review_item(
         question: question.into(),
         evidence: std::collections::BTreeMap::new(),
     });
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use crate::kernel;
+
+    proptest! {
+        #[test]
+        fn filter4_gate_precedence_obeys_strict_total_order(
+            has_fail in any::<bool>(),
+            has_missing in any::<bool>(),
+            has_review in any::<bool>(),
+        ) {
+            let status = kernel::resolve_filter4_gate_status(has_fail, has_missing, has_review);
+            let expected = if has_fail {
+                kernel::GATE_VALUE_TRAP
+            } else if has_missing {
+                kernel::GATE_DATA_INCOMPLETE
+            } else if has_review {
+                kernel::GATE_REVIEW_REQUIRED
+            } else {
+                kernel::GATE_PASS
+            };
+            prop_assert_eq!(status, expected);
+        }
+    }
 }

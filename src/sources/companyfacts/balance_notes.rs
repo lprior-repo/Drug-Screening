@@ -109,7 +109,7 @@ mod tests {
                 std::slice::from_ref(&filing),
                 &receipts,
                 "2026-12-07",
-            );
+            )?;
             let notes = documents
                 .get(&filing.accession)
                 .and_then(|document| DatedNoteRows::extract(document, "2026-09-30", "USD"));

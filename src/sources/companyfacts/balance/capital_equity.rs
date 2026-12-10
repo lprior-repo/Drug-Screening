@@ -619,7 +619,7 @@ mod tests {
                 std::slice::from_ref(&reporting),
                 &payload,
                 "2026-12-07",
-            );
+            )?;
             let evidence = Evidence {
                 scope: &scope,
                 statement: None,

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
+use crate::error::{Error, Result};
 use crate::model::{Dataset, FilingEvidence, RawPayload, sha256};
 
 use super::{FilingChoice, parse_date};
@@ -22,7 +23,7 @@ pub(super) fn filing_documents<'a>(
     filings: &[FilingEvidence],
     payloads: &'a [RawPayload],
     as_of: &str,
-) -> BTreeMap<String, FilingDocument<'a>> {
+) -> Result<BTreeMap<String, FilingDocument<'a>>> {
     let mut documents = BTreeMap::new();
     for filing in filings.iter().filter(|filing| {
         (super::is_annual_form(&filing.form) || matches!(filing.form.as_str(), "10-Q" | "10-Q/A"))
@@ -54,8 +55,13 @@ pub(super) fn filing_documents<'a>(
         let Some(payload) = matches.next() else {
             continue;
         };
-        if matches.next().is_some() || sha256(&payload.bytes) != payload.reference.hash {
+        if matches.next().is_some() {
             continue;
+        }
+        if sha256(&payload.bytes) != payload.reference.hash {
+            return Err(Error::Integrity(
+                "SEC filing document payload hash differs from its receipt".into(),
+            ));
         }
         let Ok(html) = std::str::from_utf8(&payload.bytes) else {
             continue;
@@ -77,7 +83,7 @@ pub(super) fn filing_documents<'a>(
             },
         );
     }
-    documents
+    Ok(documents)
 }
 
 fn leading_text(html: &str) -> String {
@@ -609,5 +615,37 @@ mod payout_tests {
             &notice,
             "2023-12-31"
         ));
+    }
+
+    #[test]
+    fn filing_documents_rejects_tampered_payload_hash_with_integrity_error() {
+        let filing = FilingEvidence {
+            form: "10-K".into(),
+            accession: "0000000001-26-000001".into(),
+            filing_date: "2026-02-20".into(),
+            report_date: Some("2025-12-31".into()),
+            primary_document: "k25.htm".into(),
+            non_reliance: false,
+            amended_annual: false,
+            items: None,
+        };
+        let mut raw = RawPayload::new(
+            "sec/Archives/edgar/data/1/000000000126000001/k25.htm",
+            Dataset::AnnualReport,
+            Some("cik:0000000001".into()),
+            "2026-02-21T00:00:00Z",
+            b"<html>original</html>".to_vec(),
+        )
+        .expect("build payload");
+        raw.bytes = b"<html>tampered</html>".to_vec();
+        let payloads = [raw];
+        let err = filing_documents(
+            "0000000001",
+            "cik:0000000001",
+            &[filing],
+            &payloads,
+            "2026-03-01",
+        );
+        assert!(matches!(err, Err(Error::Integrity(_))));
     }
 }

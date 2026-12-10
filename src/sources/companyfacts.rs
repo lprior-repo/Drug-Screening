@@ -497,7 +497,7 @@ pub fn map_companyfacts_annual_with_documents(
     let gaap = fact_root.get("us-gaap").and_then(Value::as_object);
     let dei = fact_root.get("dei").and_then(Value::as_object);
     let documents =
-        documents::filing_documents(&expected_cik, &expected_subject, filings, documents, as_of);
+        documents::filing_documents(&expected_cik, &expected_subject, filings, documents, as_of)?;
     let filings_by_period = eligible_annual_filings(filings, as_of)?;
     let annual_cash = annual_cashflow::AnnualCashFlowEvidence::collect(
         &documents,
@@ -950,20 +950,24 @@ fn eligible_annual_filings(
     filings: &[FilingEvidence],
     as_of: &str,
 ) -> Result<BTreeMap<String, Vec<FilingChoice>>> {
-    if filings.len() > MAX_ANNUAL_FILINGS {
-        return Err(Error::Limit("SEC filing history count".into()));
-    }
+    let mut annual_count: usize = 0;
     let mut by_period = BTreeMap::<String, BTreeSet<(String, String, String)>>::new();
     for filing in filings {
         if !is_annual_form(&filing.form) {
             continue;
+        }
+        annual_count = annual_count.saturating_add(1);
+        if annual_count > MAX_ANNUAL_FILINGS {
+            return Err(Error::Limit("SEC filing history count".into()));
         }
         validate_date(&filing.filing_date)?;
         if filing.filing_date.as_str() > as_of {
             continue;
         }
         let Some(period_end) = &filing.report_date else {
-            continue;
+            return Err(Error::Source(
+                "annual SEC filing is missing its report date".into(),
+            ));
         };
         validate_date(period_end)?;
         if filing.filing_date.as_str() < period_end.as_str() {

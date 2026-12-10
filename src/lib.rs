@@ -8,6 +8,7 @@ pub mod decision;
 pub mod error;
 pub mod filter4;
 pub mod funnel;
+pub mod kernel;
 pub mod market_evidence_store;
 pub mod model;
 pub mod numeric;

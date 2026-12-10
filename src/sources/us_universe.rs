@@ -981,13 +981,23 @@ pub fn assign_market_cap_tier(market_cap: Decimal) -> MarketCapTier {
 }
 
 /// Returns `true` when the security satisfies the configured Step 0 investable
-/// market-capitalization floor (e.g., excluding sub-$50M nano-caps when configured).
+/// market-capitalization floor (delegates integer USD bounds to the verified
+/// `crate::kernel::meets_investable_floor_usd`).
 pub fn is_investable_for_ranking(
     market_cap: Option<Decimal>,
     min_investable_cap: Option<Decimal>,
 ) -> bool {
     match (market_cap, min_investable_cap) {
-        (Some(cap), Some(floor)) => cap > Decimal::ZERO && cap >= floor,
+        (Some(cap), Some(floor)) => {
+            if cap.fract().is_zero()
+                && floor.fract().is_zero()
+                && let (Ok(cap_i64), Ok(floor_i64)) = (i64::try_from(cap), i64::try_from(floor))
+            {
+                crate::kernel::meets_investable_floor_usd(cap_i64, floor_i64)
+            } else {
+                cap > Decimal::ZERO && cap >= floor
+            }
+        }
         (Some(cap), None) => cap > Decimal::ZERO,
         (None, Some(_)) => false,
         (None, None) => true,
@@ -1733,5 +1743,43 @@ mod tests {
         });
         assert!(matches!(group_by_cik(&listings), Err(Error::Limit(_))));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use rust_decimal::Decimal;
+
+    use super::{assign_market_cap_tier, is_investable_for_ranking, sum_class_market_caps};
+    use crate::kernel;
+
+    proptest! {
+        #[test]
+        fn investable_floor_matches_verified_kernel(
+            cap in -10_000_000_i64..=500_000_000_i64,
+            floor in -10_000_000_i64..=200_000_000_i64,
+        ) {
+            let actual = is_investable_for_ranking(
+                Some(Decimal::from(cap)),
+                Some(Decimal::from(floor)),
+            );
+            let expected = kernel::meets_investable_floor_usd(cap, floor);
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn sum_class_market_caps_sums_strictly_positive_classes_and_assigns_consistent_tier(
+            caps in prop::collection::vec(1_i64..=100_000_000_000_i64, 1..=5),
+        ) {
+            let decs: Vec<Decimal> = caps.iter().map(|c| Decimal::from(*c)).collect();
+            let expected_sum: i128 = caps.iter().map(|c| i128::from(*c)).sum();
+            let summed = sum_class_market_caps(&decs);
+            prop_assert!(summed.is_some());
+            if let Some((total, tier)) = summed {
+                prop_assert_eq!(total, Decimal::from(expected_sum));
+                prop_assert_eq!(tier, assign_market_cap_tier(total));
+            }
+        }
     }
 }

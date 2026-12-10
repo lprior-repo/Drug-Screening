@@ -370,7 +370,7 @@ mod tests {
             std::slice::from_ref(&filing),
             &receipts,
             "2026-12-07",
-        );
+        )?;
         Ok(documents.get(&filing.accession).map(read))
     }
 

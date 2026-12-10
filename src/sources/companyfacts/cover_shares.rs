@@ -639,7 +639,7 @@ mod tests {
             &[filing_evidence()],
             &payloads,
             "2026-12-07",
-        );
+        )?;
         let document = docs
             .get(ACCESSION)
             .ok_or_else(|| Error::Integrity("missing synthetic cover document".into()))?;

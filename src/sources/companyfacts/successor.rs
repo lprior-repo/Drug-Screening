@@ -53,7 +53,7 @@ pub fn map_xom_successor_history(
         &issuer.filings,
         evidence.successor_documents,
         as_of,
-    );
+    )?;
     let Some(proof) = successor_documents
         .get(SUCCESSOR_ACCESSION)
         .filter(|document| {

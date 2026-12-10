@@ -71,21 +71,22 @@ pub enum MarketCapTier {
 }
 
 impl MarketCapTier {
-    /// Deterministic market-cap tier classification in USD:
+    /// Deterministic market-cap tier classification in USD (delegated to the
+    /// Verus + Flux + Kani verified `crate::kernel::classify_market_cap_tier_usd`):
     /// Mega >= $200B, Large >= $10B, Mid >= $2B, Small >= $300M, Micro >= $50M, Nano < $50M.
     pub fn from_market_cap(market_cap: Decimal) -> Self {
-        if market_cap >= Decimal::from(200_000_000_000_i64) {
-            Self::Mega
-        } else if market_cap >= Decimal::from(10_000_000_000_i64) {
-            Self::Large
-        } else if market_cap >= Decimal::from(2_000_000_000_i64) {
-            Self::Mid
-        } else if market_cap >= Decimal::from(300_000_000_i64) {
-            Self::Small
-        } else if market_cap >= Decimal::from(50_000_000_i64) {
-            Self::Micro
-        } else {
-            Self::Nano
+        let whole_usd = match i64::try_from(market_cap.floor()) {
+            Ok(val) => val,
+            Err(_) if market_cap.is_sign_positive() => i64::MAX,
+            Err(_) => i64::MIN,
+        };
+        match crate::kernel::classify_market_cap_tier_usd(whole_usd) {
+            crate::kernel::TIER_MEGA => Self::Mega,
+            crate::kernel::TIER_LARGE => Self::Large,
+            crate::kernel::TIER_MID => Self::Mid,
+            crate::kernel::TIER_SMALL => Self::Small,
+            crate::kernel::TIER_MICRO => Self::Micro,
+            _ => Self::Nano,
         }
     }
 
@@ -699,4 +700,39 @@ pub fn validate_hash(value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+    use rust_decimal::Decimal;
+
+    use super::MarketCapTier;
+    use crate::kernel;
+
+    fn tier_rank(tier: MarketCapTier) -> u8 {
+        match tier {
+            MarketCapTier::Nano => kernel::TIER_NANO,
+            MarketCapTier::Micro => kernel::TIER_MICRO,
+            MarketCapTier::Small => kernel::TIER_SMALL,
+            MarketCapTier::Mid => kernel::TIER_MID,
+            MarketCapTier::Large => kernel::TIER_LARGE,
+            MarketCapTier::Mega => kernel::TIER_MEGA,
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn market_cap_tier_matches_verified_kernel_and_is_monotonic(
+            a in -1_000_000_000_i64..=500_000_000_000_i64,
+            b in -1_000_000_000_i64..=500_000_000_000_i64,
+        ) {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let rank_lo = tier_rank(MarketCapTier::from_market_cap(Decimal::from(lo)));
+            let rank_hi = tier_rank(MarketCapTier::from_market_cap(Decimal::from(hi)));
+            prop_assert_eq!(rank_lo, kernel::classify_market_cap_tier_usd(lo));
+            prop_assert_eq!(rank_hi, kernel::classify_market_cap_tier_usd(hi));
+            prop_assert!(rank_lo <= rank_hi);
+        }
+    }
 }
