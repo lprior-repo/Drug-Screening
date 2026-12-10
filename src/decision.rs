@@ -836,7 +836,7 @@ fn median_decimal_amounts(values: impl Iterator<Item = Decimal>) -> NumericValue
     }
     yields.sort();
     let middle = yields.len() / 2;
-    let median = if yields.len() % 2 == 0 {
+    let median = if yields.len().is_multiple_of(2) {
         yields
             .get(middle.saturating_sub(1))
             .copied()

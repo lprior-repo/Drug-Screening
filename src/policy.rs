@@ -77,6 +77,18 @@ pub struct Filter4Policy {
     pub depressed_earnings_fraction: Decimal,
     /// Fewest companies needed before a universe rank is meaningful.
     pub min_universe_for_ranking: usize,
+    /// Optional minimum USD market cap for inclusion in Step 0 universe percentile ranks
+    /// (e.g., 50_000_000 excludes sub-$50M illiquid nano-caps). None preserves all equities.
+    pub min_investable_market_cap: Option<Decimal>,
+    /// Whether foreign-private 20-F/40-F filers are retained in full-US universe discovery.
+    pub include_foreign_private_issuers: bool,
+    /// Buybacks exceeding this share of FCF auto-exempt P/E × P/B <= 22.5 (default 0.50).
+    pub heavy_buyback_fcf_fraction: Decimal,
+    /// Relative divergence between reported CapEx and Greenwald maintenance CapEx
+    /// above which an automatic ReviewItem is emitted (default 0.35).
+    pub maintenance_capex_divergence_max: Decimal,
+    /// Upper market-cap threshold (USD) tagging small/mid-cap neglect candidates (default $10B).
+    pub small_mid_cap_max: Decimal,
 }
 
 impl Default for Filter4Policy {
@@ -112,6 +124,11 @@ impl Default for Filter4Policy {
             trend_bottom_fraction: Decimal::new(2, 1),
             depressed_earnings_fraction: Decimal::new(7, 1),
             min_universe_for_ranking: 30,
+            min_investable_market_cap: None,
+            include_foreign_private_issuers: false,
+            heavy_buyback_fcf_fraction: Decimal::new(5, 1),
+            maintenance_capex_divergence_max: Decimal::new(35, 2),
+            small_mid_cap_max: Decimal::from(10_000_000_000_i64),
         }
     }
 }
@@ -156,7 +173,13 @@ impl Filter4Policy {
             || self.pe_quality_max < self.pe_max
             || self.defensive_cape <= Decimal::ZERO
             || self.suspected_split_ratio <= Decimal::ONE
-            || !(2..=2_000).contains(&self.min_universe_for_ranking)
+            || !(2..=15_000).contains(&self.min_universe_for_ranking)
+            || !unit(self.heavy_buyback_fcf_fraction)
+            || self.maintenance_capex_divergence_max <= Decimal::ZERO
+            || self.small_mid_cap_max <= Decimal::ZERO
+            || self
+                .min_investable_market_cap
+                .is_some_and(|floor| floor < Decimal::ZERO)
         {
             return Err(Error::Invalid(
                 "filter4 policy value outside its supported range".into(),
@@ -341,7 +364,7 @@ impl Policy {
             .values()
             .chain(self.issuer_sector_groups.values())
             .any(|g| !groups.contains(&g.as_str()))
-            || self.issuer_sector_groups.len() > 2000
+            || self.issuer_sector_groups.len() > 15_000
         {
             return Err(Error::Invalid(
                 "unsupported sector group or too many issuer overrides".into(),
@@ -360,7 +383,7 @@ impl Policy {
         }
         self.validate_ingestion()?;
         self.validate_investment_ranges()?;
-        if self.sector_groups.len() > 256 || self.circle_of_competence.len() > 2_000 {
+        if self.sector_groups.len() > 256 || self.circle_of_competence.len() > 15_000 {
             return Err(Error::Limit("policy mapping or exclusion count".into()));
         }
         for exclusion in &self.circle_of_competence {

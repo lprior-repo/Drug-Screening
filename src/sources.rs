@@ -11,6 +11,8 @@ mod filing_cache;
 mod fmp;
 mod fred;
 pub mod free;
+pub mod grouped_prices;
+pub mod macro_valuation;
 mod market_capture;
 mod market_evidence;
 mod parallel;
@@ -19,11 +21,13 @@ mod price_history;
 mod reconcile;
 mod request_pacing;
 mod sec;
+pub mod sec_bulk;
 mod share_basis;
 mod sponsor;
 mod transport;
 mod twelve_data;
 mod universe;
+pub mod us_universe;
 
 use std::path::PathBuf;
 use std::{fs::File, path::Path};
@@ -622,4 +626,93 @@ fn fmp_request(dataset: Dataset, ticker: &str, endpoint: &str) -> Request {
         endpoint: endpoint.into(),
         query: vec![("symbol", ticker.into())],
     }
+}
+
+/// Discovers the full-US operating-equity universe by combining SEC
+/// `company_tickers_exchange.json` with Nasdaq Trader's `nasdaqlisted.txt` and
+/// `otherlisted.txt`, applying deterministic non-operating security filters and
+/// multi-class CIK grouping.
+pub fn discover_full_us_universe(
+    as_of: &str,
+    policy: &Policy,
+    config: &us_universe::UsUniverseFilterConfig,
+) -> Result<us_universe::UsUniverseDiscovery> {
+    validate_date(as_of)?;
+    let mut provider = Provider::live_free(policy);
+    let mut collector = Collector::new(policy.data.max_attempts, None);
+    us_universe::collect_full_us(as_of, config, &mut provider, &mut collector)
+}
+
+/// Fetches a single SEC EDGAR daily index (`master.idx` or `xbrl.idx`) for
+/// `date` and parses all CIKs with 10-K/10-K/A/10-Q/10-Q/A/8-K/Form-10 filings
+/// newer than `since`.
+pub fn fetch_sec_daily_delta(
+    date: &str,
+    since: Option<&str>,
+    as_of: &str,
+    feed: sec_bulk::DailyIndexFeed,
+    policy: &Policy,
+) -> Result<sec_bulk::DailyDelta> {
+    let request = sec_bulk::daily_index_request(date, feed)?;
+    let mut provider = Provider::live_free(policy);
+    let mut collector = Collector::new(policy.data.max_attempts, None);
+    let Some(index) = collector.fetch(&mut provider, &request)? else {
+        return Err(Error::Source(format!(
+            "SEC daily index for {date} could not be retrieved"
+        )));
+    };
+    let payload = collector.payload(index)?;
+    sec_bulk::parse_daily_index(&payload.bytes, date, since, as_of)
+}
+
+/// Fetches deterministic macro valuation series (`SHILLER_CAPE` and/or
+/// `SP500_EARNINGS_YIELD`) for Step 2's defensive-market trigger.
+pub fn fetch_macro_valuation_series(
+    shiller_cape_endpoint: Option<&str>,
+    sp500_ey_endpoint: Option<&str>,
+    as_of: &str,
+    policy: &Policy,
+) -> Result<(Vec<crate::model::MacroSeries>, Vec<Gap>)> {
+    validate_date(as_of)?;
+    let mut provider = Provider::live_free(policy);
+    let mut collector = Collector::new(policy.data.max_attempts, None);
+    let mut series = Vec::new();
+    let mut gaps = Vec::new();
+    if let Some(endpoint) = shiller_cape_endpoint {
+        let request = macro_valuation::shiller_cape_request(endpoint);
+        if let Some(index) = collector.fetch(&mut provider, &request)? {
+            let payload = collector.payload(index)?;
+            series.push(macro_valuation::parse_shiller_cape_csv(
+                payload, as_of, &mut gaps,
+            )?);
+        }
+    }
+    if let Some(endpoint) = sp500_ey_endpoint {
+        let request = macro_valuation::sp500_earnings_yield_request(endpoint);
+        if let Some(index) = collector.fetch(&mut provider, &request)? {
+            let payload = collector.payload(index)?;
+            series.push(macro_valuation::parse_sp500_earnings_yield_csv(
+                payload, as_of, &mut gaps,
+            )?);
+        }
+    }
+    Ok((series, gaps))
+}
+
+/// Loads grouped-daily flat-file prices (`<dir>/{date}.csv` or `.jsonl`) for
+/// `dates` and builds latest USD closes and `PriceHistory` for up to 10,000 US
+/// tickers.
+pub fn load_grouped_daily_prices(
+    dir: &Path,
+    dates: &[String],
+    tickers: &std::collections::BTreeSet<String>,
+    as_of: &str,
+    retrieved_at: &str,
+) -> Result<std::collections::BTreeMap<String, grouped_prices::GroupedDailyMarketData>> {
+    validate_date(as_of)?;
+    validate_timestamp(retrieved_at)?;
+    let mut collector = Collector::new(1, None);
+    let payloads =
+        grouped_prices::load_grouped_daily_directory(dir, dates, retrieved_at, &mut collector)?;
+    grouped_prices::build_grouped_daily_market_data(&payloads, tickers, as_of)
 }

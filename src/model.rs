@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const MAX_SECURITIES: usize = 2_000;
-pub const MAX_ISSUERS: usize = 2_000;
+pub const MAX_SECURITIES: usize = 15_000;
+pub const MAX_ISSUERS: usize = 15_000;
 pub const MAX_YEARS: usize = 40;
 pub const MAX_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_MANIFEST_BYTES: u64 = 128 * 1024 * 1024;
-pub const MAX_PAYLOADS: usize = 20_000;
-pub const MAX_GAPS: usize = 100_000;
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_PAYLOADS: usize = 120_000;
+pub const MAX_GAPS: usize = 500_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -41,6 +41,66 @@ pub enum Dataset {
     AnnualReportAmendment,
     Proxy,
     QuarterlyReport,
+    SecTickerExchangeMap,
+    NasdaqListed,
+    OtherListed,
+    SecBulkCompanyFacts,
+    SecBulkSubmissions,
+    SecDailyIndex,
+    GroupedDailyPrices,
+    ShillerCape,
+    Sp500EarningsYield,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum UniverseScope {
+    Sp500,
+    FullUs,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketCapTier {
+    Mega,
+    Large,
+    Mid,
+    Small,
+    Micro,
+    Nano,
+}
+
+impl MarketCapTier {
+    /// Deterministic market-cap tier classification in USD:
+    /// Mega >= $200B, Large >= $10B, Mid >= $2B, Small >= $300M, Micro >= $50M, Nano < $50M.
+    pub fn from_market_cap(market_cap: Decimal) -> Self {
+        if market_cap >= Decimal::from(200_000_000_000_i64) {
+            Self::Mega
+        } else if market_cap >= Decimal::from(10_000_000_000_i64) {
+            Self::Large
+        } else if market_cap >= Decimal::from(2_000_000_000_i64) {
+            Self::Mid
+        } else if market_cap >= Decimal::from(300_000_000_i64) {
+            Self::Small
+        } else if market_cap >= Decimal::from(50_000_000_i64) {
+            Self::Micro
+        } else {
+            Self::Nano
+        }
+    }
+
+    pub fn is_small_or_mid(self) -> bool {
+        matches!(self, Self::Mid | Self::Small | Self::Micro | Self::Nano)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SecFilerType {
+    Domestic10K,
+    Foreign20F,
+    Canadian40F,
+    Unknown,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -311,6 +371,38 @@ impl Issuer {
     /// supplies no valuation against which a quote can be compared.
     pub fn has_supported_usd_annual_currency(&self) -> bool {
         self.annuals.iter().all(|annual| annual.currency == "USD")
+    }
+
+    /// Parses the 4-digit SEC SIC code from `industry` when formatted as `"SIC dddd ..."`.
+    pub fn sic_code(&self) -> Option<u32> {
+        let rest = self.industry.as_deref()?.trim().strip_prefix("SIC ")?;
+        let digits = rest.get(..4)?;
+        if digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            digits.parse().ok()
+        } else {
+            None
+        }
+    }
+
+    /// Deterministically infers SEC filer regime from indexed annual filings.
+    pub fn filer_type(&self) -> SecFilerType {
+        let mut saw_20f = false;
+        let mut saw_40f = false;
+        for filing in &self.filings {
+            match filing.form.as_str() {
+                "10-K" | "10-K/A" => return SecFilerType::Domestic10K,
+                "20-F" | "20-F/A" => saw_20f = true,
+                "40-F" | "40-F/A" => saw_40f = true,
+                _ => {}
+            }
+        }
+        if saw_20f {
+            SecFilerType::Foreign20F
+        } else if saw_40f {
+            SecFilerType::Canadian40F
+        } else {
+            SecFilerType::Unknown
+        }
     }
 
     pub fn price_comparison_gap(&self, security: &Security) -> Option<&'static str> {

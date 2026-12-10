@@ -280,9 +280,9 @@ impl<'a> Collector<'a> {
             .checked_add(other.payloads.len())
             .ok_or_else(|| Error::Limit("payload attribution count overflow".into()))?;
         if next_refs > MAX_PAYLOADS {
-            return Err(Error::Limit(
-                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
-            ));
+            return Err(Error::Limit(format!(
+                "refresh exceeds its aggregate byte bound or {MAX_PAYLOADS} payload attributions"
+            )));
         }
         let added_bytes = other.payloads.iter().try_fold(0_u64, |acc, p| {
             acc.checked_add(p.reference.bytes)
@@ -293,9 +293,9 @@ impl<'a> Collector<'a> {
             .checked_add(added_bytes)
             .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
         if next_bytes > max_bytes {
-            return Err(Error::Limit(
-                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
-            ));
+            return Err(Error::Limit(format!(
+                "refresh exceeds its aggregate byte bound or {MAX_PAYLOADS} payload attributions"
+            )));
         }
         self.references
             .try_reserve(other.payloads.len())
@@ -469,9 +469,9 @@ impl<'a> Collector<'a> {
             MAX_SNAPSHOT_PAYLOAD_BYTES
         };
         if bytes > max_bytes || self.references.len() >= MAX_PAYLOADS {
-            return Err(Error::Limit(
-                "refresh exceeds its aggregate byte bound or 20,000 payload attributions".into(),
-            ));
+            return Err(Error::Limit(format!(
+                "refresh exceeds its aggregate byte bound or {MAX_PAYLOADS} payload attributions"
+            )));
         }
         self.references
             .try_reserve(1)

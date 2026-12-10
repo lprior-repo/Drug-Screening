@@ -41,6 +41,9 @@ pub(super) enum Service {
     Sponsor,
     LocalEtf,
     Alpaca,
+    NasdaqTrader,
+    Shiller,
+    GroupedDaily,
 }
 
 pub(super) struct Request {
@@ -64,6 +67,9 @@ impl Request {
             Service::LocalEtf => "local:etf",
             Service::Alpaca if self.endpoint == "v2/stocks/bars" => "alpaca:historical_sip",
             Service::Alpaca => "alpaca:corporate_actions",
+            Service::NasdaqTrader => "nasdaq_trader",
+            Service::Shiller => "shiller",
+            Service::GroupedDaily => "grouped_daily",
         };
         let endpoint = if self.service == Service::Alpaca {
             "".to_owned()
@@ -346,6 +352,9 @@ impl FixtureProvider {
             Service::Sponsor => "ssga",
             Service::LocalEtf => "local_etf",
             Service::Alpaca => "alpaca",
+            Service::NasdaqTrader => "nasdaq_trader",
+            Service::Shiller => "shiller",
+            Service::GroupedDaily => "grouped_daily",
         };
         if entry.source != expected {
             return Ok(Delivery::Failed {
@@ -386,7 +395,17 @@ fn validate_entry(root: &Path, entry: &FixtureEntry) -> Result<()> {
     }
     if !matches!(
         entry.source.as_str(),
-        "fmp" | "twelve_data" | "eodhd" | "fred" | "sec" | "local_etf" | "alpaca" | "ssga"
+        "fmp"
+            | "twelve_data"
+            | "eodhd"
+            | "fred"
+            | "sec"
+            | "local_etf"
+            | "alpaca"
+            | "ssga"
+            | "nasdaq_trader"
+            | "shiller"
+            | "grouped_daily"
     ) {
         return Err(Error::Invalid("unsupported fixture source".into()));
     }
@@ -475,7 +494,11 @@ impl Credentials {
             Service::Eodhd => self.eodhd.as_deref(),
             Service::Fred => self.fred.as_deref(),
             Service::Sec => self.sec.as_deref(),
-            Service::Sponsor | Service::LocalEtf => None,
+            Service::Sponsor
+            | Service::LocalEtf
+            | Service::NasdaqTrader
+            | Service::Shiller
+            | Service::GroupedDaily => None,
             Service::Alpaca => self
                 .alpaca_key_id
                 .as_deref()
@@ -731,9 +754,11 @@ impl LiveProvider {
         }
         let configured_credential = self.credentials.get(request.service);
         let demo_credential = configured_credential == Some("demo");
-        if request.service != Service::Sponsor
-            && (configured_credential.is_none()
-                || (demo_credential && (!self.allow_demo || !demo_request_allowed(request))))
+        if !matches!(
+            request.service,
+            Service::Sponsor | Service::NasdaqTrader | Service::Shiller | Service::GroupedDaily
+        ) && (configured_credential.is_none()
+            || (demo_credential && (!self.allow_demo || !demo_request_allowed(request))))
         {
             let detail = if demo_credential && !demo_request_allowed(request) {
                 "demo credentials are not approved for this provider endpoint or symbol; no request sent".to_owned()
@@ -749,6 +774,9 @@ impl LiveProvider {
                     Service::Sponsor => "public sponsor source",
                     Service::LocalEtf => "local ETF path",
                     Service::Alpaca => "APCA_API_KEY_ID and APCA_API_SECRET_KEY",
+                    Service::NasdaqTrader => "public Nasdaq Trader symbol directory",
+                    Service::Shiller => "public Shiller macro valuation feed",
+                    Service::GroupedDaily => "local grouped-daily flat file",
                 };
                 format!("{name} is missing or invalid; no request sent")
             };
@@ -968,8 +996,10 @@ impl LiveProvider {
             }
             Service::Sec => format!("https://www.sec.gov/{}", request.endpoint),
             Service::Sponsor => format!("https://www.ssga.com/{}", request.endpoint),
-            Service::LocalEtf => String::new(),
+            Service::LocalEtf | Service::GroupedDaily => String::new(),
             Service::Alpaca => format!("https://data.alpaca.markets/{}", request.endpoint),
+            Service::NasdaqTrader => format!("https://www.nasdaqtrader.com/{}", request.endpoint),
+            Service::Shiller => format!("https://img1.wsimg.com/{}", request.endpoint),
         };
         let mut builder = self
             .agent
@@ -986,7 +1016,11 @@ impl LiveProvider {
                 Service::Eodhd => builder.query("api_token", secret),
                 Service::Fred => builder.query("api_key", secret),
                 Service::Sec => builder.header("User-Agent", secret),
-                Service::Sponsor | Service::LocalEtf => builder,
+                Service::Sponsor
+                | Service::LocalEtf
+                | Service::NasdaqTrader
+                | Service::Shiller
+                | Service::GroupedDaily => builder,
                 Service::Alpaca => {
                     if let Some((key_id, api_secret)) = self.credentials.alpaca_pair() {
                         builder
@@ -1092,9 +1126,14 @@ fn market_provider(service: Service) -> Option<MarketProvider> {
         Service::Fmp => Some(MarketProvider::Fmp),
         Service::TwelveData => Some(MarketProvider::TwelveData),
         Service::Eodhd => Some(MarketProvider::Eodhd),
-        Service::Fred | Service::Sec | Service::Sponsor | Service::LocalEtf | Service::Alpaca => {
-            None
-        }
+        Service::Fred
+        | Service::Sec
+        | Service::Sponsor
+        | Service::LocalEtf
+        | Service::Alpaca
+        | Service::NasdaqTrader
+        | Service::Shiller
+        | Service::GroupedDaily => None,
     }
 }
 

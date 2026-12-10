@@ -123,15 +123,34 @@ impl Publication {
 
     fn check_destination(&self) -> Result<()> {
         match fs::symlink_metadata(&self.destination) {
-            Ok(meta) if meta.is_symlink() => {
-                let target = fs::canonicalize(&self.destination)?;
-                if target.parent() != Some(self.history.as_path()) || !target.is_dir() {
-                    return Err(Error::Invalid(
-                        "output link is outside this Filter 4 history".into(),
-                    ));
+            Ok(meta) if meta.is_symlink() => match fs::canonicalize(&self.destination) {
+                Ok(target) => {
+                    if target.parent() != Some(self.history.as_path()) || !target.is_dir() {
+                        return Err(Error::Invalid(
+                            "output link is outside this Filter 4 history".into(),
+                        ));
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let raw_target = fs::read_link(&self.destination)?;
+                    let has_parent_dir = raw_target
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir));
+                    let resolved = if raw_target.is_absolute() {
+                        raw_target
+                    } else {
+                        self.parent.join(raw_target)
+                    };
+                    if has_parent_dir || resolved.parent() != Some(self.history.as_path()) {
+                        return Err(Error::Invalid(
+                            "output link is outside this Filter 4 history".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            },
             Ok(meta) if meta.is_dir() => check_legacy_layout(&self.destination),
             Ok(_) => Err(Error::Invalid(
                 "Filter 4 output path is not a directory".into(),
@@ -436,6 +455,32 @@ mod tests {
         drop(publication);
         let _reopened = Publication::lock(&destination)?;
         assert!(!orphan.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn lock_recovers_dangling_symlink_inside_history_and_rejects_external_link() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("week");
+        let publication = Publication::lock(&destination)?;
+        let bundle: [(&str, &[u8]); 3] = [
+            (F4_FILE, b"first facts"),
+            (REVIEW_FILE, b"first questions"),
+            (REPORT_FILE, b"first report"),
+        ];
+        publication.publish(&bundle)?;
+        let generation = fs::canonicalize(&destination)?;
+        drop(publication);
+        fs::remove_dir_all(&generation)?;
+        let recovered = Publication::lock(&destination)?;
+        recovered.publish(&bundle)?;
+        assert_eq!(fs::read(destination.join(REPORT_FILE))?, b"first report");
+        drop(recovered);
+
+        let outside = root.path().join("outside");
+        let external_dest = root.path().join("external");
+        directory_link(&outside, &external_dest)?;
+        assert!(Publication::lock(&external_dest).is_err());
         Ok(())
     }
 }

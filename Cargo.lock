@@ -1066,7 +1066,9 @@ version = "0.2.5"
 dependencies = [
  "calamine",
  "clap",
+ "crc32fast",
  "csv",
+ "flate2",
  "rusqlite",
  "rust_decimal",
  "rustix",

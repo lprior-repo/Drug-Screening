@@ -17,7 +17,9 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 calamine = "=0.33.0"
+crc32fast = "1.5"
 csv = "1.3"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rust_decimal = { version = "1.39", features = ["serde-str"] }
 serde = { version = "1.0", features = ["derive"] }

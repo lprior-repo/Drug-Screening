@@ -79,6 +79,7 @@ pub(super) fn finish(
                 return;
             }
             valuation::standard_value(item, snapshot, policy, evidence, &review.value);
+            record_maintenance_capex_assessment(item, policy, reviews);
         } else {
             hold(
                 &mut item.result,
@@ -106,6 +107,15 @@ pub(super) fn finish(
     let Some(price) = r.price else {
         return;
     };
+    let stress_input = super::determinism::StressTestInput {
+        current_price: Some(price),
+        intrinsic_value_per_share: Some(intrinsic),
+        normalized_cycle_distributable_cash: r.valuation.normalized_cycle_distributable_cash,
+        market_cap: r.market_cap,
+        fcf_yield_hurdle: market.fcf_yield_hurdle,
+    };
+    r.valuation.stress_test_25pct =
+        super::determinism::evaluate_stress_test_25pct(&stress_input).as_option_bool();
     let Some((certainty, risk)) = evidence.certainty.as_ref().zip(evidence.risk.as_ref()) else {
         // Show the quoted valuation ratio for research without inventing an approved trigger.
         r.valuation.price_to_value = super::div(price, intrinsic);
@@ -485,6 +495,120 @@ fn review_mispricing_signal(item: &mut Work<'_>, policy: &Policy) {
         item.result
             .mispricing_signals
             .push(format!("review {} accounting", item.group));
+    }
+}
+
+fn record_maintenance_capex_assessment(
+    item: &mut Work<'_>,
+    policy: &Policy,
+    reviews: &mut Vec<ReviewItem>,
+) {
+    let samples: Vec<super::determinism::MaintenanceCapexSample> = item
+        .years
+        .iter()
+        .map(|year| super::determinism::MaintenanceCapexSample {
+            period_end: year.period_end.clone(),
+            revenue: year.revenue,
+            capex: year.capex,
+            depreciation: year.depreciation,
+        })
+        .collect();
+    let assessment = super::determinism::estimate_greenwald_maintenance_capex(
+        &samples,
+        item.result.valuation.fcf_to_net_income,
+        policy.filter4.maintenance_capex_divergence_max,
+        policy.filter4.fcf_to_net_income_min,
+    );
+    item.result.valuation.estimated_maintenance_capex = assessment.estimated_maintenance_capex;
+    if assessment.diverges_sharply {
+        review_item(
+            &item.result,
+            reviews,
+            "maintenance_capex_divergence",
+            false,
+            "Reported CapEx diverges sharply from the Greenwald 5-year maintenance CapEx estimate (cross-checked against D&A). Separate growth CapEx from maintenance CapEx using the 10-K.",
+        );
+        if let Some(review) = reviews.last_mut() {
+            if let Some(reported) = assessment.reported_capex {
+                review
+                    .evidence
+                    .insert("reported_capex".into(), reported.to_string());
+            }
+            if let Some(estimated) = assessment.estimated_maintenance_capex {
+                review
+                    .evidence
+                    .insert("estimated_maintenance_capex".into(), estimated.to_string());
+            }
+            if let Some(depreciation) = assessment.depreciation_floor {
+                review
+                    .evidence
+                    .insert("depreciation".into(), depreciation.to_string());
+            }
+            if let Some(divergence) = assessment.relative_divergence {
+                review
+                    .evidence
+                    .insert("relative_divergence".into(), divergence.to_string());
+            }
+        }
+    }
+}
+
+pub(super) fn enrich_mispricing_pretags(
+    work: &mut [Work<'_>],
+    snapshot: &Snapshot,
+    policy: &Policy,
+    reviews: &mut [ReviewItem],
+) {
+    let mispricing_index: std::collections::BTreeMap<String, usize> = reviews
+        .iter()
+        .enumerate()
+        .filter(|(_, review)| review.code == "explain_mispricing")
+        .map(|(index, review)| (review.ticker.clone(), index))
+        .collect();
+    for item in work.iter_mut() {
+        let margin_samples: Vec<super::determinism::EbitMarginSample> = item
+            .years
+            .iter()
+            .map(|year| super::determinism::EbitMarginSample {
+                period_end: year.period_end.clone(),
+                revenue: year.revenue,
+                operating_income: year.operating_income,
+            })
+            .collect();
+        let has_discontinued_ops = item.years.last().is_some_and(|latest| {
+            latest
+                .discontinued_operating_cash_flow
+                .is_some_and(|v| !v.is_zero())
+                || latest.discontinued_net_income.is_some_and(|v| !v.is_zero())
+        });
+        let recent_index_drop = snapshot.universe.etf_only.contains(&item.result.ticker)
+            || snapshot.universe.feed_only.contains(&item.result.ticker);
+        let input = super::determinism::MispricingPretagInput {
+            margin_samples_chronological: &margin_samples,
+            filings: &item.issuer.filings,
+            as_of: &snapshot.as_of,
+            has_discontinued_ops,
+            has_restructuring_charge: false,
+            bottom_quintile_12m_trend: item.result.trend.bottom_fifth == Some(true),
+            market_cap: item.result.market_cap,
+            small_mid_cap_max: policy.filter4.small_mid_cap_max,
+            recent_index_drop,
+        };
+        for pretag in super::determinism::pretag_mispricing_causes(&input) {
+            if !item.result.mispricing_tags.contains(&pretag.cause) {
+                item.result.mispricing_tags.push(pretag.cause);
+            }
+            if !item.result.mispricing_signals.contains(&pretag.detail) {
+                item.result.mispricing_signals.push(pretag.detail);
+            }
+        }
+        if let Some(&review_idx) = mispricing_index.get(&item.result.ticker)
+            && let Some(review) = reviews.get_mut(review_idx)
+        {
+            review
+                .evidence
+                .insert("signals".into(), item.result.mispricing_signals.join(" | "));
+        }
     }
 }
 

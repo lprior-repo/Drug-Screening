@@ -372,7 +372,14 @@ fn parse_filing_rows(
             && items
                 .as_deref()
                 .is_some_and(|value| value.split(',').any(|item| item.trim() == "4.02"));
-        if !(annual || quarterly || proxy || non_reliance) {
+        let corporate_event_8k = current_report
+            && items.as_deref().is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|item| matches!(item.trim(), "2.01" | "2.05"))
+            });
+        let form10 = form == "10" || form.starts_with("10-12B") || form.starts_with("10-12G");
+        if !(annual || quarterly || proxy || non_reliance || corporate_event_8k || form10) {
             continue;
         }
         if let Some(report_date) = report_date.as_deref().filter(|value| !value.is_empty()) {

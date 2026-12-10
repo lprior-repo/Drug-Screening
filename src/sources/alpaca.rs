@@ -42,7 +42,7 @@ const MAX_BARS_PER_SYMBOL: usize = 5_000;
 const MAX_ACTIONS_PER_SYMBOL: usize = 5_000;
 const MAX_PAGE_TOKEN_BYTES: usize = 512;
 const MAX_FETCH_PAGES: usize = 8;
-const MAX_REQUESTED_TICKERS: usize = 1_000;
+const MAX_REQUESTED_TICKERS: usize = 10_000;
 pub(super) const MAX_SYMBOLS_PER_BAR_QUERY: usize = 100;
 const DOCUMENTED_BAR_HISTORY_START: &str = "2016-01-01";
 

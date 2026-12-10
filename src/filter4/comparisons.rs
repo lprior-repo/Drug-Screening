@@ -59,6 +59,10 @@ pub(super) fn anchors(
         .net_payout_yield
         .map(|yield_now| yield_now > Decimal::ZERO);
     a.net_payout_sustainable = item.net_payout_sustainable;
+    a.pb_ranking_enabled = super::determinism::pb_ranking_enabled_for_sic(
+        super::determinism::SicCode::parse(item.issuer.industry.as_deref()),
+        &item.group,
+    );
     if let Some(latest) = item.years.last() {
         let pb = r
             .metrics
@@ -74,24 +78,38 @@ pub(super) fn anchors(
             .real_net_income_avg
             .zip(tangible)
             .and_then(|(income, equity)| div(income, equity));
-        let intangibles = latest
+        let goodwill_plus_intangibles = latest
             .goodwill
             .zip(latest.intangibles)
-            .and_then(|(goodwill, identifiable)| add(goodwill, identifiable))
+            .and_then(|(goodwill, identifiable)| add(goodwill, identifiable));
+        let intangibles = goodwill_plus_intangibles
             .zip(latest.total_assets.filter(|assets| *assets > Decimal::ZERO))
             .and_then(|(intangibles, assets)| div(intangibles, assets));
         let buybacks = latest
             .buybacks
             .zip(r.market_cap)
             .and_then(|(buybacks, cap)| div(buybacks, cap));
+        let exemption_input = super::determinism::PePbExemptionInput {
+            buybacks: latest.buybacks,
+            fcf: latest.fcf(),
+            buybacks_over_market_cap: buybacks,
+            goodwill_plus_intangibles,
+            total_assets: latest.total_assets,
+        };
+        let exemption_thresholds = super::determinism::ExemptionThresholds {
+            heavy_buyback_fcf_fraction: p.heavy_buyback_fcf_fraction,
+            heavy_buyback_yield: p.heavy_buyback_yield,
+            intangible_heavy_fraction: p.intangible_heavy_fraction,
+        };
         a.pe_times_pb_exemption =
-            if intangibles.is_some_and(|ratio| ratio >= p.intangible_heavy_fraction) {
-                Some("demonstrated intangible-heavy balance sheet".into())
-            } else if buybacks.is_some_and(|ratio| ratio >= p.heavy_buyback_yield) {
-                Some("demonstrated heavy buybacks".into())
-            } else {
-                None
-            };
+            super::determinism::pe_times_pb_auto_exemption(&exemption_input, &exemption_thresholds)
+                .or_else(|| {
+                    if intangibles.is_some_and(|ratio| ratio >= p.intangible_heavy_fraction) {
+                        Some("demonstrated intangible-heavy balance sheet".into())
+                    } else {
+                        None
+                    }
+                });
         a.pe_times_pb_applicable = a.pe_times_pb_exemption.is_none()
             && intangibles.is_some()
             && buybacks.is_some()

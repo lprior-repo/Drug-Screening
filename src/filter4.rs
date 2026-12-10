@@ -29,6 +29,7 @@ mod gates_tests;
 
 mod comparisons;
 mod decision;
+pub mod determinism;
 mod review;
 mod share_classes;
 mod timing;
@@ -182,6 +183,13 @@ pub struct Valuation {
     #[serde(default)]
     pub reproduction_cost_per_share: Option<Decimal>,
     pub net_net: Option<bool>,
+    /// Greenwald maintenance-CapEx estimate floored/cross-checked against D&A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_maintenance_capex: Option<Decimal>,
+    /// Deterministic Step 2 stress test: true when current_price <= 0.75 * intrinsic_value
+    /// or a 25% EPV cut still clears the hurdle yield.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stress_test_25pct: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -214,6 +222,9 @@ pub struct AnchorResults {
     pub pe_times_pb_passes: Option<bool>,
     pub price_to_tangible_book: Option<Decimal>,
     pub return_on_tangible_equity: Option<Decimal>,
+    /// True when SIC code (6000-6799, 4900-4999, 4000-4799) or sector group enables P/B ranking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pb_ranking_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -250,11 +261,15 @@ pub struct SecurityResult {
     pub issuer_id: String,
     pub name: String,
     pub sector_group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<String>,
     pub status: F4Status,
     pub reasons: Vec<String>,
     pub price: Option<Decimal>,
     pub shares: Option<Decimal>,
     pub market_cap: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_cap_tier: Option<crate::model::MarketCapTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_cap_lower_bound: Option<Decimal>,
     pub enterprise_value: Option<Decimal>,
@@ -269,6 +284,8 @@ pub struct SecurityResult {
     pub alternatives: Alternatives,
     pub trend: Trend,
     pub mispricing_signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mispricing_tags: Vec<MispricingCause>,
     pub caveats: Vec<String>,
 }
 
@@ -411,6 +428,7 @@ struct Year {
     /// share count: the filing date for SEC records (a 10-K restates shares
     /// for splits between year-end and filing), the period end otherwise.
     share_basis_date: String,
+    revenue: Option<Decimal>,
     operating_income: Option<Decimal>,
     net_income: Option<Decimal>,
     common_net_income: Option<Decimal>,
@@ -523,6 +541,7 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
                 Some(date) if date.as_str() >= record.period_end.as_str() => date,
                 _ => record.period_end.clone(),
             },
+            revenue: field(fields, &["revenue"]),
             operating_income: field(fields, &["operatingIncome"]),
             net_income: field(fields, &["netIncome"]),
             common_net_income: field(fields, &["commonNetIncome"]),
@@ -785,6 +804,42 @@ fn latest_macro(snapshot: &Snapshot, id: &str, max_age: u32) -> (Option<Decimal>
         })
 }
 
+fn latest_macro_ratio(
+    snapshot: &Snapshot,
+    id: &str,
+    max_calendar_days: i32,
+) -> Option<(Decimal, String, String)> {
+    let (date, amount, hash) = snapshot
+        .macro_series
+        .iter()
+        .find(|series| series.series_id == id)
+        .and_then(|series| {
+            series
+                .observations
+                .iter()
+                .filter(|item| item.date.as_str() <= snapshot.as_of.as_str())
+                .filter_map(|item| match &item.value {
+                    Observation::Value { amount, provenance } if provenance.unit == "ratio" => {
+                        Some((
+                            item.date.as_str(),
+                            *amount,
+                            provenance.payload_hash.as_str(),
+                        ))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(date, _, _)| *date)
+        })?;
+    let age = date_days(date, &snapshot.as_of)?;
+    (age <= max_calendar_days).then(|| {
+        (
+            amount,
+            date.to_owned(),
+            format!("macro_series:{id}@{date} ({hash})"),
+        )
+    })
+}
+
 /// CPI factor that restates a fiscal period into the latest CPI dollars.
 fn cpi_factor(snapshot: &Snapshot, series_id: &str, period_end: &str) -> Option<Decimal> {
     let series = snapshot
@@ -944,6 +999,7 @@ pub fn evaluate_weekly(
     }
     comparisons::compare_alternatives(&mut work, &market, reviews, &mut review_items);
     timing::trend_ranks(&mut work, policy, snapshot, reviews, prior);
+    decision::enrich_mispricing_pretags(&mut work, snapshot, policy, &mut review_items);
     review_items.sort();
     review_items.dedup_by(|a, b| a.id == b.id);
     let status_counts = work.iter().fold(BTreeMap::new(), |mut counts, item| {
@@ -1044,12 +1100,32 @@ fn market_context(
     let max_age = policy.data.oldest_price_trading_days;
     let (ig_yield, ig_yield_date) = latest_macro(snapshot, "BAMLC0A0CMEY", max_age);
     let (treasury_10y, treasury_10y_date) = latest_macro(snapshot, "DGS10", max_age);
-    let (tbill_3m, tbill_3m_date) = latest_macro(snapshot, "DGS3MO", max_age);
+    let (dgs3mo, dgs3mo_date) = latest_macro(snapshot, "DGS3MO", max_age);
+    let (dtb3, dtb3_date) = latest_macro(snapshot, "DTB3", max_age);
+    let (tbill_3m, tbill_3m_date, tbill_series) = if dgs3mo.is_some() || dgs3mo_date.is_some() {
+        (dgs3mo, dgs3mo_date, Some("DGS3MO".into()))
+    } else if dtb3.is_some() || dtb3_date.is_some() {
+        (dtb3, dtb3_date, Some("DTB3".into()))
+    } else {
+        (None, None, Some("DGS3MO".into()))
+    };
     let verified = context.map(|context| &context.market);
     let cape = verified.and_then(|market| market.cape.as_ref());
     let sp500 = verified.and_then(|market| market.sp500_earnings_yield.as_ref());
-    let cape_used = cape.map(|input| input.value);
-    let sp500_yield = sp500.map(|input| input.value);
+    let auto_cape = cape
+        .is_none()
+        .then(|| latest_macro_ratio(snapshot, "SHILLER_CAPE", 90))
+        .flatten();
+    let auto_sp500 = sp500
+        .is_none()
+        .then(|| latest_macro_ratio(snapshot, "SP500_EARNINGS_YIELD", 90))
+        .flatten();
+    let cape_used = cape
+        .map(|input| input.value)
+        .or_else(|| auto_cape.as_ref().map(|(value, _, _)| *value));
+    let sp500_yield = sp500
+        .map(|input| input.value)
+        .or_else(|| auto_sp500.as_ref().map(|(value, _, _)| *value));
     let ten_year = treasury_10y.map(pct);
     let defensive = match (
         cape_used.map(|cape| cape > p.defensive_cape),
@@ -1076,11 +1152,14 @@ fn market_context(
         owner_cape: cape_used.or(owner.cape),
         owner_cape_source: cape
             .map(|input| input.reference.clone())
+            .or_else(|| auto_cape.map(|(_, _, source)| source))
             .or_else(|| owner.cape_source.clone()),
         universe_earnings_yield,
         verified_sp500_earnings_yield: sp500_yield,
-        verified_sp500_earnings_yield_source: sp500.map(|input| input.reference.clone()),
-        tbill_series: Some("DGS3MO".into()),
+        verified_sp500_earnings_yield_source: sp500
+            .map(|input| input.reference.clone())
+            .or_else(|| auto_sp500.map(|(_, _, source)| source)),
+        tbill_series,
         defensive,
         defensive_reason: format!(
             "Verified CAPE {} vs limit {}; verified S&P 500 earnings yield {} vs 10-year Treasury {}",
@@ -1161,11 +1240,13 @@ fn empty_result(security: &Security, issuer: &Issuer, group: &str) -> SecurityRe
         issuer_id: issuer.id.clone(),
         name: issuer.name.clone(),
         sector_group: group.into(),
+        exchange: security.exchange.clone(),
         status: F4Status::DataIncomplete,
         reasons: Vec::new(),
         price: None,
         shares: None,
         market_cap: None,
+        market_cap_tier: None,
         market_cap_lower_bound: None,
         enterprise_value: None,
         annual_years: 0,
@@ -1185,6 +1266,7 @@ fn empty_result(security: &Security, issuer: &Issuer, group: &str) -> SecurityRe
         alternatives: Alternatives::default(),
         trend: Trend::default(),
         mispricing_signals: Vec::new(),
+        mispricing_tags: Vec::new(),
         caveats: Vec::new(),
     }
 }
@@ -1678,6 +1760,7 @@ fn measure<'a>(
     let market_cap =
         class_market_cap.or_else(|| price.zip(work.result.shares).and_then(|(p, s)| mul(p, s)));
     work.result.market_cap = market_cap;
+    work.result.market_cap_tier = market_cap.map(crate::model::MarketCapTier::from_market_cap);
     if market_cap.is_none() {
         work.result.market_cap_lower_bound = filed_equity.lower_bound;
     }
@@ -1913,7 +1996,11 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            item.representative && item.group == "standard" && item.blocking_data.is_empty()
+            item.representative
+                && item.group == "standard"
+                && item.blocking_data.is_empty()
+                && p.min_investable_market_cap
+                    .is_none_or(|floor| item.result.market_cap.is_some_and(|cap| cap >= floor))
         })
         .map(|(index, _)| index)
         .collect();

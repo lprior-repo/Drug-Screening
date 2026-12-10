@@ -24,10 +24,10 @@ use crate::model::{
     validate_date, validate_hash, validate_timestamp,
 };
 
-const MAX_ATTEMPTS: usize = 60_000;
+const MAX_ATTEMPTS: usize = MAX_PAYLOADS * 3;
 const MAX_FIELDS: usize = 128;
 const MAX_FILINGS: usize = 2_000;
-const MAX_TOTAL_FILINGS: usize = 100_000;
+const MAX_TOTAL_FILINGS: usize = 1_000_000;
 const MAX_SPLITS: usize = 1_000;
 const MAX_SERIES: usize = 32;
 const MAX_DATED_OBSERVATIONS: usize = 20_000;
@@ -39,11 +39,9 @@ const MAX_TEMP_ATTEMPTS: usize = 16;
 const MAX_STAGED_PAYLOADS: usize = MAX_PAYLOADS;
 const MAX_STAGED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 128;
-// 2,000 share classes × 40 periods × 20 mapped/source-status fields.
-// This allows a full 12-year 504-holding capture without a lower
-// database-only ceiling than the mapper and snapshot bounds.
+// Up to MAX_SECURITIES share classes × 40 periods × 20 mapped/source-status fields.
 const MAX_INDEXED_SEC_FACT_ROWS: usize = MAX_SECURITIES * MAX_YEARS * 20;
-const MAX_INDEXED_SPLIT_ROWS: usize = 100_000;
+const MAX_INDEXED_SPLIT_ROWS: usize = 1_000_000;
 const DATABASE_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -2534,7 +2532,9 @@ fn validate_manifest_size(manifest: &[u8]) -> Result<()> {
     let bytes =
         u64::try_from(manifest.len()).map_err(|_| Error::Limit("manifest length".into()))?;
     if bytes > MAX_MANIFEST_BYTES {
-        return Err(Error::Limit("manifest exceeds 128 MiB".into()));
+        return Err(Error::Limit(format!(
+            "manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+        )));
     }
     Ok(())
 }
@@ -2653,6 +2653,15 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
         verified.push((id, snapshot, bytes));
     }
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let already_applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
+        [],
+        |row| row.get(0),
+    )?;
+    if already_applied {
+        tx.commit()?;
+        return Ok(());
+    }
     for (id, snapshot, bytes) in &verified {
         index_snapshot_parts_in_tx(&tx, snapshot, bytes, id)?;
     }
@@ -3308,6 +3317,15 @@ fn dataset_label(dataset: &Dataset) -> &'static str {
         Dataset::AnnualReportAmendment => "annual_report_amendment",
         Dataset::QuarterlyReport => "quarterly_report",
         Dataset::Proxy => "proxy",
+        Dataset::SecTickerExchangeMap => "sec_ticker_exchange_map",
+        Dataset::NasdaqListed => "nasdaq_listed",
+        Dataset::OtherListed => "other_listed",
+        Dataset::SecBulkCompanyFacts => "sec_bulk_company_facts",
+        Dataset::SecBulkSubmissions => "sec_bulk_submissions",
+        Dataset::SecDailyIndex => "sec_daily_index",
+        Dataset::GroupedDailyPrices => "grouped_daily_prices",
+        Dataset::ShillerCape => "shiller_cape",
+        Dataset::Sp500EarningsYield => "sp500_earnings_yield",
     }
 }
 

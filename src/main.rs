@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 // Clap emits a large stack-frame `Subcommand` adapter for this complete CLI.
-#![allow(clippy::large_unopt_stack_frames)]
+#![allow(unknown_lints, clippy::large_stack_frames)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -340,6 +340,78 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Stage 1 deterministic Filter 4 funnel across a full-US or partitioned snapshot.
+    F4Stage1 {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        partitioned: bool,
+        #[arg(long)]
+        include_data_incomplete: bool,
+        #[arg(long)]
+        cape: Option<String>,
+        #[arg(long, requires = "cape")]
+        cape_source: Option<String>,
+        #[arg(long)]
+        context: Option<PathBuf>,
+    },
+    /// Stage 2 survivor-only Filter 4 review gated strictly to Stage 1 survivors.
+    F4Stage2 {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        stage1: PathBuf,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long)]
+        partitioned: bool,
+        #[arg(long)]
+        cape: Option<String>,
+        #[arg(long, requires = "cape")]
+        cape_source: Option<String>,
+        #[arg(long)]
+        context: Option<PathBuf>,
+    },
+    /// Stream SEC bulk companyfacts.zip and/or submissions.zip into normalized SQLite.
+    SecBulkIngest {
+        #[arg(long)]
+        as_of: String,
+        #[arg(long)]
+        submissions_zip: Option<PathBuf>,
+        #[arg(long)]
+        companyfacts_zip: Option<PathBuf>,
+        #[arg(long)]
+        captured_at: Option<String>,
+    },
+    /// Parse a SEC daily master.idx or xbrl.idx file to identify CIKs changed since a watermark.
+    SecDailyDelta {
+        #[arg(long)]
+        index_file: PathBuf,
+        #[arg(long)]
+        index_date: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        as_of: String,
+    },
+    /// Publish an existing snapshot into content-addressed per-issuer partitions with a Merkle root.
+    PartitionSnapshot {
+        #[arg(long)]
+        snapshot: String,
+    },
+    /// Verify a partitioned snapshot's Merkle tree (all partitions or one issuer in O(1)).
+    VerifyPartition {
+        #[arg(long)]
+        snapshot: String,
+        #[arg(long)]
+        issuer: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -602,6 +674,92 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Command::MarketEvidenceClearCooldown { provider } => {
             clear_market_cooldown(&cli.store, provider)
+        }
+        Command::F4Stage1 {
+            snapshot,
+            policy,
+            output_dir,
+            partitioned,
+            include_data_incomplete,
+            cape,
+            cape_source,
+            context,
+        } => {
+            let owner = owner_inputs(cape.as_deref(), cape_source)?;
+            let context = context
+                .as_deref()
+                .map(|path| -> Result<F4Context> {
+                    Ok(serde_json::from_slice(&read_bounded(path)?)?)
+                })
+                .transpose()?;
+            let storage = SnapshotStorage::from_flag(partitioned);
+            let data_incomplete = if include_data_incomplete {
+                screener::funnel::DataIncompletePolicy::RetainForStage2
+            } else {
+                screener::funnel::DataIncompletePolicy::Reject
+            };
+            run_f4_stage1(&Stage1CliRequest {
+                root: &cli.store,
+                snapshot_id: &snapshot,
+                policy_path: &policy,
+                output_dir: &output_dir,
+                storage,
+                data_incomplete,
+                owner: &owner,
+                context: context.as_ref(),
+            })
+        }
+        Command::F4Stage2 {
+            snapshot,
+            stage1,
+            policy,
+            output_dir,
+            partitioned,
+            cape,
+            cape_source,
+            context,
+        } => {
+            let owner = owner_inputs(cape.as_deref(), cape_source)?;
+            let context = context
+                .as_deref()
+                .map(|path| -> Result<F4Context> {
+                    Ok(serde_json::from_slice(&read_bounded(path)?)?)
+                })
+                .transpose()?;
+            run_f4_stage2(&Stage2CliRequest {
+                root: &cli.store,
+                snapshot_id: &snapshot,
+                stage1_path: &stage1,
+                policy_path: &policy,
+                output_dir: &output_dir,
+                storage: SnapshotStorage::from_flag(partitioned),
+                owner: &owner,
+                context: context.as_ref(),
+            })
+        }
+        Command::SecBulkIngest {
+            as_of,
+            submissions_zip,
+            companyfacts_zip,
+            captured_at,
+        } => {
+            let inputs =
+                BulkZipInputs::parse(submissions_zip.as_deref(), companyfacts_zip.as_deref())?;
+            run_sec_bulk_ingest(&cli.store, &as_of, inputs, captured_at)
+        }
+        Command::SecDailyDelta {
+            index_file,
+            index_date,
+            since,
+            as_of,
+        } => run_sec_daily_delta(&index_file, &index_date, since.as_deref(), &as_of),
+        Command::PartitionSnapshot { snapshot } => run_partition_snapshot(&cli.store, &snapshot),
+        Command::VerifyPartition { snapshot, issuer } => {
+            let scope = match issuer.as_deref() {
+                Some(id) => VerifyScope::Issuer(id),
+                None => VerifyScope::All,
+            };
+            run_verify_partition(&cli.store, &snapshot, scope)
         }
         other => read_command(&cli.store, other),
     }
@@ -1686,6 +1844,242 @@ fn comparable_filter4(previous: &F4Run, as_of: &str, policy_hash: &str) -> bool 
         && previous.policy_hash == policy_hash
         && previous.schema_version == screener::filter4::F4_SCHEMA_VERSION
         && previous.engine_version == ENGINE_VERSION
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotStorage {
+    Monolithic,
+    Partitioned,
+}
+
+impl SnapshotStorage {
+    fn from_flag(partitioned: bool) -> Self {
+        if partitioned {
+            Self::Partitioned
+        } else {
+            Self::Monolithic
+        }
+    }
+
+    fn load_full_snapshot(self, root: &Path, snapshot_id: &str) -> Result<model::Snapshot> {
+        match self {
+            Self::Partitioned => {
+                let pstore =
+                    screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
+                pstore.materialize_snapshot(snapshot_id)
+            }
+            Self::Monolithic => {
+                let store = Store::open_read_only(root)?;
+                store.verify(snapshot_id)
+            }
+        }
+    }
+}
+
+enum BulkZipInputs<'a> {
+    Submissions(&'a Path),
+    CompanyFacts(&'a Path),
+    Both {
+        submissions: &'a Path,
+        companyfacts: &'a Path,
+    },
+}
+
+impl<'a> BulkZipInputs<'a> {
+    fn parse(submissions: Option<&'a Path>, companyfacts: Option<&'a Path>) -> Result<Self> {
+        match (submissions, companyfacts) {
+            (Some(submissions), Some(companyfacts)) => Ok(Self::Both {
+                submissions,
+                companyfacts,
+            }),
+            (Some(submissions), None) => Ok(Self::Submissions(submissions)),
+            (None, Some(companyfacts)) => Ok(Self::CompanyFacts(companyfacts)),
+            (None, None) => Err(Error::Invalid(
+                "provide at least one of --submissions-zip or --companyfacts-zip".into(),
+            )),
+        }
+    }
+}
+
+enum VerifyScope<'a> {
+    All,
+    Issuer(&'a str),
+}
+
+struct Stage1CliRequest<'a> {
+    root: &'a Path,
+    snapshot_id: &'a str,
+    policy_path: &'a Path,
+    output_dir: &'a Path,
+    storage: SnapshotStorage,
+    data_incomplete: screener::funnel::DataIncompletePolicy,
+    owner: &'a OwnerInputs,
+    context: Option<&'a F4Context>,
+}
+
+struct Stage2CliRequest<'a> {
+    root: &'a Path,
+    snapshot_id: &'a str,
+    stage1_path: &'a Path,
+    policy_path: &'a Path,
+    output_dir: &'a Path,
+    storage: SnapshotStorage,
+    owner: &'a OwnerInputs,
+    context: Option<&'a F4Context>,
+}
+
+fn run_f4_stage1(req: &Stage1CliRequest<'_>) -> Result<()> {
+    let (policy, policy_bytes) = policy::load(req.policy_path)?;
+    let policy_hash = model::sha256(&policy_bytes);
+    let snapshot = req.storage.load_full_snapshot(req.root, req.snapshot_id)?;
+    let inputs = screener::funnel::StageInputs {
+        snapshot: &snapshot,
+        snapshot_id: req.snapshot_id,
+        policy: &policy,
+        policy_hash: &policy_hash,
+        owner: req.owner,
+        context: req.context,
+        prior: None,
+    };
+    let options = screener::funnel::Stage1Options {
+        data_incomplete: req.data_incomplete,
+    };
+    let result = screener::funnel::run_stage1_with_options(&inputs, options)?;
+    let plan = screener::funnel::plan_stage2_filings(&result);
+    std::fs::create_dir_all(req.output_dir)?;
+    std::fs::write(req.output_dir.join("stage1.json"), report_json(&result)?)?;
+    std::fs::write(
+        req.output_dir.join("stage2-filing-plan.json"),
+        report_json(&plan)?,
+    )?;
+    emit(&format!(
+        "Stage 1 funnel complete: {} survivor(s), {} rejected (of {} issuer(s)); {} Stage 2 filing target(s).\n",
+        result.telemetry.survivor_count,
+        result.telemetry.rejected_count,
+        result.telemetry.total_issuers,
+        plan.len(),
+    ))
+}
+
+fn run_f4_stage2(req: &Stage2CliRequest<'_>) -> Result<()> {
+    let (policy, policy_bytes) = policy::load(req.policy_path)?;
+    let policy_hash = model::sha256(&policy_bytes);
+    let stage1: screener::funnel::Stage1FunnelResult =
+        serde_json::from_slice(&read_bounded(req.stage1_path)?)?;
+    // Full-universe snapshot preserves exact Step 0 percentile ranks & cutoffs;
+    // Stage2Gate then restricts output securities & ReviewItems strictly to survivors.
+    let snapshot = req.storage.load_full_snapshot(req.root, req.snapshot_id)?;
+    let inputs = screener::funnel::StageInputs {
+        snapshot: &snapshot,
+        snapshot_id: req.snapshot_id,
+        policy: &policy,
+        policy_hash: &policy_hash,
+        owner: req.owner,
+        context: req.context,
+        prior: None,
+    };
+    let run = screener::funnel::run_stage2_survivor_review(&inputs, &stage1)?.run;
+    let f4_bytes = report_json(&run)?;
+    let review_bytes = report_json(&run.review_items)?;
+    let report = screener::weekly::render(&run, None, None)?;
+    let publication = Publication::lock(req.output_dir)?;
+    let bundle = [
+        (F4_FILE, f4_bytes.as_slice()),
+        (REVIEW_FILE, review_bytes.as_slice()),
+        (REPORT_FILE, report.as_bytes()),
+    ];
+    publication.publish(&bundle)?;
+    emit(&format!(
+        "Stage 2 survivor review published: {} survivor security(ies), {} review item(s).\n",
+        run.securities.len(),
+        run.review_items.len(),
+    ))
+}
+
+fn run_sec_bulk_ingest(
+    root: &Path,
+    as_of: &str,
+    inputs: BulkZipInputs<'_>,
+    captured_at: Option<String>,
+) -> Result<()> {
+    model::validate_date(as_of)?;
+    let updated_at = acquisition_time(captured_at)?;
+    let mut bulk = screener::sources::sec_bulk::SecBulkStore::open(&root.join("sec_bulk.sqlite3"))?;
+    let (sub_path, cf_path) = match inputs {
+        BulkZipInputs::Submissions(p) => (Some(p), None),
+        BulkZipInputs::CompanyFacts(p) => (None, Some(p)),
+        BulkZipInputs::Both {
+            submissions,
+            companyfacts,
+        } => (Some(submissions), Some(companyfacts)),
+    };
+    if let Some(path) = sub_path {
+        let stats =
+            bulk.ingest_submissions_zip(path, as_of, &updated_at, "local:submissions.zip")?;
+        emit(&format!(
+            "Submissions bulk ingest: {} issuer(s), {} filing(s), {} skipped.\n",
+            stats.issuers_processed, stats.filings_upserted, stats.skipped_entries
+        ))?;
+    }
+    if let Some(path) = cf_path {
+        let stats = bulk.ingest_companyfacts_zip(path, &updated_at, "local:companyfacts.zip")?;
+        emit(&format!(
+            "CompanyFacts bulk ingest: {} issuer(s), {} fact(s), {} skipped.\n",
+            stats.issuers_processed, stats.facts_upserted, stats.skipped_entries
+        ))?;
+    }
+    Ok(())
+}
+
+fn run_sec_daily_delta(
+    index_file: &Path,
+    index_date: &str,
+    since: Option<&str>,
+    as_of: &str,
+) -> Result<()> {
+    let bytes = read_bounded(index_file)?;
+    let delta = screener::sources::sec_bulk::parse_daily_index(&bytes, index_date, since, as_of)?;
+    let json = String::from_utf8(report_json(&delta)?)
+        .map_err(|_| Error::Invalid("daily delta JSON was not valid UTF-8".into()))?;
+    emit(&json)
+}
+
+fn run_partition_snapshot(root: &Path, snapshot_id: &str) -> Result<()> {
+    let store = Store::open_read_only(root)?;
+    let snapshot = store.verify(snapshot_id)?;
+    let mut pstore =
+        screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
+    let partitioned_id = pstore.publish_snapshot(&snapshot)?;
+    let report = pstore.verify_all(&partitioned_id)?;
+    emit(&format!(
+        "Partitioned snapshot: {partitioned_id}\nMerkle root: {}\nIssuers: {}, Verified market objects: {}\n",
+        report.merkle_root, report.issuer_count, report.verified_market_objects
+    ))
+}
+
+fn run_verify_partition(root: &Path, snapshot_id: &str, scope: VerifyScope<'_>) -> Result<()> {
+    let pstore = screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
+    match scope {
+        VerifyScope::Issuer(issuer_id) => {
+            let (issuer_part, market_part) = pstore.load_issuer_bundle(snapshot_id, issuer_id)?;
+            emit(&format!(
+                "Verified issuer partition {}: {} ({} security listing(s)).\n",
+                issuer_part.issuer.id,
+                issuer_part.issuer.name,
+                market_part.securities.len()
+            ))
+        }
+        VerifyScope::All => {
+            let report = pstore.verify_all(snapshot_id)?;
+            emit(&format!(
+                "Verified partitioned snapshot {}: merkle_root={}, {} issuer(s), {} verified market object(s).\n",
+                snapshot_id,
+                report.merkle_root,
+                report.issuer_count,
+                report.verified_market_objects
+            ))
+        }
+    }
 }
 
 fn run_filter4(

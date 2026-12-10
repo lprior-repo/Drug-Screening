@@ -34,7 +34,7 @@ const PAGE_LIMIT: usize = 10_000;
 const MAX_PAGES: usize = 64;
 const MAX_TOKEN_BYTES: usize = 512;
 const MAX_MONTHS_PER_SYMBOL: usize = 400;
-const MAX_TICKERS: usize = 1_000;
+const MAX_TICKERS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Adjustment {
