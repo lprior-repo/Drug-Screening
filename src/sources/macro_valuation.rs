@@ -382,10 +382,35 @@ pub fn parse_shiller_ie_data_xls(
         .skip(header_row.saturating_add(1))
         .take(MAX_OBSERVATIONS)
     {
-        let Some(date_raw) = row.get(cols.date).and_then(xls_date_text) else {
+        let Some(date_cell) = row.get(cols.date) else {
+            continue;
+        };
+        if matches!(date_cell, Data::Empty) {
+            continue;
+        }
+        let row_label = row_offset.saturating_add(1);
+        let Some(date_raw) = xls_date_text(date_cell) else {
+            add_gap(
+                gaps,
+                Some(SERIES_SHILLER_CAPE),
+                Dataset::ShillerCape,
+                "unparseable_row_date",
+                format!("Data!row:{row_label}: date cell is not a Shiller YYYY.MM value"),
+            )?;
             continue;
         };
         let Ok(date) = normalize_shiller_date(&date_raw) else {
+            // Footnote/label text below the table is not data; digit-leading
+            // cells are malformed observations and must surface as gaps.
+            if date_raw.starts_with(|c: char| c.is_ascii_digit()) {
+                add_gap(
+                    gaps,
+                    Some(SERIES_SHILLER_CAPE),
+                    Dataset::ShillerCape,
+                    "unparseable_row_date",
+                    format!("Data!row:{row_label}: invalid Shiller date {date_raw}"),
+                )?;
+            }
             continue;
         };
         if date.as_str() > as_of {

@@ -18,9 +18,30 @@ pub(super) struct IssuerWork {
     classes: usize,
 }
 
+impl IssuerWork {
+    /// Wraps an already-resolved issuer (e.g. from full-US discovery) so the
+    /// free-mode SEC enrichment path can populate its filings and annuals.
+    pub(super) fn new(issuer: Issuer, representative: String) -> Self {
+        Self {
+            issuer,
+            representative,
+            classes: 1,
+        }
+    }
+}
+
 pub(super) struct SecurityWork {
     pub security: Security,
     pub currency: Option<String>,
+}
+
+impl SecurityWork {
+    pub(super) fn new(security: Security) -> Self {
+        Self {
+            security,
+            currency: None,
+        }
+    }
 }
 
 pub(super) struct Entities {

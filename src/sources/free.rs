@@ -192,7 +192,7 @@ fn capture_live_inputs(
     sec.and(price_result).and(macro_result)
 }
 
-fn acquire_market_data(
+pub(super) fn acquire_market_data(
     options: &RefreshOptions,
     policy: &Policy,
     provider: &mut Provider,

@@ -823,18 +823,54 @@ pub fn acquire_full_us_live(
         config.as_of,
         &policy.filter4,
         policy.data.oldest_price_trading_days,
-        185,
+        90,
     )?;
-    let (mut issuers, mut securities, tickers) =
-        build_full_us_entities(&discovery, config.max_tickers);
-    let priced_tickers = fetch_full_us_alpaca_bars(
+    let (issuers, securities, tickers) = build_full_us_entities(&discovery, config.max_tickers);
+    let mut issuer_work = issuers
+        .into_iter()
+        .map(|issuer| {
+            let representative = securities
+                .iter()
+                .find(|security| security.issuer_id == issuer.id)
+                .map(|security| security.ticker.clone())
+                .unwrap_or_default();
+            (
+                issuer.id.clone(),
+                entities::IssuerWork::new(issuer, representative),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    enrich::free_entities(
+        &options,
+        policy,
         &mut provider,
         &mut collector,
-        &tickers,
-        config.as_of,
-        policy,
-        &mut securities,
+        &mut issuer_work,
     )?;
+    let mut security_work: Vec<entities::SecurityWork> = securities
+        .into_iter()
+        .map(entities::SecurityWork::new)
+        .collect();
+    free::acquire_market_data(
+        &options,
+        policy,
+        &mut provider,
+        &mut collector,
+        &mut security_work,
+    )?;
+    let mut issuers: Vec<crate::model::Issuer> =
+        issuer_work.into_values().map(|work| work.issuer).collect();
+    let securities: Vec<crate::model::Security> = security_work
+        .into_iter()
+        .map(|work| work.security)
+        .collect();
+    issuers.sort_by(|left, right| left.id.cmp(&right.id));
+    let priced_tickers = securities
+        .iter()
+        .filter(|security| security.price.amount().is_some())
+        .count();
+    collector.gaps.sort();
+    collector.gaps.dedup();
     let snapshot = Snapshot {
         schema_version: SCHEMA_VERSION,
         producer_version: crate::ENGINE_VERSION.into(),
@@ -844,13 +880,13 @@ pub fn acquire_full_us_live(
         policy_hash: config.policy_hash.into(),
         derived_from_snapshot: None,
         universe: discovery.universe.clone(),
-        issuers: std::mem::take(&mut issuers),
+        issuers,
         securities,
         macro_series,
         payloads: collector.references,
         attempts: collector.attempts,
         gaps: collector.gaps,
-        financial_basis: None,
+        financial_basis: Some(crate::model::FinancialBasis::SecCompanyFacts),
     };
     Ok(FullUsLiveOutput {
         snapshot,
@@ -874,11 +910,20 @@ fn build_full_us_entities(
     let mut securities = Vec::new();
     let mut tickers = Vec::new();
     let mut seen_issuers = std::collections::BTreeSet::new();
-    for entry in discovery.listings.iter().take(cap) {
+    for entry in discovery
+        .listings
+        .iter()
+        .filter(|entry| alpaca_symbol_is_valid(&entry.ticker))
+    {
         let issuer_id = match &entry.cik {
             Some(cik) => format!("cik:{cik}"),
             None => format!("provisional:{}", entry.ticker),
         };
+        // `max_tickers` bounds distinct issuers so multi-class share classes of
+        // an admitted issuer are never split across the cutoff.
+        if !seen_issuers.contains(&issuer_id) && seen_issuers.len() >= cap {
+            continue;
+        }
         if seen_issuers.insert(issuer_id.clone()) {
             issuers.push(crate::model::Issuer {
                 id: issuer_id.clone(),
@@ -912,63 +957,12 @@ fn build_full_us_entities(
     (issuers, securities, tickers)
 }
 
-fn fetch_full_us_alpaca_bars(
-    provider: &mut Provider,
-    collector: &mut Collector,
-    tickers: &[String],
-    as_of: &str,
-    policy: &Policy,
-    securities: &mut [crate::model::Security],
-) -> Result<usize> {
-    if tickers.is_empty() {
-        return Ok(0);
-    }
-    let price_start = offset_iso_date(as_of, 14)?;
-    let split_start = offset_iso_date(as_of, 366)?;
-    let batches = parallel::collect(
-        provider,
-        collector,
-        4,
-        policy.data.max_attempts,
-        tickers.chunks(alpaca::MAX_SYMBOLS_PER_BAR_QUERY),
-        |symbols, provider, collector| {
-            alpaca::acquire_free_market_data(
-                provider,
-                collector,
-                symbols,
-                &price_start,
-                &split_start,
-                as_of,
-            )
-        },
-    )?;
-    let mut market = batches
-        .into_iter()
-        .flatten()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut priced: usize = 0;
-    for sec in securities.iter_mut() {
-        if let Some(parsed) = market.remove(&sec.ticker) {
-            if matches!(parsed.price, crate::model::Observation::Value { .. }) {
-                priced = priced.saturating_add(1);
-            }
-            sec.price = parsed.price;
-            sec.price_date = parsed.price_date;
-            sec.splits = parsed.splits;
-        }
-    }
-    Ok(priced)
-}
-
-fn offset_iso_date(as_of: &str, days: i64) -> Result<String> {
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-        .map_err(|_| Error::Invalid("ISO date format".into()))?;
-    let date = time::Date::parse(as_of, &format)
-        .map_err(|_| Error::Invalid(format!("invalid date {as_of}")))?;
-    let shifted = date
-        .checked_sub(time::Duration::days(days))
-        .ok_or_else(|| Error::Invalid("date subtraction overflow".into()))?;
-    shifted
-        .format(&format)
-        .map_err(|_| Error::Invalid("date format error".into()))
+/// Alpaca accepts only `[A-Z0-9.-]` symbols of at most 20 bytes; anything else
+/// would abort an entire 100-symbol batch, so it is excluded up front.
+fn alpaca_symbol_is_valid(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.len() <= 20
+        && symbol.bytes().all(|byte| {
+            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
+        })
 }

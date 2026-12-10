@@ -377,6 +377,23 @@ mod kani_proofs {
         assert!(ta <= TIER_MEGA);
         assert!(tb <= TIER_MEGA);
         assert!(ta <= tb);
+        // Exact dollar thresholds: pins every tier boundary, not just monotonicity.
+        assert_eq!(classify_market_cap_tier_usd(200_000_000_000), TIER_MEGA);
+        assert_eq!(classify_market_cap_tier_usd(199_999_999_999), TIER_LARGE);
+        assert_eq!(classify_market_cap_tier_usd(10_000_000_000), TIER_LARGE);
+        assert_eq!(classify_market_cap_tier_usd(9_999_999_999), TIER_MID);
+        assert_eq!(classify_market_cap_tier_usd(2_000_000_000), TIER_MID);
+        assert_eq!(classify_market_cap_tier_usd(1_999_999_999), TIER_SMALL);
+        assert_eq!(classify_market_cap_tier_usd(300_000_000), TIER_SMALL);
+        assert_eq!(classify_market_cap_tier_usd(299_999_999), TIER_MICRO);
+        assert_eq!(classify_market_cap_tier_usd(50_000_000), TIER_MICRO);
+        assert_eq!(classify_market_cap_tier_usd(49_999_999), TIER_NANO);
+        if a >= 200_000_000_000 {
+            assert_eq!(ta, TIER_MEGA);
+        }
+        if b < 50_000_000 {
+            assert_eq!(tb, TIER_NANO);
+        }
         kani::cover!(ta == TIER_NANO && tb == TIER_MEGA);
         kani::cover!(ta == TIER_MICRO && tb == TIER_SMALL);
     }
@@ -443,6 +460,9 @@ mod kani_proofs {
         kani::assume(p2 <= p1);
         let pass1 = stress_test_price_margin_ok(p1, iv);
         let pass2 = stress_test_price_margin_ok(p2, iv);
+        // Exact functional spec: `4 * p <= 3 * iv` with `iv > 0` (no overflow in bounds).
+        assert_eq!(pass1, iv > 0 && 4 * p1 <= 3 * iv);
+        assert_eq!(pass2, iv > 0 && 4 * p2 <= 3 * iv);
         if pass1 {
             assert!(pass2);
         }
