@@ -1102,10 +1102,14 @@ fn market_context(
     let (treasury_10y, treasury_10y_date) = latest_macro(snapshot, "DGS10", max_age);
     let (dgs3mo, dgs3mo_date) = latest_macro(snapshot, "DGS3MO", max_age);
     let (dtb3, dtb3_date) = latest_macro(snapshot, "DTB3", max_age);
-    let (tbill_3m, tbill_3m_date, tbill_series) = if dgs3mo.is_some() || dgs3mo_date.is_some() {
+    let (tbill_3m, tbill_3m_date, tbill_series) = if dgs3mo.is_some() {
         (dgs3mo, dgs3mo_date, Some("DGS3MO".into()))
-    } else if dtb3.is_some() || dtb3_date.is_some() {
+    } else if dtb3.is_some() {
         (dtb3, dtb3_date, Some("DTB3".into()))
+    } else if dgs3mo_date.is_some() {
+        (None, dgs3mo_date, Some("DGS3MO".into()))
+    } else if dtb3_date.is_some() {
+        (None, dtb3_date, Some("DTB3".into()))
     } else {
         (None, None, Some("DGS3MO".into()))
     };

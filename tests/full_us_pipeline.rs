@@ -739,6 +739,20 @@ fn area3_grouped_daily_prices_and_automatic_macro_defensive_lock() -> Result<()>
         );
         macro_series.push(shiller_cape.clone());
         macro_series.push(sp500_ey.clone());
+        // Include a STALE DGS3MO observation to prove it never blocks fallback to fresh DTB3.
+        macro_series.push(MacroSeries {
+            series_id: "DGS3MO".to_owned(),
+            observations: vec![DatedObservation {
+                date: "2026-01-02".to_owned(),
+                value: obs(
+                    Decimal::new(500, 2),
+                    "percent",
+                    &zero_hash,
+                    "synthetic:test",
+                    "2026-01-02",
+                ),
+            }],
+        });
         Snapshot {
             schema_version: SCHEMA_VERSION,
             producer_version: "test".to_owned(),
