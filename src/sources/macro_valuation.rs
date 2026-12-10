@@ -30,8 +30,7 @@ pub const SERIES_TBILL_3M_CMT: &str = "DGS3MO";
 pub const SERIES_CPI: &str = "CPIAUCSL";
 pub const SERIES_SHILLER_CAPE: &str = "SHILLER_CAPE";
 pub const SERIES_SP500_EARNINGS_YIELD: &str = "SP500_EARNINGS_YIELD";
-pub const DEFAULT_SHILLER_XLS_ENDPOINT: &str =
-    "blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/ie_data.xls";
+pub const DEFAULT_SHILLER_XLS_ENDPOINT: &str = "blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/downloads/0d0587e6-7cac-4f90-aca1-314aab25f4ae/ie_data.xls";
 
 const MAX_OBSERVATIONS: usize = 20_000;
 const MAX_COLUMNS: usize = 64;

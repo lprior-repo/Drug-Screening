@@ -3,8 +3,8 @@
 //!
 //! Pure parsers and classification rules run over bounded payloads from:
 //! - SEC `files/company_tickers_exchange.json`
-//! - Nasdaq Trader `Dynamic/SymDirectory/nasdaqlisted.txt`
-//! - Nasdaq Trader `Dynamic/SymDirectory/otherlisted.txt`
+//! - Nasdaq Trader `dynamic/SymDir/nasdaqlisted.txt`
+//! - Nasdaq Trader `dynamic/SymDir/otherlisted.txt`
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1009,7 +1009,7 @@ pub(super) fn nasdaq_listed_request() -> Request {
         dataset: Dataset::NasdaqListed,
         subject: None,
         service: Service::NasdaqTrader,
-        endpoint: "Dynamic/SymDirectory/nasdaqlisted.txt".into(),
+        endpoint: "dynamic/SymDir/nasdaqlisted.txt".into(),
         query: Vec::new(),
     }
 }
@@ -1019,7 +1019,7 @@ pub(super) fn other_listed_request() -> Request {
         dataset: Dataset::OtherListed,
         subject: None,
         service: Service::NasdaqTrader,
-        endpoint: "Dynamic/SymDirectory/otherlisted.txt".into(),
+        endpoint: "dynamic/SymDir/otherlisted.txt".into(),
         query: Vec::new(),
     }
 }
@@ -1653,12 +1653,12 @@ mod tests {
         let nasdaq = nasdaq_listed_request();
         assert_eq!(nasdaq.dataset, Dataset::NasdaqListed);
         assert!(nasdaq.service == Service::NasdaqTrader);
-        assert_eq!(nasdaq.endpoint, "Dynamic/SymDirectory/nasdaqlisted.txt");
+        assert_eq!(nasdaq.endpoint, "dynamic/SymDir/nasdaqlisted.txt");
 
         let other = other_listed_request();
         assert_eq!(other.dataset, Dataset::OtherListed);
         assert!(other.service == Service::NasdaqTrader);
-        assert_eq!(other.endpoint, "Dynamic/SymDirectory/otherlisted.txt");
+        assert_eq!(other.endpoint, "dynamic/SymDir/otherlisted.txt");
 
         let sec = sec_ticker_exchange_request();
         assert_eq!(sec.dataset, Dataset::SecTickerExchangeMap);

@@ -690,11 +690,28 @@ pub fn fetch_macro_valuation_series(
     validate_date(as_of)?;
     let mut provider = Provider::live_free(policy);
     let mut collector = Collector::new(policy.data.max_attempts, None);
+    let series = collect_macro_valuation_series(
+        shiller_cape_endpoint,
+        sp500_ey_endpoint,
+        as_of,
+        &mut provider,
+        &mut collector,
+    )?;
+    Ok((series, collector.gaps))
+}
+
+fn collect_macro_valuation_series(
+    shiller_cape_endpoint: Option<&str>,
+    sp500_ey_endpoint: Option<&str>,
+    as_of: &str,
+    provider: &mut Provider,
+    collector: &mut Collector,
+) -> Result<Vec<crate::model::MacroSeries>> {
     let mut series = Vec::new();
     let mut gaps = Vec::new();
     if let Some(endpoint) = shiller_cape_endpoint {
         let request = macro_valuation::shiller_cape_request(endpoint);
-        if let Some(index) = collector.fetch(&mut provider, &request)? {
+        if let Some(index) = collector.fetch(provider, &request)? {
             let payload = collector.payload(index)?;
             let lower = endpoint.to_ascii_lowercase();
             if lower.ends_with(".xls") || lower.ends_with(".xlsx") {
@@ -713,14 +730,15 @@ pub fn fetch_macro_valuation_series(
     }
     if let Some(endpoint) = sp500_ey_endpoint {
         let request = macro_valuation::sp500_earnings_yield_request(endpoint);
-        if let Some(index) = collector.fetch(&mut provider, &request)? {
+        if let Some(index) = collector.fetch(provider, &request)? {
             let payload = collector.payload(index)?;
             series.push(macro_valuation::parse_sp500_earnings_yield_csv(
                 payload, as_of, &mut gaps,
             )?);
         }
     }
-    Ok((series, gaps))
+    collector.gaps.extend(gaps);
+    Ok(series)
 }
 
 /// Loads grouped-daily flat-file prices (`<dir>/{date}.csv` or `.jsonl`) for
@@ -792,16 +810,20 @@ pub fn acquire_full_us_live(
     };
     let mut macro_series =
         enrich::free_macro_series(&options, policy, &mut provider, &mut collector)?;
-    let (shiller_series, shiller_gaps) =
-        fetch_macro_valuation_series(Some(config.shiller_endpoint), None, config.as_of, policy)?;
+    let shiller_series = collect_macro_valuation_series(
+        Some(config.shiller_endpoint),
+        None,
+        config.as_of,
+        &mut provider,
+        &mut collector,
+    )?;
     macro_series.extend(shiller_series);
-    collector.gaps.extend(shiller_gaps);
     let macro_summary = macro_valuation::evaluate_macro_triggers(
         &macro_series,
         config.as_of,
         &policy.filter4,
         policy.data.oldest_price_trading_days,
-        120,
+        185,
     )?;
     let (mut issuers, mut securities, tickers) =
         build_full_us_entities(&discovery, config.max_tickers);

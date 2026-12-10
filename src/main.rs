@@ -1479,7 +1479,7 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
         {
             // Historical submissions pages share this dataset. The primary
             // issuer response is the one that contains the recent 10-Q list.
-            if submissions.source.ends_with(&format!("CIK{cik}.json"))
+            if submissions.source.ends_with(&format!("CIK{cik:0>10}.json"))
                 && successful.contains(&(
                     issuer.id.as_str(),
                     &submissions.dataset,
