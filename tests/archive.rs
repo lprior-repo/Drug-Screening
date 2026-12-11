@@ -20,8 +20,9 @@ fn versions_are_immutable_and_current_selection_pins_the_version()
         ArtifactKind::Answer,
         "issuer:1/light",
         Some(&fingerprint_b),
-        b"answer A",
+        b"answer B",
     )?;
+    assert_ne!(first.hash, second.hash);
     assert_eq!(
         archive.current(ArtifactKind::Answer, "issuer:1/light")?,
         Some(first.clone())
@@ -34,7 +35,9 @@ fn versions_are_immutable_and_current_selection_pins_the_version()
         Some(second.clone())
     );
     assert_eq!(archive.read(&first)?, b"answer A");
-    assert_eq!(archive.get_by_hash(&second.hash)?, b"answer A");
+    assert_eq!(archive.read(&second)?, b"answer B");
+    assert_eq!(archive.get_by_hash(&first.hash)?, b"answer A");
+    assert_eq!(archive.get_by_hash(&second.hash)?, b"answer B");
     assert_eq!(
         archive.versions(ArtifactKind::Answer, "issuer:1/light")?,
         vec![first, second]
@@ -123,5 +126,27 @@ fn read_only_open_refuses_wal_without_creating_shared_memory()
     assert!(Archive::open_read_only(directory.path()).is_err());
     assert_eq!(fs::metadata(index)?.len(), before);
     assert!(!directory.path().join("archive/index.sqlite3-shm").exists());
+    Ok(())
+}
+
+#[test]
+fn tampered_object_is_rejected_on_read() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let mut archive = Archive::open(directory.path())?;
+    let stored = archive.put_and_select(
+        ArtifactKind::Answer,
+        "issuer:1/tamper",
+        None,
+        b"integrity payload",
+    )?;
+    let object_path = directory.path().join("archive/objects").join(&stored.hash);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&object_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(&object_path, b"corrupted payload")?;
+    assert!(archive.read(&stored).is_err());
+    assert!(archive.get_by_hash(&stored.hash).is_err());
     Ok(())
 }

@@ -297,7 +297,7 @@ fn recoverable_headings(html: &str, terms: &[&str], business_mode: bool) -> Resu
                     )?
                 {
                     if candidates.len() >= MAX_RECOVERED_HEADINGS {
-                        return Ok(Vec::new());
+                        break;
                     }
                     candidates.push(Candidate {
                         start: node.content_start,
@@ -306,9 +306,8 @@ fn recoverable_headings(html: &str, terms: &[&str], business_mode: bool) -> Resu
                         title,
                     });
                 }
-            } else if stack.iter().any(|item| item.name == tag.name) {
-                // Malformed nesting makes structural provenance uncertain.
-                return Ok(Vec::new());
+            } else if let Some(pos) = stack.iter().rposition(|item| item.name == tag.name) {
+                stack.truncate(pos);
             }
             cursor = tag.end;
             continue;
@@ -492,7 +491,8 @@ fn has_adjacent_body(
         .saturating_add(MAX_SIBLING_SCAN_BYTES)
         .min(html.len());
     let bytes = html.as_bytes();
-    let mut empty_paragraphs = 0usize;
+    let mut empty_spacers = 0usize;
+    let mut last_body_end: Option<usize> = None;
     while cursor < end_bound {
         while bytes
             .get(cursor)
@@ -500,12 +500,15 @@ fn has_adjacent_body(
         {
             cursor = cursor.saturating_add(1);
         }
+        if cursor >= end_bound {
+            break;
+        }
         if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
             let Some(relative_end) = bytes
                 .get(cursor..)
                 .and_then(|tail| tail.windows(3).position(|window| window == b"-->"))
             else {
-                return Ok(None);
+                break;
             };
             cursor = cursor
                 .checked_add(relative_end)
@@ -514,57 +517,90 @@ fn has_adjacent_body(
             continue;
         }
         if bytes.get(cursor).copied() != Some(b'<') {
-            return Ok(None);
+            break;
         }
         let Some(tag) = parse_tag(bytes, cursor)? else {
-            return Ok(None);
+            break;
         };
         if tag.closing {
             if tag.name == heading_tag
                 || parent_tag.is_some_and(|parent| parent == tag.name && parent != "table")
             {
-                return Ok(None);
+                break;
             }
             cursor = tag.end;
             continue;
         }
-        if !matches!(tag.name.as_str(), "p" | "div" | "span") || tag.self_closing || tag.hidden {
-            return Ok(None);
+        if tag.name == "br" || (tag.self_closing && matches!(tag.name.as_str(), "p" | "div")) {
+            if empty_spacers < 3 {
+                cursor = tag.end;
+                empty_spacers = empty_spacers.saturating_add(1);
+                continue;
+            }
+            break;
         }
-        let Some(close_start) = matching_close(bytes, tag.end, &tag.name, MAX_SIBLING_SCAN_BYTES)
-        else {
-            return Ok(None);
+        if tag.name == "section" && last_body_end.is_some() {
+            break;
+        }
+        if !matches!(
+            tag.name.as_str(),
+            "p" | "div" | "span" | "section" | "ul" | "ol"
+        ) || tag.self_closing
+            || tag.hidden
+        {
+            break;
+        }
+        let remaining = end_bound.saturating_sub(tag.end);
+        let Some(close_start) = matching_close(bytes, tag.end, &tag.name, remaining) else {
+            break;
         };
         if contains_hidden_descendant(bytes, tag.end, close_start)? {
-            return Ok(None);
+            break;
         }
         let body = html.get(tag.end..close_start).unwrap_or_default();
         let lower_body = body.to_ascii_lowercase();
         if lower_body.contains("display:none") || lower_body.contains("display: none") {
-            return Ok(None);
+            break;
         }
         let text = plain_html_text(body);
         if text.is_empty() {
-            if tag.name == "p" && empty_paragraphs < 2 {
-                let close = parse_tag(bytes, close_start)?;
-                let Some(close) = close else {
-                    return Ok(None);
+            if matches!(tag.name.as_str(), "p" | "div") && empty_spacers < 3 {
+                let Some(close) = parse_tag(bytes, close_start)? else {
+                    break;
                 };
                 cursor = close.end;
-                empty_paragraphs = empty_paragraphs.saturating_add(1);
+                empty_spacers = empty_spacers.saturating_add(1);
                 continue;
             }
-            return Ok(None);
+            break;
         }
         if is_navigation_or_reference(&text) {
-            return Ok(None);
+            break;
+        }
+        if last_body_end.is_some()
+            && matches!(tag.name.as_str(), "div" | "p" | "span")
+            && (tag.bold || contains_bold_markup(body))
+            && text.len() <= MAX_TITLE_BYTES
+            && text.split_whitespace().count() <= 15
+            && !text.ends_with('.')
+            && !has_forbidden_heading_child(
+                html.get(cursor..close_start).unwrap_or_default(),
+                false,
+            )
+        {
+            break;
         }
         let Some(close) = parse_tag(bytes, close_start)? else {
-            return Ok(None);
+            break;
         };
-        return Ok(Some(close.end));
+        last_body_end = Some(close.end);
+        empty_spacers = 0;
+        cursor = close.end;
+        if tag.name == "section" {
+            break;
+        }
     }
-    Ok(None)
+    Ok(last_body_end)
 }
 
 fn source_line(html: &str, byte_offset: usize) -> usize {

@@ -373,7 +373,7 @@ fn membership_cross_check_disagreement_lists_both_directions() -> TestResult {
     let draft = draft_from(fixture.path())?;
     assert!(!draft.snapshot.universe.membership_complete);
     assert_eq!(draft.snapshot.universe.etf_only, vec!["EXTRA"]);
-    assert_eq!(draft.snapshot.universe.feed_only, vec!["SYN.B"]);
+    assert_eq!(draft.snapshot.universe.feed_only, vec!["SYN-B"]);
     assert!(
         draft
             .snapshot
@@ -871,20 +871,28 @@ fn reconciliation_rejects_ambiguous_old_and_wrong_period_facts() -> TestResult {
         })
         .ok_or("companyfacts payload absent")?;
 
-    let mut ambiguous: Value = serde_json::from_slice(&facts.bytes)?;
-    let taxonomy = ambiguous["facts"]["us-gaap"]
-        .as_object_mut()
+    let mut prioritized: Value = serde_json::from_slice(&facts.bytes)?;
+    let taxonomy = prioritized
+        .get_mut("facts")
+        .and_then(|value| value.get_mut("us-gaap"))
+        .and_then(Value::as_object_mut)
         .ok_or("us-gaap facts object absent")?;
     taxonomy.insert("Revenues".into(), serde_json::json!({"units":{"USD":[{"start":"2025-01-01","end":"2025-12-31","val":149000000,"fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-15"}]}}));
     let report = reconcile_companyfacts(
         issuer,
-        &serde_json::to_vec(&ambiguous)?,
+        &serde_json::to_vec(&prioritized)?,
         "2026-12-02",
         Decimal::new(1, 2),
     )?;
-    assert!(
-        matches!(report.findings.iter().find(|finding| finding.field == "revenue").map(|finding| &finding.status), Some(ReconciliationStatus::Missing { reason }) if reason.contains("conflicting values"))
-    );
+    assert!(matches!(
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.field == "revenue")
+            .map(|finding| &finding.status),
+        Some(ReconciliationStatus::Checked { feed, filing })
+            if *feed == Decimal::from(150_000_000) && *filing == Decimal::from(150_000_000)
+    ));
 
     // Conflicting duplicate rows for one concept and filed date must not be
     // resolved by whichever row happens to appear first in companyfacts.
@@ -943,7 +951,8 @@ fn reconciliation_rejects_ambiguous_old_and_wrong_period_facts() -> TestResult {
             .iter()
             .find(|finding| finding.field == "revenue")
             .map(|finding| &finding.status),
-        Some(ReconciliationStatus::Checked { .. }) | Some(ReconciliationStatus::Mismatch { .. })
+        Some(ReconciliationStatus::Checked { feed, filing })
+            if *feed == Decimal::from(150_000_000) && *filing == Decimal::from(150_000_000)
     ));
 
     let mut mismatch: Value = serde_json::from_slice(&facts.bytes)?;

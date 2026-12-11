@@ -271,6 +271,9 @@ pub fn explain(snapshot_id: &str, snapshot: &Snapshot, ticker: &str) -> Result<S
                 );
                 push(&mut out, format_args!("  {field}: {shown}"))?;
             }
+            if let Some(extra) = annual.fields.len().checked_sub(16).filter(|&n| n > 0) {
+                push(&mut out, format_args!("  ... and {extra} more fields"))?;
+            }
         }
     } else if let Some(annual) = issuer
         .annuals
@@ -289,6 +292,9 @@ pub fn explain(snapshot_id: &str, snapshot: &Snapshot, ticker: &str) -> Result<S
                 &mut out,
                 format_args!("  {field}: {}", observation_display(value)),
             )?;
+        }
+        if let Some(extra) = annual.fields.len().checked_sub(16).filter(|&n| n > 0) {
+            push(&mut out, format_args!("  ... and {extra} more fields"))?;
         }
     }
     push(

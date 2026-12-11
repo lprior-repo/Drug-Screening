@@ -492,20 +492,9 @@ mod tests {
 
     #[test]
     fn primary_liability_line_sum_reconciles_distinct_minority_claims() {
-        let filing = FilingChoice {
-            filing_date: FILED.into(),
-            accession: ACCESSION.into(),
-            form: "10-Q".into(),
-        };
+        let filing = FilingChoice::new(FILED.into(), "10-Q".into(), ACCESSION.into());
         let gaap = Map::new();
-        let scope = Scope {
-            gaap: &gaap,
-            filing: &filing,
-            end: DATE,
-            currency: Some("USD"),
-            as_of: "2026-12-07",
-            documents: None,
-        };
+        let scope = Scope::new(&gaap, &filing, DATE, Some("USD"), "2026-12-07", None);
         let balance = BalanceStatement {
             currency: "USD".into(),
             rows: vec![
@@ -597,14 +586,7 @@ mod tests {
         ];
         let gaap = Map::new();
         let filing = FilingChoice::from(&reporting);
-        let scope = Scope {
-            gaap: &gaap,
-            filing: &filing,
-            end: DATE,
-            currency: Some("USD"),
-            as_of: "2026-12-07",
-            documents: None,
-        };
+        let scope = Scope::new(&gaap, &filing, DATE, Some("USD"), "2026-12-07", None);
         for (body, expected) in cases {
             let payload = [RawPayload::new(
                 "sec/Archives/edgar/data/123/000000012326000001/quarter.htm",

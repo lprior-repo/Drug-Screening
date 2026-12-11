@@ -338,9 +338,9 @@ fn build_run_with_semantics(
         snapshot_id,
         &companies,
         policy.research.audit_sample_size,
-        current_output_rules,
+        legacy,
     );
-    let near_misses = near_misses(&companies, policy, current_output_rules);
+    let near_misses = near_misses(&companies, policy, current_output_rules, legacy);
     let mut status_counts = BTreeMap::new();
     for c in &companies {
         let key = status_name(&c.status).to_string();
@@ -461,19 +461,39 @@ fn decide(
     for c in &mut choices {
         c.eligible = price.is_some_and(|v| v <= c.trigger);
     }
+    let filter6_failed = e.is_some_and(|record| {
+        record.deep_fresh
+            && record
+                .filters
+                .iter()
+                .any(|f| f.filter == 6 && f.verdict == Verdict::Fail)
+    });
     let qualifying = choices
         .iter()
         .find(|c| c.eligible && (c.lens != "growth" || filter_pass(e, 6, p)));
-    let price_eligible = choices.iter().find(|choice| choice.eligible);
+    let price_eligible = choices
+        .iter()
+        .find(|choice| choice.eligible && (choice.lens != "growth" || !filter6_failed));
     let in_band = choices
         .iter()
-        .filter(|c| price.is_some_and(|v| v <= c.research_price))
+        .filter(|c| {
+            (c.lens != "growth" || !filter6_failed) && price.is_some_and(|v| v <= c.research_price)
+        })
         .min_by(|a, b| distance(price, a.trigger).cmp(&distance(price, b.trigger)));
-    let selected = qualifying.or(price_eligible).or(in_band).or_else(|| {
-        choices
-            .iter()
-            .min_by(|a, b| distance(price, a.trigger).cmp(&distance(price, b.trigger)))
-    });
+    let selected = qualifying
+        .or(price_eligible)
+        .or(in_band)
+        .or_else(|| {
+            choices
+                .iter()
+                .filter(|c| c.lens != "growth" || !filter6_failed)
+                .min_by(|a, b| distance(price, a.trigger).cmp(&distance(price, b.trigger)))
+        })
+        .or_else(|| {
+            choices
+                .iter()
+                .min_by(|a, b| distance(price, a.trigger).cmp(&distance(price, b.trigger)))
+        });
     let requires_reconciliation = selected
         .is_some_and(|c| price.is_some_and(|v| v <= c.research_price))
         && e.is_some_and(|x| x.light_complete && x.light_fresh && x.light_pass);
@@ -499,13 +519,7 @@ fn decide(
     let mut rejected = Vec::new();
     if let Some(rec) = e {
         for f in &rec.filters {
-            let fresh = if f.filter <= 2 {
-                rec.light_fresh
-            } else if f.filter == 3 && !legacy {
-                rec.light_fresh || rec.deep_fresh
-            } else {
-                rec.deep_fresh
-            };
+            let fresh = filter_is_fresh(rec, f.filter, legacy);
             if fresh && f.verified_fail && (1..=3).contains(&f.filter) {
                 rejected.push(f.filter);
             }
@@ -546,11 +560,13 @@ fn decide(
             excluded.map_or("", |x| x.reason.as_str())
         ));
         Status::Excluded
-    } else if !m.complete || price.is_none() || r.is_some_and(|x| !x.passed) || recon_pending {
+    } else if !m.complete || price.is_none() {
         Status::DataIncomplete
     } else if !rejected.is_empty() {
         reasons.push(hard_stop_reason(&rejected));
         Status::Rejected
+    } else if r.is_some_and(|x| !x.passed) || recon_pending {
+        Status::DataIncomplete
     } else if e.is_none_or(|x| !x.light_complete || !x.light_fresh || !x.light_pass) {
         reasons.push("current-filing light card missing, stale, or incomplete".into());
         Status::NeedsResearch
@@ -851,12 +867,7 @@ fn median_decimal_amounts(values: impl Iterator<Item = Decimal>) -> NumericValue
         NumericValue::Amount,
     )
 }
-fn seeded_audit(
-    seed: &str,
-    c: &[CompanyResult],
-    size: usize,
-    current_output: bool,
-) -> Vec<AuditItem> {
+fn seeded_audit(seed: &str, c: &[CompanyResult], size: usize, legacy: bool) -> Vec<AuditItem> {
     let rejected: Vec<_> = c.iter().filter(|x| x.status == Status::Rejected).collect();
     let candidates: Vec<_> = rejected
         .iter()
@@ -874,7 +885,7 @@ fn seeded_audit(
                     r.filters
                         .iter()
                         .filter(|f| {
-                            let fresh = filter_is_fresh(r, f.filter, current_output);
+                            let fresh = filter_is_fresh(r, f.filter, legacy);
                             fresh && f.verified_fail && (1..=3).contains(&f.filter)
                         })
                         .map(|f| f.filter)
@@ -890,10 +901,10 @@ fn seeded_audit(
         .collect()
 }
 
-fn filter_is_fresh(record: &ResearchRecord, filter: u8, current_output: bool) -> bool {
+fn filter_is_fresh(record: &ResearchRecord, filter: u8, legacy: bool) -> bool {
     if filter <= 2 {
         record.light_fresh
-    } else if filter == 3 && current_output {
+    } else if filter == 3 && !legacy {
         record.light_fresh || record.deep_fresh
     } else {
         record.deep_fresh
@@ -1056,14 +1067,19 @@ mod deep_coverage_tests {
     }
 }
 
-fn near_misses(c: &[CompanyResult], p: &Policy, current_output: bool) -> Vec<NearMiss> {
+fn near_misses(
+    c: &[CompanyResult],
+    p: &Policy,
+    current_output: bool,
+    legacy: bool,
+) -> Vec<NearMiss> {
     let mut out = Vec::new();
     for x in c {
         let mut why = Vec::new();
         if x.status == Status::Watchlist && price_inside_research(x) {
             why.push("watchlist inside research band".into());
         }
-        if x.status == Status::Rejected && hard_fail_count(x, current_output) == 1 {
+        if x.status == Status::Rejected && hard_fail_count(x, legacy) == 1 {
             why.push("rejected on exactly one filter".into());
         }
         if anchor_near_miss(&x.metrics.anchors, p, current_output) {
@@ -1085,12 +1101,12 @@ fn near_misses(c: &[CompanyResult], p: &Policy, current_output: bool) -> Vec<Nea
     }
     out
 }
-fn hard_fail_count(c: &CompanyResult, current_output: bool) -> usize {
+fn hard_fail_count(c: &CompanyResult, legacy: bool) -> usize {
     c.evidence.as_ref().map_or(0, |r| {
         r.filters
             .iter()
             .filter(|f| {
-                let fresh = filter_is_fresh(r, f.filter, current_output);
+                let fresh = filter_is_fresh(r, f.filter, legacy);
                 fresh && f.verified_fail && (1..=3).contains(&f.filter)
             })
             .map(|f| f.filter)
@@ -1372,12 +1388,24 @@ pub fn require_revised_filter4(
         .iter()
         .map(|item| ((item.ticker.as_str(), item.issuer_id.as_str()), item))
         .collect::<BTreeMap<_, _>>();
-    let blocked = price_screen
+    let mut blocked: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for review in price_screen
         .review_items
         .iter()
         .filter(|item| item.blocking)
-        .map(|item| item.ticker.as_str())
-        .collect::<BTreeSet<_>>();
+    {
+        if let Some(issuer_id) = review.evidence.get("issuer_id") {
+            blocked.insert((review.ticker.as_str(), issuer_id.as_str()));
+        } else {
+            for sec in price_screen
+                .securities
+                .iter()
+                .filter(|sec| sec.ticker == review.ticker)
+            {
+                blocked.insert((sec.ticker.as_str(), sec.issuer_id.as_str()));
+            }
+        }
+    }
     for company in &mut run.companies {
         let item = prices
             .get(&(company.ticker.as_str(), company.issuer_id.as_str()))
@@ -1386,8 +1414,9 @@ pub fn require_revised_filter4(
             .valuation
             .trigger_price
             .filter(|trigger| *trigger > Decimal::ZERO);
+        let is_blocked = blocked.contains(&(company.ticker.as_str(), company.issuer_id.as_str()));
         let approved = item.status == F4Status::Pass
-            && !blocked.contains(company.ticker.as_str())
+            && !is_blocked
             && item.price.is_some()
             && item.price == company.price.amount()
             && item
@@ -1417,13 +1446,28 @@ pub fn require_revised_filter4(
         if approved {
             continue;
         }
-        company.reasons.push(format!(
-            "Revised Filter 4 is not cleared for purchase ({})",
-            item.status.label()
-        ));
+        if !matches!(company.status, Status::Excluded | Status::Rejected) {
+            company.reasons.push(format!(
+                "Revised Filter 4 is not cleared for purchase ({})",
+                item.status.label()
+            ));
+        }
         company.provisional_trigger = company.trigger.amount().is_some();
         if company.status == Status::ReadyForDecision {
-            company.status = Status::DeepReview;
+            let price_only_watchlist = !is_blocked
+                && item.price.is_some()
+                && item.price == company.price.amount()
+                && (item.status == F4Status::WatchPrice
+                    || (item.status == F4Status::Pass
+                        && item
+                            .price
+                            .zip(revised_trigger)
+                            .is_some_and(|(price, trigger)| price > trigger)));
+            company.status = if price_only_watchlist {
+                Status::Watchlist
+            } else {
+                Status::DeepReview
+            };
         }
     }
     run.status_counts.clear();
@@ -1440,7 +1484,7 @@ pub fn require_revised_filter4(
         .filter(|company| company.choices.iter().any(|choice| choice.eligible))
         .count();
     run.coverage = coverage(&run.companies, true);
-    run.near_misses = near_misses(&run.companies, policy, true);
+    run.near_misses = near_misses(&run.companies, policy, true, false);
     Ok(())
 }
 

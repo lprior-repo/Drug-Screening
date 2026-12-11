@@ -95,7 +95,10 @@ pub(super) fn resolve_ticker(map: &TickerMap, ticker: &str) -> TickerResolution 
 }
 
 fn canonical_ticker(ticker: &str) -> String {
-    ticker.replace('.', "-")
+    ticker
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['.', ' ', '/'], "-")
 }
 
 pub(super) struct Document {
@@ -138,14 +141,19 @@ pub(super) struct HistoryFile {
 /// exists; the `SIC` prefix keeps it distinct from provider industry names.
 pub(super) fn sic_industry(payload: &RawPayload) -> Option<String> {
     let body: Value = serde_json::from_slice(&payload.bytes).ok()?;
-    let code = match body.get("sic")? {
+    let raw = match body.get("sic")? {
         Value::String(text) => text.trim().to_owned(),
         Value::Number(number) => number.to_string(),
         _ => return None,
     };
-    if code.len() != 4 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !(raw.len() == 3 || raw.len() == 4) || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
+    let code = if raw.len() == 3 {
+        format!("0{raw}")
+    } else {
+        raw
+    };
     let name: String = body
         .get("sicDescription")
         .and_then(Value::as_str)
@@ -357,7 +365,7 @@ fn parse_filing_rows(
             selected.oldest_recent_date = Some(filing_date.into());
         }
         let report_date = column_optional_text(rows, "reportDate", forms.len(), index)?;
-        let items = column_optional_text(rows, "items", forms.len(), index)?;
+        let items = column_optional_items(rows, forms.len(), index)?;
         let annual = annual_form_base(form).is_some();
         let proxy = form == "DEF 14A";
         let quarterly = matches!(form, "10-Q" | "10-Q/A");
@@ -392,6 +400,9 @@ fn parse_filing_rows(
         }
         let accession = text(accession)?;
         let primary = text(document)?;
+        if primary.is_empty() {
+            continue;
+        }
         validate_document(accession, primary)?;
         selected.filings.push(FilingEvidence {
             form: form.into(),
@@ -632,6 +643,46 @@ fn column_optional_text(
     }
 }
 
+fn column_optional_items(recent: &Value, expected: usize, index: usize) -> Result<Option<String>> {
+    let Some(values) = recent.get("items").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if values.len() != expected {
+        return Err(Error::Source(
+            "SEC column items has inconsistent length".into(),
+        ));
+    }
+    let value = values
+        .get(index)
+        .ok_or_else(|| Error::Source("SEC column items row absent".into()))?;
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => {
+            if text.len() > 256 || text.chars().any(char::is_control) {
+                return Err(Error::Source("SEC column items has invalid value".into()));
+            }
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Value::Array(arr) => {
+            let mut joined = Vec::new();
+            for item in arr.iter().take(64) {
+                if let Some(s) = item.as_str() {
+                    if s.len() > 32 || s.chars().any(char::is_control) {
+                        return Err(Error::Source("SEC column items has invalid value".into()));
+                    }
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        joined.push(trimmed);
+                    }
+                }
+            }
+            Ok((!joined.is_empty()).then(|| joined.join(",")))
+        }
+        _ => Err(Error::Source("SEC column items has invalid value".into())),
+    }
+}
+
 pub(super) fn request(
     document: &Document,
     dataset: Dataset,
@@ -723,14 +774,24 @@ fn validate_document(accession: &str, document: &str) -> Result<()> {
     {
         return Err(Error::Source("invalid SEC accession number".into()));
     }
-    if document.is_empty()
-        || document.len() > 128
-        || matches!(document, "." | "..")
-        || !document
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    let segment_valid = |segment: &str| {
+        !segment.is_empty()
+            && !matches!(segment, "." | "..")
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    };
+    let mut segments = 0_usize;
+    if document.len() > 128
+        || !document.split('/').all(|segment| {
+            segments = segments.saturating_add(1);
+            segments <= 2 && segment_valid(segment)
+        })
     {
-        return Err(Error::Source("invalid SEC primary document name".into()));
+        return Err(Error::Source(format!(
+            "invalid SEC primary document name {:?}",
+            document.chars().take(64).collect::<String>()
+        )));
     }
     Ok(())
 }
@@ -1022,5 +1083,30 @@ mod current_report_tests {
         let indexed = index(&payload, "0000000001", "2026-01-02", "2025-01-01")?;
         assert!(indexed.filings.iter().any(|filing| filing.non_reliance));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod document_name_tests {
+    use super::validate_document;
+
+    const ACCESSION: &str = "0000320193-26-000026";
+
+    #[test]
+    fn one_stylesheet_subdirectory_is_accepted_and_traversal_is_not() {
+        assert!(validate_document(ACCESSION, "aapl-20260926.htm").is_ok());
+        assert!(validate_document(ACCESSION, "xslF345X05/doc4.xml").is_ok());
+        for bad in [
+            "",
+            "/doc.xml",
+            "doc.xml/",
+            "a//b.xml",
+            "../doc.xml",
+            "a/../b.xml",
+            "a/b/c.xml",
+            "a\\b.xml",
+        ] {
+            assert!(validate_document(ACCESSION, bad).is_err(), "{bad}");
+        }
     }
 }

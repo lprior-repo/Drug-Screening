@@ -32,7 +32,7 @@ impl BalanceStatement {
         if contexts.is_empty() {
             return None;
         }
-        let units = monetary_units(document.html);
+        let units = &document.monetary_units;
         let parts = document
             .html
             .split("<table")
@@ -49,7 +49,7 @@ impl BalanceStatement {
                     || table.contains("us-gaap:LiabilitiesAndStockholdersEquity\"")
             })
             .filter_map(|(index, table)| {
-                let (currency, rows) = table_rows(table, &contexts, &units, &document.hash)?;
+                let (currency, rows) = table_rows(table, &contexts, units, &document.hash)?;
                 Some((index, Self { currency, rows }))
             })
             .collect::<Vec<_>>();
@@ -112,7 +112,7 @@ impl BalanceStatement {
         period_end: &str,
     ) -> Option<Self> {
         let contexts = issuer_instant_contexts(document.html, cik, period_end);
-        let units = monetary_units(document.html);
+        let units = &document.monetary_units;
         let mut candidates = document.html.split("<table").skip(1).filter_map(|body| {
             let (table, _) = body.split_once("</table>")?;
             if table.len() > MAX_BALANCE_TABLE_BYTES
@@ -127,7 +127,7 @@ impl BalanceStatement {
                 .checked_add("us-gaap:Assets\"".len())?
                 .checked_add(after_assets.find("</tr>")?)?;
             let asset_rows = table.get(..asset_end)?;
-            let (currency, rows) = table_rows(asset_rows, &contexts, &units, &document.hash)?;
+            let (currency, rows) = table_rows(asset_rows, &contexts, units, &document.hash)?;
             let total = unique_row(&rows, "Assets")?;
             let subtotal = unique_row(&rows, "AssetsCurrent")?;
             if total.label != "total assets"
@@ -298,7 +298,7 @@ pub(super) fn table_rows(
         if matching.any(|(other_unit, other_tag, _, other_amount)| {
             other_unit != unit || other_tag != tag || other_amount != amount
         }) {
-            return None;
+            continue;
         }
         if currency.as_ref().is_some_and(|value| value != unit) {
             return None;
@@ -318,26 +318,51 @@ pub(super) fn inline_amount(tag: &str, raw: &str) -> Option<Decimal> {
     if attribute(tag, "xsi:nil").is_some_and(|value| value == "true") {
         return None;
     }
-    let raw = raw.trim();
-    let unsigned = match attribute(tag, "format") {
-        Some("ixt:num-dot-decimal" | "ixt-sec:num-dot-decimal" | "ixt:numdotdecimal") => {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = stripped
+        .replace("&nbsp;", "")
+        .replace("&#160;", "")
+        .replace("&#xA0;", "")
+        .replace("&#xa0;", "")
+        .replace('\u{00a0}', "");
+    let raw = cleaned.trim();
+    let local_format = attribute(tag, "format")
+        .map(|value| value.rsplit_once(':').map_or(value, |(_, local)| local));
+    let unsigned = match local_format {
+        Some("num-dot-decimal" | "numdotdecimal") | None => {
             Decimal::from_str_exact(&raw.replace(',', "")).ok()?
         }
-        Some(
-            "ixt:fixed-zero" | "ixt-sec:fixed-zero" | "ixt:num-zero" | "ixt:zerodash"
-            | "ixt:numdash",
-        ) if matches!(
-            raw,
-            "-" | "—" | "–" | "&#8212;" | "&#x2014;" | "&mdash;" | "0" | ""
-        ) =>
+        Some("fixed-zero" | "num-zero" | "zerodash" | "numdash")
+            if matches!(
+                raw,
+                "-" | "—" | "–" | "&#8212;" | "&#x2014;" | "&mdash;" | "0" | ""
+            ) =>
         {
             Decimal::ZERO
         }
-        None => Decimal::from_str_exact(raw).ok()?,
         _ => return None,
     };
-    let scale = attribute(tag, "scale").map_or(Some(0_u32), |value| value.parse().ok())?;
-    let magnitude = unsigned.checked_mul(Decimal::from(10_u64.checked_pow(scale)?))?;
+    let scale: i32 = attribute(tag, "scale").map_or(Some(0), |value| value.parse().ok())?;
+    let magnitude = if scale >= 0 {
+        let exp = u32::try_from(scale).ok()?;
+        let factor = Decimal::from(10_u64.checked_pow(exp)?);
+        unsigned.checked_mul(factor)?
+    } else {
+        let exp = scale
+            .checked_neg()
+            .and_then(|value| u32::try_from(value).ok())?;
+        let divisor = Decimal::from(10_u64.checked_pow(exp)?);
+        unsigned.checked_div(divisor)?
+    };
     if attribute(tag, "sign").is_some_and(|sign| sign == "-") {
         magnitude.checked_mul(Decimal::NEGATIVE_ONE)
     } else {
@@ -346,12 +371,32 @@ pub(super) fn inline_amount(tag: &str, raw: &str) -> Option<Decimal> {
 }
 
 pub(super) fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let first = format!("{key}=\"");
-    let delimiter = format!(" {first}");
-    let tail = tag
-        .strip_prefix(&first)
-        .or_else(|| tag.split_once(&delimiter).map(|(_, tail)| tail))?;
-    tail.split_once('"').map(|(value, _)| value)
+    if key.is_empty() {
+        return None;
+    }
+    let mut offset = 0;
+    while let Some(rel) = tag.get(offset..)?.find(key) {
+        let pos = offset.checked_add(rel)?;
+        let boundary_ok = if pos == 0 {
+            true
+        } else {
+            tag.as_bytes()
+                .get(pos.checked_sub(1)?)
+                .is_some_and(|byte| byte.is_ascii_whitespace())
+        };
+        let after_pos = pos.checked_add(key.len())?;
+        let after_name = tag.get(after_pos..)?;
+        if boundary_ok && let Some(after_eq) = after_name.strip_prefix('=') {
+            if let Some(rest) = after_eq.strip_prefix('"') {
+                return rest.split_once('"').map(|(value, _)| value);
+            }
+            if let Some(rest) = after_eq.strip_prefix('\'') {
+                return rest.split_once('\'').map(|(value, _)| value);
+            }
+        }
+        offset = after_pos;
+    }
+    None
 }
 
 pub(super) fn valid_identifier(value: &str) -> bool {

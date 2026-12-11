@@ -9,7 +9,7 @@
 //! enough for the P/E exception) becomes a named review item for the weekly AI
 //! pass or the owner. Review items never change a status by themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -554,7 +554,21 @@ fn years_for(issuer: &Issuer, basis: Option<&FinancialBasis>) -> Vec<Year> {
                     "epsDiluted",
                 ],
             ),
-            cash_interest: field(fields, &["interestPaid"]).filter(|value| *value >= Decimal::ZERO),
+            cash_interest: {
+                let debt = field(fields, &["totalDebt"]);
+                let leases = field(fields, &["capitalLeaseObligations"]);
+                let leases_outside_debt = field(fields, &["financeLeasesOutsideDebt"]);
+                let interest_expense = field(fields, &["interestExpense"]);
+                field(fields, &["interestPaid"])
+                    .filter(|value| *value >= Decimal::ZERO)
+                    .or_else(|| {
+                        (debt == Some(Decimal::ZERO)
+                            && leases.is_none_or(|value| value.is_zero())
+                            && leases_outside_debt.is_none_or(|value| value.is_zero())
+                            && interest_expense.is_none_or(|value| value.is_zero()))
+                        .then_some(Decimal::ZERO)
+                    })
+            },
             cash: field(fields, &["cashAndCashEquivalents"]),
             short_investments: field(fields, &["shortTermInvestments"]),
             debt: field(fields, &["totalDebt"]),
@@ -840,39 +854,104 @@ fn latest_macro_ratio(
     })
 }
 
-/// CPI factor that restates a fiscal period into the latest CPI dollars.
-fn cpi_factor(snapshot: &Snapshot, series_id: &str, period_end: &str) -> Option<Decimal> {
-    let series = snapshot
-        .macro_series
-        .iter()
-        .find(|series| series.series_id == series_id)?;
-    let month = period_end.get(..7)?;
-    let eligible = series
-        .observations
-        .iter()
-        .filter(|item| item.date.as_str() <= snapshot.as_of.as_str())
-        .filter_map(|item| match &item.value {
-            Observation::Value { amount, provenance }
-                if *amount > Decimal::ZERO && provenance.unit == "index_1982_1984_100" =>
-            {
-                Some((item.date.as_str(), *amount))
+fn parse_year_month(date: &str) -> Option<(i32, u8)> {
+    let year = date.get(..4)?.parse::<i32>().ok()?;
+    let month = date.get(5..7)?.parse::<u8>().ok()?;
+    (1..=12).contains(&month).then_some((year, month))
+}
+
+/// Precomputed 12-month trailing CPI averages for one snapshot.
+pub(super) struct CpiTable {
+    latest_mean: Option<Decimal>,
+    trailing_12m: BTreeMap<(i32, u8), Decimal>,
+}
+
+impl CpiTable {
+    fn build(snapshot: &Snapshot, series_id: &str) -> Self {
+        let empty = Self {
+            latest_mean: None,
+            trailing_12m: BTreeMap::new(),
+        };
+        let Some(series) = snapshot
+            .macro_series
+            .iter()
+            .find(|series| series.series_id == series_id)
+        else {
+            return empty;
+        };
+        let mut monthly: BTreeMap<(i32, u8), (&str, Decimal)> = BTreeMap::new();
+        for item in &series.observations {
+            if item.date.as_str() > snapshot.as_of.as_str() {
+                continue;
             }
-            _ => None,
-        });
-    let (latest_date, latest) = eligible.clone().max_by_key(|(date, _)| *date)?;
-    if date_days(latest_date, &snapshot.as_of).is_none_or(|days| days > 90) {
-        return None;
+            let Observation::Value { amount, provenance } = &item.value else {
+                continue;
+            };
+            if *amount <= Decimal::ZERO || provenance.unit != "index_1982_1984_100" {
+                continue;
+            }
+            let Some(ym) = parse_year_month(&item.date) else {
+                continue;
+            };
+            monthly
+                .entry(ym)
+                .and_modify(|existing| {
+                    if item.date.as_str() >= existing.0 {
+                        *existing = (item.date.as_str(), *amount);
+                    }
+                })
+                .or_insert((item.date.as_str(), *amount));
+        }
+        let Some((&latest_ym, &(latest_date, _))) = monthly.iter().next_back() else {
+            return empty;
+        };
+        if date_days(latest_date, &snapshot.as_of).is_none_or(|days| days > 90) {
+            return empty;
+        }
+        let entries: Vec<((i32, u8), i32, Decimal)> = monthly
+            .into_iter()
+            .filter_map(|((y, m), (_, amount))| {
+                let ordinal = y.checked_mul(12)?.checked_add(i32::from(m))?;
+                Some(((y, m), ordinal, amount))
+            })
+            .collect();
+        let mut trailing_12m = BTreeMap::new();
+        let twelve = Decimal::from(12);
+        for window in entries.windows(12) {
+            let (Some(first), Some(last)) = (window.first(), window.last()) else {
+                continue;
+            };
+            if last.1.checked_sub(first.1) != Some(11) {
+                continue;
+            }
+            if let Some(total) = window
+                .iter()
+                .try_fold(Decimal::ZERO, |acc, (_, _, amount)| {
+                    acc.checked_add(*amount)
+                })
+                && let Some(avg) = div(total, twelve)
+            {
+                trailing_12m.insert(last.0, avg);
+            }
+        }
+        let latest_mean = trailing_12m.get(&latest_ym).copied();
+        Self {
+            latest_mean,
+            trailing_12m,
+        }
     }
-    let (_, then) = eligible
-        .filter(|(date, _)| date.get(..7) == Some(month))
-        .max_by_key(|(date, _)| *date)?;
-    div(latest, then)
+
+    pub(super) fn factor(&self, period_end: &str) -> Option<Decimal> {
+        let latest = self.latest_mean?;
+        let ym = parse_year_month(period_end)?;
+        let then = self.trailing_12m.get(&ym).copied()?;
+        div(latest, then)
+    }
 }
 
 fn date_days(earlier: &str, later: &str) -> Option<i32> {
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
-    let first = time::Date::parse(earlier, &format).ok()?.to_julian_day();
-    let last = time::Date::parse(later, &format).ok()?.to_julian_day();
+    let first = review::parse_date(earlier)?.to_julian_day();
+    let last = review::parse_date(later)?.to_julian_day();
     last.checked_sub(first).filter(|days| *days >= 0)
 }
 
@@ -983,7 +1062,8 @@ pub fn evaluate_weekly(
     }) {
         return Err(Error::Invalid("Prior Filter 4 timing requires the current report schema and policy and cannot be from a future capture".into()));
     }
-    let mut work = measure_universe(snapshot, policy, reviews)?;
+    let cpi_table = CpiTable::build(snapshot, &policy.data.cpi_series);
+    let mut work = measure_universe(snapshot, policy, reviews, &cpi_table)?;
     let market = market_context(snapshot, policy, owner, context, &work);
     rank_universe(&mut work, policy);
     comparisons::peer_ev_ebit(&mut work);
@@ -992,9 +1072,24 @@ pub fn evaluate_weekly(
         let evidence = reviews
             .get(&item.result.ticker)
             .map_or(&absent, |input| input);
-        decision::finish(item, snapshot, policy, &market, evidence, &mut review_items);
+        decision::finish(
+            item,
+            snapshot,
+            policy,
+            &market,
+            evidence,
+            &cpi_table,
+            &mut review_items,
+        );
         if item.result.valuation.intrinsic_value_per_share.is_none() {
-            item.result.anchors = AnchorResults::default();
+            let prev = &item.result.anchors;
+            item.result.anchors = AnchorResults {
+                ev_to_ebit: prev.ev_to_ebit,
+                ev_to_ebit_peers: prev.ev_to_ebit_peers,
+                ev_to_ebit_peer_median: prev.ev_to_ebit_peer_median,
+                pb_ranking_enabled: issuer_pb_enabled(item),
+                ..AnchorResults::default()
+            };
         }
     }
     comparisons::compare_alternatives(&mut work, &market, reviews, &mut review_items);
@@ -1032,11 +1127,17 @@ fn measure_universe<'a>(
     snapshot: &'a Snapshot,
     policy: &Policy,
     reviews: &BTreeMap<String, VerifiedSecurity>,
+    cpi_table: &CpiTable,
 ) -> Result<Vec<Work<'a>>> {
     let issuers: BTreeMap<&str, &Issuer> = snapshot
         .issuers
         .iter()
         .map(|issuer| (issuer.id.as_str(), issuer))
+        .collect();
+    let gap_index: BTreeSet<(&str, &str)> = snapshot
+        .gaps
+        .iter()
+        .filter_map(|gap| Some((gap.code.as_str(), gap.subject.as_deref()?)))
         .collect();
     let mut listings_by_issuer: BTreeMap<&str, Vec<&Security>> = BTreeMap::new();
     let mut securities: Vec<&Security> = snapshot.securities.iter().collect();
@@ -1083,7 +1184,7 @@ fn measure_universe<'a>(
                 year.verified_current_claims = approved.value.net_claims(&snapshot.as_of);
             }
             Ok(measure(
-                snapshot, policy, security, issuer, group, years, listings,
+                snapshot, policy, security, issuer, group, years, listings, &gap_index, cpi_table,
             ))
         })
         .collect()
@@ -1418,6 +1519,7 @@ fn current_shares<'a>(
     Ok((value, basis))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn class_multiplier(
     snapshot: &Snapshot,
     work: &Work<'_>,
@@ -1426,16 +1528,17 @@ fn class_multiplier(
     basis: &str,
     quote: &str,
     max_age: u32,
+    gap_index: &BTreeSet<(&str, &str)>,
 ) -> std::result::Result<Decimal, String> {
     let security = work.security;
-    let mapping_gap = snapshot.gaps.iter().any(|gap| {
-        matches!(
-            gap.code.as_str(),
-            "share_class_allocation_unverified" | "share_basis_unverified"
-        ) && gap
-            .subject
-            .as_deref()
-            .is_some_and(|subject| subject == work.issuer.id || subject == security.ticker)
+    let mapping_gap = [
+        "share_class_allocation_unverified",
+        "share_basis_unverified",
+    ]
+    .into_iter()
+    .any(|code| {
+        gap_index.contains(&(code, work.issuer.id.as_str()))
+            || gap_index.contains(&(code, security.ticker.as_str()))
     });
     let error =
         || "issuer common-share allocation and matching class prices are unverified".to_owned();
@@ -1481,6 +1584,7 @@ fn class_multiplier(
         .and_then(|price| div(price, multiplier))
         .ok_or_else(error)?;
     let split = split_factor(security, basis, quote).ok_or_else(error)?;
+    let parity_tolerance = Decimal::new(2, 2);
     for listing in listings {
         let (other_multiplier, other_group) = verified(listing).ok_or_else(error)?;
         let other_price = dated_price(listing, &snapshot.as_of, max_age)
@@ -1494,9 +1598,12 @@ fn class_multiplier(
             snapshot.mode == SnapshotMode::Fixture,
         )
         .ok();
+        let price_within_parity = other_price
+            .and_then(|other| div(other, price_per_claim))
+            .and_then(|ratio| sub(ratio, Decimal::ONE))
+            .is_some_and(|gap| gap.abs() <= parity_tolerance);
         if other_group.as_deref() != Some(group.as_str())
-            || other_multiplier != multiplier
-            || other_price != Some(price_per_claim)
+            || !price_within_parity
             || other_split != Some(split)
         {
             return Err(error());
@@ -1511,6 +1618,7 @@ fn normalized_listing_shares(
     listings: &[&Security],
     latest: &Year,
     max_age: u32,
+    gap_index: &BTreeSet<(&str, &str)>,
 ) -> std::result::Result<Decimal, String> {
     let quote = work
         .security
@@ -1551,7 +1659,9 @@ fn normalized_listing_shares(
         return Err("annual diluted shares have an unresolved scale discrepancy with earnings per share or comparable share facts".into());
     }
     let factor = verified_split_factor(work.security, basis, quote, &snapshot.as_of, fixture)?;
-    let multiplier = class_multiplier(snapshot, work, listings, latest, basis, quote, max_age)?;
+    let multiplier = class_multiplier(
+        snapshot, work, listings, latest, basis, quote, max_age, gap_index,
+    )?;
     mul(shares, factor)
         .and_then(|shares| div(shares, multiplier))
         .filter(|shares| *shares > Decimal::ZERO)
@@ -1665,6 +1775,7 @@ fn sustainable_payout(years: &[Year]) -> Option<bool> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure<'a>(
     snapshot: &'a Snapshot,
     policy: &Policy,
@@ -1673,6 +1784,8 @@ fn measure<'a>(
     group: String,
     mut years: Vec<Year>,
     listings: &[&Security],
+    gap_index: &BTreeSet<(&str, &str)>,
+    cpi_table: &CpiTable,
 ) -> Work<'a> {
     let p = &policy.filter4;
     let max_price_age = policy.data.oldest_price_trading_days;
@@ -1760,7 +1873,14 @@ fn measure<'a>(
             work.result.shares = filed_equity.equivalent_shares;
             class_market_cap = Some(market_cap);
         } else {
-            match normalized_listing_shares(snapshot, &work, listings, &latest, max_price_age) {
+            match normalized_listing_shares(
+                snapshot,
+                &work,
+                listings,
+                &latest,
+                max_price_age,
+                gap_index,
+            ) {
                 Ok(shares) => work.result.shares = Some(shares),
                 Err(reason) => work.blocking_data.push(reason),
             }
@@ -1807,7 +1927,6 @@ fn measure<'a>(
         };
         work.result.reasons.push(reason);
     }
-    let cpi = policy.data.cpi_series.as_str();
     let earnings_len = (1..=work.years.len())
         .take_while(|&count| latest_consecutive(&work.years, count).is_some())
         .last()
@@ -1824,7 +1943,7 @@ fn measure<'a>(
             } else {
                 year.common_net_income.or(year.net_income)
             };
-            mul(income?, cpi_factor(snapshot, cpi, &year.period_end)?)
+            mul(income?, cpi_table.factor(&year.period_end)?)
         })
         .collect();
     let real_earnings_avg = if earnings.len() >= p.earnings_min_years {
@@ -1936,11 +2055,24 @@ const CHEAPNESS_FACTORS: [(&str, MetricGetter); 5] = [
     ("net payout yield", |metrics| metrics.net_payout_yield),
 ];
 
+fn issuer_pb_enabled(item: &Work<'_>) -> bool {
+    determinism::pb_ranking_enabled_for_sic(
+        determinism::SicCode::parse(item.issuer.industry.as_deref()),
+        &item.group,
+    )
+}
+
 fn factors_present(metrics: &CheapnessMetrics) -> usize {
     CHEAPNESS_FACTORS
         .iter()
         .filter(|(_, get)| get(metrics).is_some())
         .count()
+}
+
+fn factors_present_for(item: &Work<'_>) -> usize {
+    factors_present(&item.result.metrics).saturating_add(usize::from(
+        issuer_pb_enabled(item) && item.result.metrics.book_to_price.is_some(),
+    ))
 }
 
 fn missing_cheapness_factors(metrics: &CheapnessMetrics) -> Vec<&'static str> {
@@ -1996,9 +2128,17 @@ fn definitive_accruals_failure(
 /// compare a company with the rest of the index.
 fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
     let p = &policy.filter4;
+    let min_investable = p.min_investable_market_cap;
     let roster = work
         .iter()
-        .filter(|item| item.representative && item.group == "standard")
+        .filter(|item| {
+            item.representative
+                && item.group == "standard"
+                && crate::sources::us_universe::is_investable_for_ranking(
+                    item.result.market_cap,
+                    min_investable,
+                )
+        })
         .count();
     // Issuer-level ranking: one listing per issuer, standard companies only.
     let eligible: Vec<usize> = work
@@ -2010,7 +2150,7 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
                 && item.blocking_data.is_empty()
                 && crate::sources::us_universe::is_investable_for_ranking(
                     item.result.market_cap,
-                    p.min_investable_market_cap,
+                    min_investable,
                 )
         })
         .map(|(index, _)| index)
@@ -2019,14 +2159,13 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
         .iter()
         .copied()
         .filter(|index| {
-            work.get(*index).is_some_and(|item| {
-                factors_present(&item.result.metrics) == CHEAPNESS_FACTORS.len()
-            })
+            work.get(*index)
+                .is_some_and(|item| factors_present_for(item) >= p.min_metrics)
         })
         .collect();
-    let mut scores: BTreeMap<usize, Option<Decimal>> = cohort
+    let mut scores: BTreeMap<usize, Option<(Decimal, Decimal, usize)>> = cohort
         .iter()
-        .map(|index| (*index, Some(Decimal::ZERO)))
+        .map(|index| (*index, Some((Decimal::ZERO, Decimal::ZERO, 0_usize))))
         .collect();
     for (factor, (_, getter)) in CHEAPNESS_FACTORS.iter().enumerate() {
         let weight = if factor == 0 {
@@ -2041,21 +2180,54 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
             })
             .collect();
         for (index, percentile) in percentiles(&values) {
-            if let Some(score) = scores.get_mut(&index) {
-                *score = score.and_then(|total| add(total, mul(percentile, weight)?));
+            if let Some(entry) = scores.get_mut(&index) {
+                *entry = entry.and_then(|(total, weight_sum, count)| {
+                    Some((
+                        add(total, mul(percentile, weight)?)?,
+                        add(weight_sum, weight)?,
+                        count.saturating_add(1),
+                    ))
+                });
             }
         }
     }
-    let weights = add(p.fcf_weight, Decimal::from(4));
-    let mut composites: Vec<_> = scores
+    let pb_values: Vec<_> = cohort
+        .iter()
+        .filter_map(|index| {
+            work.get(*index)?
+                .result
+                .metrics
+                .book_to_price
+                .map(|value| (*index, value))
+        })
+        .collect();
+    for (index, percentile) in percentiles(&pb_values) {
+        if work.get(index).is_some_and(issuer_pb_enabled)
+            && let Some(entry) = scores.get_mut(&index)
+        {
+            *entry = entry.and_then(|(total, weight_sum, count)| {
+                Some((
+                    add(total, percentile)?,
+                    add(weight_sum, Decimal::ONE)?,
+                    count.saturating_add(1),
+                ))
+            });
+        }
+    }
+    let mut composites: Vec<((usize, usize), Decimal)> = scores
         .into_iter()
-        .filter_map(|(index, total)| div(total?, weights?).map(|value| (index, value)))
+        .filter_map(|(index, entry)| {
+            let (total, weight_sum, count) = entry?;
+            (weight_sum > Decimal::ZERO && count >= p.min_metrics)
+                .then(|| div(total, weight_sum).map(|value| ((index, count), value)))
+                .flatten()
+        })
         .collect();
     composites.sort_by_key(|(_, composite)| std::cmp::Reverse(*composite));
     let ranked = composites.len();
     let cutoff = ceil_count(ranked, p.precheck_fraction);
     let mut by_issuer: BTreeMap<String, (Ranking, CheapnessMetrics)> = BTreeMap::new();
-    for (index, composite) in &composites {
+    for ((index, count), composite) in &composites {
         if let Some(item) = work.get(*index) {
             by_issuer.insert(
                 item.issuer.id.clone(),
@@ -2065,7 +2237,7 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
                         position: Some(tied_position(&composites, *composite)),
                         ranked,
                         cutoff_position: cutoff,
-                        metrics_used: CHEAPNESS_FACTORS.len(),
+                        metrics_used: *count,
                     },
                     item.result.metrics.clone(),
                 ),
@@ -2079,7 +2251,13 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
         let mut values: Vec<(String, Decimal)> = work
             .iter()
             .filter(|item| {
-                item.representative && item.group == "standard" && item.annual_basis_current
+                item.representative
+                    && item.group == "standard"
+                    && item.annual_basis_current
+                    && crate::sources::us_universe::is_investable_for_ranking(
+                        item.result.market_cap,
+                        min_investable,
+                    )
             })
             .filter_map(|item| getter(item).map(|value| (item.issuer.id.clone(), value)))
             .collect();
@@ -2114,12 +2292,14 @@ fn rank_universe(work: &mut [Work<'_>], policy: &Policy) {
             && CHEAPNESS_FACTORS
                 .iter()
                 .all(|(_, get)| get(issuer_metrics) == get(&item.result.metrics))
+            && (!issuer_pb_enabled(item)
+                || issuer_metrics.book_to_price == item.result.metrics.book_to_price)
         {
             item.result.ranking = ranking.clone();
         } else if item.group == "standard" {
             item.result.ranking.ranked = ranked;
             item.result.ranking.cutoff_position = cutoff;
-            item.result.ranking.metrics_used = factors_present(&item.result.metrics);
+            item.result.ranking.metrics_used = factors_present_for(item);
         }
         item.result.gates.cash_profitability = match profitability.get(&item.issuer.id) {
             Some((_, count)) if *count < min_universe => {

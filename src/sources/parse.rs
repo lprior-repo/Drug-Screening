@@ -126,7 +126,7 @@ pub(super) fn number(
     let text = match value {
         Value::Null => return missing_number(key, context, "missing_field", "null", gaps),
         Value::Number(number) => number.to_string(),
-        Value::String(text) if text == "." || text.trim().is_empty() => {
+        Value::String(text) if text.trim() == "." || text.trim().is_empty() => {
             return missing_number(
                 key,
                 context,
@@ -138,12 +138,19 @@ pub(super) fn number(
         Value::String(text) if text.len() <= 128 => text.clone(),
         _ => return missing_number(key, context, "invalid_field", "not a decimal", gaps),
     };
-    match Decimal::from_str_exact(&text) {
-        Ok(amount) => Ok(Observation::Value {
+    let trimmed = text.trim();
+    let parsed = Decimal::from_str_exact(trimmed).ok().or_else(|| {
+        trimmed
+            .contains(['e', 'E'])
+            .then(|| Decimal::from_scientific(trimmed).ok())
+            .flatten()
+    });
+    match parsed {
+        Some(amount) => Ok(Observation::Value {
             amount,
             provenance: provenance(context, key),
         }),
-        Err(_) => missing_number(
+        None => missing_number(
             key,
             context,
             "invalid_field",

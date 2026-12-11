@@ -65,25 +65,40 @@ fn compute_with_semantics(
 ) -> Result<RunResult> {
     let policy: Policy = toml::from_str(&frozen.policy)?;
     policy.validate()?;
+    let policy_hash = model::sha256(frozen.policy.as_bytes());
     let registry = QuestionRegistry::from_frozen_toml(&frozen.registry)?;
+    let registry_hash = registry.canonical_hash()?;
+    let cycle_complete = registry
+        .questions
+        .iter()
+        .filter(|q| q.run_level && q.answer_required)
+        .all(|q| frozen.cycle_answers.contains_key(&q.id));
+    let index = SnapshotIndex::new(snap);
     let metrics = if legacy_numeric {
         numeric::screen_legacy(snap, &policy)?
     } else if current_evidence {
-        numeric::screen_with_policy_hash(snap, &policy, &model::sha256(frozen.policy.as_bytes()))?
+        numeric::screen_with_policy_hash(snap, &policy, &policy_hash)?
     } else {
         numeric::screen_0_2_2(snap, &policy)?
     };
     let mut cards = BTreeMap::new();
     let mut audits = BTreeMap::new();
+    let mut stamps: BTreeMap<&str, String> = BTreeMap::new();
     let accepted = load_answers(archive, &frozen.answers)?;
     let owner_data = owners(archive, &frozen.owners)?;
     for item in &metrics {
-        let iss = issuer(snap, &item.ticker)?;
-        let stamp = filing(snap, iss)?;
+        let iss = index.issuer(&item.ticker)?;
+        if !stamps.contains_key(iss.id.as_str()) {
+            stamps.insert(iss.id.as_str(), index.filing(snap, iss)?);
+        }
+        let Some(stamp) = stamps.get(iss.id.as_str()).map(String::as_str) else {
+            return Err(Error::Integrity("filing stamp unavailable".into()));
+        };
         let context = CardContext {
-            stamp: &stamp,
+            stamp,
             snapshot_id: &frozen.snapshot,
-            policy_hash: model::sha256(frozen.policy.as_bytes()),
+            policy_hash: &policy_hash,
+            registry_hash: &registry_hash,
             current_evidence,
             populate_owner_filters: current_evidence && frozen.engine == screener::ENGINE_VERSION,
             filing_history_complete: iss.filing_history_complete,
@@ -97,13 +112,9 @@ fn compute_with_semantics(
             proxy: if legacy {
                 None
             } else {
-                cards::captured_proxy(snap, iss)
+                cards::captured_proxy_with_index(&index, iss)
             },
-            cycle_complete: registry
-                .questions
-                .iter()
-                .filter(|q| q.run_level && q.answer_required)
-                .all(|q| frozen.cycle_answers.contains_key(&q.id)),
+            cycle_complete,
         };
         let mut context = context;
         let regular = aggregate(accepted.get(&(iss.id.clone(), false)), &mut context, false)?;
@@ -173,10 +184,10 @@ fn compute_with_semantics(
             continue;
         }
         if !by_issuer.contains_key(&c.issuer_id) {
-            let iss = issuer(snap, &c.ticker)?;
+            let iss = index.issuer(&c.ticker)?;
             by_issuer.insert(
                 c.issuer_id.clone(),
-                reconcile(store, snap, iss, &policy, current_evidence)?,
+                reconcile(store, snap, &index, iss, &policy, current_evidence)?,
             );
         }
         if let Some(check) = by_issuer.get(&c.issuer_id) {
@@ -224,7 +235,7 @@ fn compute_with_semantics(
             frozen.cycle_note.clone(),
         )?
     };
-    run.policy_hash = model::sha256(frozen.policy.as_bytes());
+    run.policy_hash = policy_hash;
     if let Some(f4) = &frozen.filter4 {
         let prior = f4
             .prior
@@ -265,11 +276,12 @@ fn compute_with_semantics(
 fn reconcile(
     store: &Store,
     snap: &Snapshot,
+    index: &SnapshotIndex<'_>,
     issuer: &Issuer,
     policy: &Policy,
     current_evidence: bool,
 ) -> Result<Reconciliation> {
-    let payload = attachment(snap, &Dataset::SecCompanyFacts, &issuer.id);
+    let payload = index.attachment(&Dataset::SecCompanyFacts, &issuer.id);
     let Some(payload) = payload else {
         return Ok(Reconciliation {
             passed: false,
@@ -359,7 +371,8 @@ fn load_answers(archive: &Archive, refs: &[ArtifactRef]) -> Result<ByIssuer> {
 struct CardContext<'a> {
     stamp: &'a str,
     snapshot_id: &'a str,
-    policy_hash: String,
+    policy_hash: &'a str,
+    registry_hash: &'a str,
     current_evidence: bool,
     populate_owner_filters: bool,
     filing_history_complete: Option<bool>,
@@ -387,7 +400,7 @@ fn aggregate(
     let mut verified_rows = Vec::new();
     for row in group.into_iter().flatten() {
         let p = &row.registered.pack;
-        if row.registered.stamp != ctx.stamp || p.registry_hash != ctx.registry.canonical_hash()? {
+        if row.registered.stamp != ctx.stamp || p.registry_hash != ctx.registry_hash {
             continue;
         }
         if !can_reuse_pack(
@@ -407,7 +420,7 @@ fn aggregate(
                 p.computed_facts
                     .get("screening_policy_hash")
                     .map(String::as_str),
-                &ctx.policy_hash,
+                ctx.policy_hash,
                 p.computed_facts.get("security_ticker").map(String::as_str),
                 &ctx.metrics.ticker,
                 ctx.current_evidence,

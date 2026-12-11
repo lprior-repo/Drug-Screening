@@ -29,6 +29,10 @@ pub(super) fn trend_ranks(
             .and_then(|_| verified_return(item.security, snapshot));
         item.result.trend.twelve_month_return = value;
         if item.representative
+            && crate::sources::us_universe::is_investable_for_ranking(
+                item.result.market_cap,
+                policy.filter4.min_investable_market_cap,
+            )
             && let Some(value) = value
         {
             representative_returns.push(value);

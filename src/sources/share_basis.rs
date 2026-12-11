@@ -12,6 +12,7 @@ use crate::model::{
 };
 
 use super::parse::{self, add_gap};
+use super::us_universe::canonical_ticker;
 
 const MAX_REASON_BYTES: usize = 512;
 const MAX_GROUP_BYTES: usize = 64;
@@ -85,18 +86,20 @@ pub(super) fn apply(
         .iter()
         .map(|issuer| (issuer.id.as_str(), issuer))
         .collect();
+    let securities_by_ticker: BTreeMap<String, &Security> = snapshot
+        .securities
+        .iter()
+        .map(|security| (canonical_ticker(&security.ticker), security))
+        .collect();
     let mut by_ticker = BTreeMap::new();
     for entry in entries {
-        let security = snapshot
-            .securities
-            .iter()
-            .find(|security| security.ticker == entry.ticker)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "share-basis ticker {} is absent from the captured universe",
-                    entry.ticker
-                ))
-            })?;
+        let canon = canonical_ticker(&entry.ticker);
+        let security = securities_by_ticker.get(&canon).copied().ok_or_else(|| {
+            Error::Invalid(format!(
+                "share-basis ticker {} is absent from the captured universe",
+                entry.ticker
+            ))
+        })?;
         let price_date = security.price_date.as_deref().ok_or_else(|| {
             Error::Invalid(format!(
                 "{} has no price date for supplied share basis",
@@ -171,11 +174,11 @@ pub(super) fn apply(
             economic_equivalence_group: entry.economic_equivalence_group.clone(),
             source_hash: reference.hash.clone(),
         };
-        by_ticker.insert(entry.ticker.as_str(), metadata);
+        by_ticker.insert(canon, metadata);
     }
 
     for security in &mut snapshot.securities {
-        if let Some(metadata) = by_ticker.remove(security.ticker.as_str()) {
+        if let Some(metadata) = by_ticker.remove(&canonical_ticker(&security.ticker)) {
             security.share_basis_override = Some(metadata);
             if let Some(value) = security.share_basis_override.as_ref() {
                 let shares_basis = match &value.share_count_basis {
@@ -193,25 +196,23 @@ pub(super) fn apply(
         }
     }
 
+    let mut classes_by_issuer: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
+    for security in &snapshot.securities {
+        let entry = classes_by_issuer
+            .entry(security.issuer_id.as_str())
+            .or_insert((0_usize, true));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 &= security.share_basis_override.is_some();
+    }
+    let mut fully_specified_issuers: BTreeSet<&str> = BTreeSet::new();
     for issuer in &snapshot.issuers {
-        let classes: Vec<&Security> = snapshot
-            .securities
-            .iter()
-            .filter(|security| security.issuer_id == issuer.id)
-            .collect();
-        let fully_specified = !classes.is_empty()
-            && classes
-                .iter()
-                .all(|security| security.share_basis_override.is_some());
-        if fully_specified {
-            snapshot.gaps.retain(|gap| {
-                !(gap.subject.as_deref() == Some(issuer.id.as_str())
-                    && matches!(
-                        gap.code.as_str(),
-                        "share_basis_unverified" | "share_class_allocation_unverified"
-                    ))
-            });
-        } else if classes.len() > 1 {
+        let (class_count, all_overridden) = classes_by_issuer
+            .get(issuer.id.as_str())
+            .copied()
+            .unwrap_or((0, false));
+        if class_count > 0 && all_overridden {
+            fully_specified_issuers.insert(issuer.id.as_str());
+        } else if class_count > 1 {
             add_gap(
                 &mut snapshot.gaps,
                 Some(&issuer.id),
@@ -220,6 +221,18 @@ pub(super) fn apply(
                 "owner-supplied share-basis metadata does not cover every listed class",
             )?;
         }
+    }
+    if !fully_specified_issuers.is_empty() {
+        snapshot.gaps.retain(|gap| {
+            !(gap
+                .subject
+                .as_deref()
+                .is_some_and(|subject| fully_specified_issuers.contains(subject))
+                && matches!(
+                    gap.code.as_str(),
+                    "share_basis_unverified" | "share_class_allocation_unverified"
+                ))
+        });
     }
     snapshot.payloads.push(reference.clone());
     snapshot.payloads.sort_unstable_by(|left, right| {

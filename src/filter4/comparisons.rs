@@ -39,9 +39,10 @@ pub(super) fn anchors(
     } else {
         p.pe_max
     };
-    a.normalized_pe = earnings_yield
-        .filter(|y| *y > Decimal::ZERO)
-        .and_then(|yield_now| div(Decimal::ONE, yield_now));
+    a.normalized_pe = r
+        .market_cap
+        .zip(item.real_net_income_avg.filter(|avg| *avg > Decimal::ZERO))
+        .and_then(|(cap, avg)| div(cap, avg));
     a.pe_limit_applied = Some(pe_limit);
     a.pe_passes = earnings_yield.map(|yield_now| {
         a.normalized_pe.is_some_and(|pe| pe <= pe_limit) && yield_now > Decimal::ZERO
@@ -65,10 +66,9 @@ pub(super) fn anchors(
     );
     if let Some(latest) = item.years.last() {
         let pb = r
-            .metrics
-            .book_to_price
-            .filter(|y| *y > Decimal::ZERO)
-            .and_then(|yield_now| div(Decimal::ONE, yield_now));
+            .market_cap
+            .zip(latest.equity.filter(|equity| *equity > Decimal::ZERO))
+            .and_then(|(cap, equity)| div(cap, equity));
         let tangible = latest.tangible_equity().filter(|x| *x > Decimal::ZERO);
         a.price_to_tangible_book = r
             .market_cap
@@ -164,12 +164,24 @@ fn own_ev_range(item: &Work<'_>, as_of: &str) -> Vec<Decimal> {
     item.years
         .iter()
         .filter_map(|year| {
-            let month = year.period_end.get(..7)?;
             let day = parse_date(&year.period_end)?;
-            if month >= as_of.get(..7)?
-                || day.next_day()?.month() == day.month()
-                || year.share_basis_date != year.period_end
+            if year.share_basis_date != year.period_end {
+                return None;
+            }
+            // Allow standard calendar month-ends and 52/53-week fiscal calendars
+            // whose period end falls within 5 days of a month-end.
+            let month = if day
+                .checked_add(time::Duration::days(6))
+                .is_some_and(|later| later.month() != day.month())
             {
+                year.period_end.get(..7)?.to_owned()
+            } else if day.day() <= 5 {
+                let prior = day.checked_sub(time::Duration::days(i64::from(day.day())))?;
+                format!("{:04}-{:02}", prior.year(), u8::from(prior.month()))
+            } else {
+                return None;
+            };
+            if month.as_str() >= as_of.get(..7)? {
                 return None;
             }
             let close = history

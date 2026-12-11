@@ -1,11 +1,13 @@
 //! Filter 4 stage ordering: the Step 0 decision controls access to valuation.
 
+use std::collections::HashSet;
+
 use rust_decimal::Decimal;
 
 use crate::{model::Snapshot, policy::Policy};
 
 use super::{
-    Approval, F4Status, Gate, MarketContext, ReviewItem, SecurityResult, Verified,
+    Approval, CpiTable, F4Status, Gate, MarketContext, ReviewItem, SecurityResult, Verified,
     VerifiedSecurity, Work, cash_conversion_gate, dilution_gate, fmt, mul,
 };
 use super::{comparisons, trap_evidence, valuation};
@@ -16,6 +18,7 @@ pub(super) fn finish(
     policy: &Policy,
     market: &MarketContext,
     evidence: &VerifiedSecurity,
+    cpi_table: &CpiTable,
     reviews: &mut Vec<ReviewItem>,
 ) {
     if item.result.price.is_none()
@@ -31,7 +34,7 @@ pub(super) fn finish(
                 item.result.fcf_gate = lead;
                 return;
             }
-            record_cash_conversion(item, policy, reviews);
+            measure_cash_conversion(item, policy);
             if let Gate::Fail(reason) = &item.result.gates.cash_conversion {
                 item.result.status = F4Status::ScreenedOut;
                 item.result.reasons.push(format!(
@@ -78,7 +81,7 @@ pub(super) fn finish(
                 );
                 return;
             }
-            valuation::standard_value(item, snapshot, policy, evidence, &review.value);
+            valuation::standard_value(item, snapshot, policy, evidence, &review.value, cpi_table);
             record_maintenance_capex_assessment(item, policy, reviews);
         } else {
             hold(
@@ -111,7 +114,7 @@ pub(super) fn finish(
         current_price: Some(price),
         intrinsic_value_per_share: Some(intrinsic),
         normalized_cycle_distributable_cash: r.valuation.normalized_cycle_distributable_cash,
-        market_cap: r.market_cap,
+        market_cap: r.enterprise_value.filter(|ev| *ev > Decimal::ZERO),
         fcf_yield_hurdle: market.fcf_yield_hurdle,
     };
     r.valuation.stress_test_25pct =
@@ -252,11 +255,21 @@ fn watch_research(
     }
 }
 
-fn record_cash_conversion(item: &mut Work<'_>, policy: &Policy, reviews: &mut Vec<ReviewItem>) {
+fn measure_cash_conversion(item: &mut Work<'_>, policy: &Policy) {
     let (conversion, ratio) = cash_conversion_gate(item, policy);
     let r = &mut item.result;
     r.gates.cash_conversion = conversion;
     r.valuation.fcf_to_net_income = ratio;
+}
+
+fn maybe_record_fcf_gap_review(r: &SecurityResult, policy: &Policy, reviews: &mut Vec<ReviewItem>) {
+    if matches!(
+        r.status,
+        F4Status::ScreenedOut | F4Status::ValueTrap | F4Status::DataIncomplete
+    ) {
+        return;
+    }
+    let ratio = r.valuation.fcf_to_net_income;
     if ratio.is_some_and(|ratio| ratio < policy.filter4.fcf_to_net_income_min)
         || matches!(r.gates.cash_conversion, Gate::Review(_) | Gate::Fail(_))
     {
@@ -282,7 +295,7 @@ fn precheck(
     evidence: &VerifiedSecurity,
     reviews: &mut Vec<ReviewItem>,
 ) -> bool {
-    record_cash_conversion(item, policy, reviews);
+    measure_cash_conversion(item, policy);
     item.result.gates.dilution = dilution_gate(item, policy);
     trap_evidence::resolve(item, policy, evidence);
     let r = &mut item.result;
@@ -356,7 +369,9 @@ fn precheck(
             .push("The complete value composite is outside the cheapest third".into());
         return false;
     }
-    apply_value_trap_gates(r, reviews, &gates)
+    let passed = apply_value_trap_gates(r, reviews, &gates);
+    maybe_record_fcf_gap_review(r, policy, reviews);
+    passed
 }
 
 fn apply_value_trap_gates(
@@ -598,7 +613,25 @@ pub(super) fn enrich_mispricing_pretags(
         .filter(|(_, review)| review.code == "explain_mispricing")
         .map(|(index, review)| (review.ticker.clone(), index))
         .collect();
+    let etf_only: HashSet<&str> = snapshot
+        .universe
+        .etf_only
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let feed_only: HashSet<&str> = snapshot
+        .universe
+        .feed_only
+        .iter()
+        .map(String::as_str)
+        .collect();
     for item in work.iter_mut() {
+        if matches!(
+            item.result.status,
+            F4Status::ScreenedOut | F4Status::ValueTrap | F4Status::DataIncomplete
+        ) {
+            continue;
+        }
         let margin_samples: Vec<super::determinism::EbitMarginSample> = item
             .years
             .iter()
@@ -614,8 +647,8 @@ pub(super) fn enrich_mispricing_pretags(
                 .is_some_and(|v| !v.is_zero())
                 || latest.discontinued_net_income.is_some_and(|v| !v.is_zero())
         });
-        let recent_index_drop = snapshot.universe.etf_only.contains(&item.result.ticker)
-            || snapshot.universe.feed_only.contains(&item.result.ticker);
+        let recent_index_drop = etf_only.contains(item.result.ticker.as_str())
+            || feed_only.contains(item.result.ticker.as_str());
         let input = super::determinism::MispricingPretagInput {
             margin_samples_chronological: &margin_samples,
             filings: &item.issuer.filings,

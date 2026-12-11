@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::model::{DatedObservation, Gap, MacroSeries, RawPayload};
+use crate::model::{DatedObservation, Gap, MacroSeries, RawPayload, validate_date};
 
 use super::parse::{self, NumericContext, add_gap};
 
@@ -22,6 +22,7 @@ pub(super) fn series(
     as_of: &str,
     gaps: &mut Vec<Gap>,
 ) -> Result<MacroSeries> {
+    validate_date(as_of)?;
     let value = parse::json(payload)?;
     let observations = value
         .get("observations")

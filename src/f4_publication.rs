@@ -18,12 +18,14 @@ pub(super) const REPORT_FILE: &str = "report.md";
 pub(super) const ANSWERS_FILE: &str = "review-answers.json";
 pub(super) const PREVIOUS_FILE: &str = "previous-f4.json";
 
-const KNOWN_FILES: [&str; 5] = [
+const KNOWN_FILES: [&str; 7] = [
     F4_FILE,
     REVIEW_FILE,
     REPORT_FILE,
     ANSWERS_FILE,
     PREVIOUS_FILE,
+    "stage1.json",
+    "stage2-filing-plan.json",
 ];
 
 pub(super) struct Publication {
@@ -69,10 +71,44 @@ impl Publication {
             history,
             _lease: lease,
         };
+        publication.recover_orphaned_selectors()?;
         publication.recover_interrupted_migration()?;
         publication.check_destination()?;
         publication.sweep_orphaned_generations()?;
         Ok(publication)
+    }
+
+    fn recover_orphaned_selectors(&self) -> Result<()> {
+        let mut modified = false;
+        for entry in fs::read_dir(&self.history)? {
+            let entry = entry?;
+            let is_selector = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".selector-"));
+            if !is_selector {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                let legacy_absent = matches!(
+                    fs::symlink_metadata(&self.legacy),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound
+                );
+                if legacy_absent {
+                    fs::rename(&path, &self.legacy)?;
+                    modified = true;
+                }
+            } else if file_type.is_symlink() || file_type.is_file() {
+                drop(fs::remove_file(&path));
+                modified = true;
+            }
+        }
+        if modified {
+            File::open(&self.history)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn recover_interrupted_migration(&self) -> Result<()> {
@@ -90,6 +126,7 @@ impl Publication {
             }
             fs::rename(&self.legacy, &self.destination)?;
             File::open(&self.parent)?.sync_all()?;
+            File::open(&self.history)?.sync_all()?;
         }
         Ok(())
     }
@@ -218,6 +255,7 @@ impl Publication {
             drop(fs::remove_file(&staging_alias));
         }
         let parent = File::open(&self.parent)?;
+        let history = File::open(&self.history)?;
         let old_alias = match fs::read_link(&self.destination) {
             Ok(old_target) => Some(old_target),
             Err(error)
@@ -285,7 +323,7 @@ impl Publication {
             drop(fs::remove_file(&staging_alias));
             return Err(error.into());
         }
-        if let Err(error) = parent.sync_all() {
+        if let Err(error) = parent.sync_all().and_then(|()| history.sync_all()) {
             let restore = if let Some(old_target) = old_alias {
                 directory_link(&old_target, &staging_alias)
                     .and_then(|()| fs::rename(&staging_alias, &self.destination))
@@ -310,7 +348,10 @@ impl Publication {
             } else {
                 fs::remove_file(&self.destination)
             };
-            restore.and_then(|()| parent.sync_all()).map_err(|rollback| {
+            restore
+                .and_then(|()| parent.sync_all())
+                .and_then(|()| history.sync_all())
+                .map_err(|rollback| {
                 Error::Integrity(format!(
                     "could not confirm report publication ({error}) or restore its previous selection ({rollback})"
                 ))

@@ -237,7 +237,7 @@ fn current_decision_keeps_all_simultaneous_blockers() -> TestResult {
         .iter()
         .find(|company| company.ticker == "FULL")
         .ok_or("FULL absent")?;
-    assert_eq!(full.status, Status::DataIncomplete);
+    assert_eq!(full.status, Status::Rejected);
     for expected in [
         "synthetic reconciliation mismatch",
         "verified hard-stop failure: filters 3",
@@ -255,12 +255,12 @@ fn current_decision_keeps_all_simultaneous_blockers() -> TestResult {
         .iter()
         .find(|company| company.ticker == "FULL")
         .ok_or("archived FULL absent")?;
-    assert_eq!(archived_full.status, Status::DataIncomplete);
+    assert_eq!(archived_full.status, Status::Rejected);
     assert!(
         !archived_full
             .reasons
             .iter()
-            .any(|reason| reason.contains("verified hard-stop failure"))
+            .any(|reason| reason.contains("run-level framework answers incomplete"))
     );
     let prior = fixture(false, true, Engine::Previous, false, false)?;
     let prior_full = prior
@@ -268,12 +268,12 @@ fn current_decision_keeps_all_simultaneous_blockers() -> TestResult {
         .iter()
         .find(|company| company.ticker == "FULL")
         .ok_or("prior FULL absent")?;
-    assert_eq!(prior_full.status, Status::DataIncomplete);
+    assert_eq!(prior_full.status, Status::Rejected);
     assert!(
         !prior_full
             .reasons
             .iter()
-            .any(|reason| reason.contains("verified hard-stop failure"))
+            .any(|reason| reason.contains("run-level framework answers incomplete"))
     );
     Ok(())
 }
@@ -330,7 +330,12 @@ fn require_revised_filter4_recomputes_coverage_and_near_misses_after_demotion() 
         .copied()
         .unwrap_or(0);
     assert_eq!(before_ready, 1);
+    assert_eq!(run.members_at_or_below_trigger, 1);
     let before_queue = run.coverage.queue;
+    run.near_misses.push(screener::decision::NearMiss {
+        ticker: "STALE".into(),
+        reasons: vec!["stale entry before recompute".into()],
+    });
 
     let f4 = screener::filter4::evaluate(
         &snapshot,
@@ -353,6 +358,15 @@ fn require_revised_filter4_recomputes_coverage_and_near_misses_after_demotion() 
             .unwrap_or(0),
         0
     );
-    assert_eq!(run.coverage.queue, before_queue + 1);
+    assert_eq!(run.members_at_or_below_trigger, 0);
+    assert_eq!(run.coverage.queue, before_queue.saturating_add(1));
+    assert!(!run.near_misses.iter().any(|item| item.ticker == "STALE"));
+    assert!(!run.near_misses.iter().any(|item| {
+        item.ticker == "FULL"
+            && item
+                .reasons
+                .iter()
+                .any(|reason| reason == "watchlist inside research band")
+    }));
     Ok(())
 }

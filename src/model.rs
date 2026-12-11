@@ -10,11 +10,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_SECURITIES: usize = 15_000;
 pub const MAX_ISSUERS: usize = 15_000;
 pub const MAX_YEARS: usize = 40;
-pub const MAX_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PAYLOADS: usize = 120_000;
-pub const MAX_GAPS: usize = 500_000;
+pub const MAX_GAPS: usize = 2_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -286,7 +286,7 @@ impl RawPayload {
     ) -> Result<Self> {
         let size = u64::try_from(bytes.len()).map_err(|_| Error::Limit("payload length".into()))?;
         if size > MAX_PAYLOAD_BYTES {
-            return Err(Error::Limit("payload exceeds 32 MiB".into()));
+            return Err(Error::Limit("payload exceeds 64 MiB".into()));
         }
         let reference = PayloadRef {
             hash: sha256(&bytes),
@@ -371,7 +371,13 @@ impl Issuer {
     /// An empty history carries no conflicting currency evidence; it also
     /// supplies no valuation against which a quote can be compared.
     pub fn has_supported_usd_annual_currency(&self) -> bool {
-        self.annuals.iter().all(|annual| annual.currency == "USD")
+        if self.annuals.is_empty() && !self.sec_annuals.is_empty() {
+            self.sec_annuals
+                .iter()
+                .all(|annual| annual.currency == "USD")
+        } else {
+            self.annuals.iter().all(|annual| annual.currency == "USD")
+        }
     }
 
     /// Parses the 4-digit SEC SIC code from `industry` when formatted as `"SIC dddd ..."`.
@@ -385,25 +391,25 @@ impl Issuer {
         }
     }
 
-    /// Deterministically infers SEC filer regime from indexed annual filings.
+    /// Deterministically infers SEC filer regime from the latest indexed annual filing.
     pub fn filer_type(&self) -> SecFilerType {
-        let mut saw_20f = false;
-        let mut saw_40f = false;
-        for filing in &self.filings {
-            match filing.form.as_str() {
-                "10-K" | "10-K/A" => return SecFilerType::Domestic10K,
-                "20-F" | "20-F/A" => saw_20f = true,
-                "40-F" | "40-F/A" => saw_40f = true,
-                _ => {}
-            }
-        }
-        if saw_20f {
-            SecFilerType::Foreign20F
-        } else if saw_40f {
-            SecFilerType::Canadian40F
-        } else {
-            SecFilerType::Unknown
-        }
+        self.filings
+            .iter()
+            .filter_map(|filing| {
+                let filer_type = match filing.form.as_str() {
+                    "10-K" | "10-K/A" => SecFilerType::Domestic10K,
+                    "20-F" | "20-F/A" => SecFilerType::Foreign20F,
+                    "40-F" | "40-F/A" => SecFilerType::Canadian40F,
+                    _ => return None,
+                };
+                Some((
+                    filing.filing_date.as_str(),
+                    filing.accession.as_str(),
+                    filer_type,
+                ))
+            })
+            .max_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)))
+            .map_or(SecFilerType::Unknown, |(_, _, filer_type)| filer_type)
     }
 
     pub fn price_comparison_gap(&self, security: &Security) -> Option<&'static str> {
@@ -676,9 +682,17 @@ pub fn canonical_bytes(snapshot: &Snapshot) -> Result<Vec<u8>> {
 }
 
 pub fn validate_date(value: &str) -> Result<()> {
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-        .map_err(|error| Error::Invalid(error.to_string()))?;
-    time::Date::parse(value, &format)
+    static FORMAT: std::sync::OnceLock<
+        std::result::Result<Vec<time::format_description::BorrowedFormatItem<'static>>, String>,
+    > = std::sync::OnceLock::new();
+    let format = FORMAT
+        .get_or_init(|| {
+            time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| Error::Invalid(error.clone()))?;
+    time::Date::parse(value, format)
         .map_err(|_| Error::Invalid(format!("invalid date: {value}")))?;
     Ok(())
 }

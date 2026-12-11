@@ -8,6 +8,7 @@ use super::collect::Collector;
 use super::fmp::{self, Holdings, Member};
 use super::parse::add_gap;
 use super::transport::{Provider, Request, Service};
+use super::us_universe::canonical_ticker;
 
 pub(super) struct Membership {
     pub universe: Universe,
@@ -38,13 +39,16 @@ pub(super) fn collect(
     };
     let holdings = collect_holdings(options, provider, collector)?;
     let feed_set: BTreeSet<String> = feed.as_ref().map_or_else(BTreeSet::new, |members| {
-        members.iter().map(|member| member.ticker.clone()).collect()
+        members
+            .iter()
+            .map(|member| canonical_ticker(&member.ticker))
+            .collect()
     });
     let etf_set: BTreeSet<String> = holdings.as_ref().map_or_else(BTreeSet::new, |holdings| {
         holdings
             .members
             .iter()
-            .map(|member| member.ticker.clone())
+            .map(|member| canonical_ticker(&member.ticker))
             .collect()
     });
     let etf_only: Vec<String> = etf_set.difference(&feed_set).cloned().collect();
@@ -358,7 +362,8 @@ fn merge_members(feed: Option<Vec<Member>>, holdings: Option<Holdings>) -> Resul
     let mut members = BTreeMap::new();
     if let Some(feed) = feed {
         for member in feed {
-            if members.insert(member.ticker.clone(), member).is_some() {
+            let key = canonical_ticker(&member.ticker);
+            if members.insert(key, member).is_some() {
                 return Err(Error::Integrity(
                     "duplicate feed member after validation".into(),
                 ));
@@ -367,11 +372,12 @@ fn merge_members(feed: Option<Vec<Member>>, holdings: Option<Holdings>) -> Resul
     }
     if let Some(holdings) = holdings {
         for member in holdings.members {
-            if !members.contains_key(&member.ticker) {
+            let key = canonical_ticker(&member.ticker);
+            if !members.contains_key(&key) {
                 if members.len() >= MAX_SECURITIES {
                     return Err(Error::Limit("combined universe member count".into()));
                 }
-                if members.insert(member.ticker.clone(), member).is_some() {
+                if members.insert(key, member).is_some() {
                     return Err(Error::Integrity(
                         "duplicate ETF member after validation".into(),
                     ));

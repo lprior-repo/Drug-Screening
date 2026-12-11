@@ -13,6 +13,7 @@ use crate::{
     policy::Policy,
 };
 
+#[cfg(test)]
 pub(super) fn calculate(
     issuer: &Issuer,
     latest: Option<&AnnualRecord>,
@@ -20,9 +21,10 @@ pub(super) fn calculate(
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(NumericValue, bool)> {
-    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, false)
+    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, None, false)
 }
 
+#[cfg(test)]
 pub(super) fn calculate_current(
     issuer: &Issuer,
     latest: Option<&AnnualRecord>,
@@ -30,7 +32,27 @@ pub(super) fn calculate_current(
     snapshot: &Snapshot,
     policy: &Policy,
 ) -> Result<(NumericValue, bool)> {
-    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, true)
+    calculate_with_real_ffo(issuer, latest, security, snapshot, policy, None, true)
+}
+
+pub(super) fn calculate_with_index(
+    issuer: &Issuer,
+    latest: Option<&AnnualRecord>,
+    security: &Security,
+    snapshot: &Snapshot,
+    policy: &Policy,
+    index: &super::ScreenIndex<'_>,
+    real_ffo: bool,
+) -> Result<(NumericValue, bool)> {
+    calculate_with_real_ffo(
+        issuer,
+        latest,
+        security,
+        snapshot,
+        policy,
+        Some(index),
+        real_ffo,
+    )
 }
 
 fn calculate_with_real_ffo(
@@ -39,6 +61,7 @@ fn calculate_with_real_ffo(
     security: &Security,
     snapshot: &Snapshot,
     policy: &Policy,
+    index: Option<&super::ScreenIndex<'_>>,
     real_ffo: bool,
 ) -> Result<(NumericValue, bool)> {
     let Some(group) = policy.sector_group(&issuer.id, issuer.industry.as_deref()) else {
@@ -54,12 +77,22 @@ fn calculate_with_real_ffo(
         ));
     }
 
-    let class_count = snapshot
-        .securities
-        .iter()
-        .filter(|item| item.issuer_id == issuer.id)
-        .count();
-    if class_count > 1 && !super::equivalent_class_basis(issuer, snapshot) {
+    let (class_count, class_basis_ok) = if let Some(index) = index {
+        (
+            index.securities_for(&issuer.id).len(),
+            index.equivalent_class_basis(&issuer.id),
+        )
+    } else {
+        (
+            snapshot
+                .securities
+                .iter()
+                .filter(|item| item.issuer_id == issuer.id)
+                .count(),
+            super::equivalent_class_basis(issuer, snapshot),
+        )
+    };
+    if class_count > 1 && !class_basis_ok {
         return Ok((
             NumericValue::Missing("multi-class economic claim basis is unverified".into()),
             true,
@@ -75,7 +108,7 @@ fn calculate_with_real_ffo(
     match group {
         "bank" => bank_value(issuer, latest, security, snapshot, policy),
         "insurer" => insurer_value(issuer, latest, security, snapshot, policy),
-        "equity_reit" => reit_value(issuer, latest, security, snapshot, policy, real_ffo),
+        "equity_reit" => reit_value(issuer, latest, security, snapshot, policy, index, real_ffo),
         "classification_required" => Ok((
             NumericValue::Missing("industry requires an explicit sector valuation group".into()),
             true,
@@ -219,6 +252,7 @@ fn reit_value(
     security: &Security,
     snapshot: &Snapshot,
     policy: &Policy,
+    index: Option<&super::ScreenIndex<'_>>,
     real_ffo: bool,
 ) -> Result<(NumericValue, bool)> {
     let normalized_ffo = mean_ffo(
@@ -227,6 +261,7 @@ fn reit_value(
         policy.data.target_annual_years,
         snapshot,
         policy,
+        index,
         real_ffo,
     )?;
     let Some(normalized_ffo) = normalized_ffo else {
@@ -277,6 +312,10 @@ fn mean_return(
     target_years: usize,
     tangible: bool,
 ) -> Result<Option<Decimal>> {
+    let window = target_years.min(issuer.annuals.len());
+    if window < minimum_years || !super::annual_window_comparable(issuer, window) {
+        return Ok(None);
+    }
     let mut returns = Vec::new();
     returns
         .try_reserve(target_years)
@@ -290,9 +329,12 @@ fn mean_return(
         } else {
             field(annual, "totalStockholdersEquity")
         };
-        let Some(denominator) = denominator.filter(|value| *value > Decimal::ZERO) else {
+        let Some(denominator) = denominator else {
             continue;
         };
+        if denominator <= Decimal::ZERO {
+            return Ok(None);
+        }
         returns.push(div(income, denominator, "historical sector return")?);
     }
     if returns.len() < minimum_years {
@@ -330,14 +372,22 @@ fn mean_ffo(
     target_years: usize,
     snapshot: &Snapshot,
     policy: &Policy,
+    index: Option<&super::ScreenIndex<'_>>,
     real_ffo: bool,
 ) -> Result<Option<Decimal>> {
+    let window = target_years.min(issuer.annuals.len());
+    if window < minimum_years || !super::annual_window_comparable(issuer, window) {
+        return Ok(None);
+    }
     let mut values = Vec::new();
     values
         .try_reserve(target_years)
         .map_err(|_| Error::Limit("REIT FFO allocation".into()))?;
     let current_cpi = if real_ffo {
-        super::latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
+        match index {
+            Some(index) => index.latest_cpi_mean(),
+            None => super::latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?,
+        }
     } else {
         None
     };
@@ -371,8 +421,11 @@ fn mean_ffo(
             let Some((year, month)) = super::year_month(&annual.period_end) else {
                 return Ok(None);
             };
-            let Some(period_cpi) = super::cpi_mean(snapshot, &policy.data.cpi_series, year, month)?
-            else {
+            let period_cpi = match index {
+                Some(index) => index.cpi_mean(year, month),
+                None => super::cpi_mean(snapshot, &policy.data.cpi_series, year, month)?,
+            };
+            let Some(period_cpi) = period_cpi else {
                 return Ok(None);
             };
             mul(

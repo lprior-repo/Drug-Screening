@@ -697,6 +697,14 @@ fn fetch_and_clone(
     })
 }
 
+fn wire_symbol(service: Service, symbol: &str) -> String {
+    match service {
+        Service::TwelveData => symbol.replace(['-', '/'], "."),
+        Service::Fmp | Service::Eodhd => symbol.replace(['.', '/'], "-"),
+        _ => symbol.to_owned(),
+    }
+}
+
 fn request_for(
     service: Service,
     dataset: Dataset,
@@ -704,11 +712,12 @@ fn request_for(
     from_date: &str,
     as_of: &str,
 ) -> Result<Request> {
+    let wire = wire_symbol(service, symbol);
     let (endpoint, query) = match (service, &dataset) {
         (Service::Fmp, Dataset::Prices) => (
             "historical-price-eod/non-split-adjusted".to_owned(),
             vec![
-                ("symbol", symbol.to_owned()),
+                ("symbol", wire),
                 ("from", from_date.to_owned()),
                 ("to", as_of.to_owned()),
             ],
@@ -716,7 +725,7 @@ fn request_for(
         (Service::Fmp, Dataset::Splits) => (
             "splits".to_owned(),
             vec![
-                ("symbol", symbol.to_owned()),
+                ("symbol", wire),
                 ("from", from_date.to_owned()),
                 ("to", as_of.to_owned()),
             ],
@@ -724,7 +733,7 @@ fn request_for(
         (Service::TwelveData, Dataset::Prices) => (
             "time_series".to_owned(),
             vec![
-                ("symbol", symbol.to_owned()),
+                ("symbol", wire),
                 ("interval", "1day".into()),
                 ("start_date", as_of.to_owned()),
                 // Twelve Data treats the upper daily-series bound as
@@ -737,7 +746,7 @@ fn request_for(
         (Service::TwelveData, Dataset::Splits) => (
             "splits".to_owned(),
             vec![
-                ("symbol", symbol.to_owned()),
+                ("symbol", wire),
                 ("start_date", from_date.to_owned()),
                 // Like daily prices, the splits endpoint uses an exclusive
                 // upper bound. The parser filters every event after as_of.
@@ -745,7 +754,7 @@ fn request_for(
             ],
         ),
         (Service::Eodhd, Dataset::Prices) => (
-            format!("eod/{symbol}.US"),
+            format!("eod/{wire}.US"),
             vec![
                 ("from", as_of.to_owned()),
                 ("to", as_of.to_owned()),
@@ -754,7 +763,7 @@ fn request_for(
             ],
         ),
         (Service::Eodhd, Dataset::Splits) => (
-            format!("splits/{symbol}.US"),
+            format!("splits/{wire}.US"),
             vec![
                 ("from", from_date.to_owned()),
                 ("to", as_of.to_owned()),

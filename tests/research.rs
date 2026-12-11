@@ -904,11 +904,15 @@ fn owner_replacement_cannot_bypass_the_60_word_answer_limit() {
     pack.owner_inputs
         .insert(owner_q.id.clone(), long_owner_text);
     pack.hash.clear();
-    if let Ok(bytes) = serde_json::to_vec(&pack) {
-        pack.hash = format!("{:x}", Sha256::digest(bytes));
-    } else {
+    let serialized = serde_json::to_vec(&pack);
+    assert!(
+        serialized.is_ok(),
+        "pack serialization must succeed: {serialized:?}"
+    );
+    let Ok(bytes) = serialized else {
         return;
-    }
+    };
+    pack.hash = format!("{:x}", Sha256::digest(bytes));
     let answers = pack
         .questions
         .iter()

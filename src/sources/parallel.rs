@@ -1,7 +1,9 @@
 //! A bounded group of scoped workers. The coordinator stages each completed
-//! job as soon as it arrives and drains the group before returning.
+//! job in deterministic index order as soon as contiguous work arrives and
+//! drains the group before returning.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,6 +17,18 @@ use crate::error::{Error, Result};
 use super::{collect::Collector, transport::Provider};
 
 type Completed<R> = (usize, Collector<'static>, Result<R>);
+
+struct PanicStopGuard<'a> {
+    stop: &'a AtomicBool,
+}
+
+impl Drop for PanicStopGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+}
 
 pub(super) fn collect<T: Send, R: Send>(
     provider: &mut Provider,
@@ -54,35 +68,65 @@ pub(super) fn collect<T: Send, R: Send>(
             })
             .collect::<Vec<_>>();
         if handles.iter().any(std::io::Result::is_err) {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         }
         drop(send);
-        let (mut completed, failure) = receive.into_iter().fold(
-            (Vec::new(), None),
-            |(mut completed, failure), (index, evidence, result)| match result {
+
+        let mut next_index: usize = 0;
+        let mut pending: BTreeMap<usize, (Collector<'static>, R)> = BTreeMap::new();
+        let mut failed_evidence: BTreeMap<usize, Collector<'static>> = BTreeMap::new();
+        let mut results: Vec<R> = Vec::new();
+        let mut failure: Option<Error> = None;
+
+        for (index, evidence, result) in receive {
+            match result {
                 Ok(value) => {
                     if failure.is_none() {
-                        completed.push((index, evidence, value));
+                        pending.insert(index, (evidence, value));
+                        while let Some((ready_evidence, ready_value)) = pending.remove(&next_index)
+                        {
+                            if let Err(err) = collector.merge(ready_evidence) {
+                                stop.store(true, Ordering::Release);
+                                failure = Some(err);
+                                break;
+                            }
+                            results.push(ready_value);
+                            next_index = next_index.saturating_add(1);
+                        }
+                    } else {
+                        failed_evidence.insert(index, evidence);
                     }
-                    (completed, failure)
                 }
                 Err(error) => {
-                    stop.store(true, Ordering::Relaxed);
-                    (completed, failure.or(Some(error)))
+                    stop.store(true, Ordering::Release);
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                    failed_evidence.insert(index, evidence);
                 }
-            },
-        );
+            }
+        }
+
         let failure = handles.into_iter().fold(failure, |failure, handle| {
             failure.or(join(handle).and_then(|result| result).err())
         });
         if let Some(error) = failure {
+            while let Some((ready_evidence, _)) = pending.remove(&next_index) {
+                if collector.merge(ready_evidence).is_err() {
+                    break;
+                }
+                next_index = next_index.saturating_add(1);
+            }
+            for (_, evidence) in failed_evidence {
+                if collector.merge(evidence).is_err() {
+                    break;
+                }
+            }
             return Err(error);
         }
-        completed.sort_unstable_by_key(|(index, _, _)| *index);
-        let mut results = Vec::with_capacity(completed.len());
-        for (_, evidence, value) in completed {
-            collector.merge(evidence)?;
-            results.push(value);
+        for (_, (ready_evidence, ready_value)) in pending {
+            collector.merge(ready_evidence)?;
+            results.push(ready_value);
         }
         Ok(results)
     })
@@ -96,15 +140,19 @@ fn capture_jobs<T, R>(
     send: SyncSender<Completed<R>>,
     fetch: &impl Fn(T, &mut Provider, &mut Collector) -> Result<R>,
 ) -> Result<()> {
+    let _panic_guard = PanicStopGuard { stop };
     std::iter::from_fn(|| {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return None;
         }
         match jobs.lock() {
             Ok(mut jobs) => jobs.next().map(Ok),
-            Err(_) => Some(Err(Error::Integrity(
-                "source job queue lock poisoned".into(),
-            ))),
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                Some(Err(Error::Integrity(
+                    "source job queue lock poisoned".into(),
+                )))
+            }
         }
     })
     .try_for_each(|next| {
@@ -129,7 +177,7 @@ mod tests {
     use crate::policy::Policy;
 
     #[test]
-    fn collect_rejects_zero_workers_and_merges_only_when_all_succeed() -> Result<()> {
+    fn collect_rejects_zero_workers_and_merges_contiguously_with_failure_evidence() -> Result<()> {
         let policy: Policy = toml::from_str(include_str!("../../policy.toml"))?;
         let mut provider = Provider::live_free(&policy);
         let mut collector = Collector::new(1, None);
@@ -169,11 +217,11 @@ mod tests {
         let details: Vec<_> = collector.gaps.iter().map(|g| g.detail.as_str()).collect();
         assert_eq!(details, vec!["job-0", "job-1", "job-2"]);
 
-        // Failing worker must leave caller collector completely clean.
-        let mut clean = Collector::new(1, None);
+        // Failing worker retains completed contiguous + failing-job forensic evidence.
+        let mut partial = Collector::new(1, None);
         let failed = collect(
             &mut provider,
-            &mut clean,
+            &mut partial,
             2,
             1,
             0_usize..3,
@@ -191,8 +239,7 @@ mod tests {
             },
         );
         assert!(failed.is_err());
-        assert!(clean.gaps.is_empty());
-        assert!(clean.attempts.is_empty());
+        assert!(partial.gaps.iter().any(|g| g.detail == "job-2"));
         Ok(())
     }
 }

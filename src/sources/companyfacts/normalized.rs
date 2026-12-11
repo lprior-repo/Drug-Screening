@@ -1,4 +1,5 @@
 //! Source-backed accounting bridges for exact SEC filing contexts.
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
@@ -22,9 +23,61 @@ pub(super) struct Scope<'a> {
     pub(super) currency: Option<&'a str>,
     pub(super) as_of: &'a str,
     pub(super) documents: Option<&'a BTreeMap<String, super::documents::FilingDocument<'a>>>,
+    debt_cache: OnceCell<Amount>,
+    net_income_cache: OnceCell<Amount>,
+    eps_cache: OnceCell<Amount>,
+    consolidated_cash_cache: OnceCell<Amount>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    pub(super) fn new(
+        gaap: &'a Map<String, Value>,
+        filing: &'a FilingChoice,
+        end: &'a str,
+        currency: Option<&'a str>,
+        as_of: &'a str,
+        documents: Option<&'a BTreeMap<String, super::documents::FilingDocument<'a>>>,
+    ) -> Self {
+        Self {
+            gaap,
+            filing,
+            end,
+            currency,
+            as_of,
+            documents,
+            debt_cache: OnceCell::new(),
+            net_income_cache: OnceCell::new(),
+            eps_cache: OnceCell::new(),
+            consolidated_cash_cache: OnceCell::new(),
+        }
+    }
+
+    fn with_filing(
+        &self,
+        filing: &'a FilingChoice,
+        documents: Option<&'a BTreeMap<String, super::documents::FilingDocument<'a>>>,
+    ) -> Self {
+        Self::new(
+            self.gaap,
+            filing,
+            self.end,
+            self.currency,
+            self.as_of,
+            documents,
+        )
+    }
+
+    fn with_filing_and_end(&self, filing: &'a FilingChoice, end: &'a str) -> Self {
+        Self::new(
+            self.gaap,
+            filing,
+            end,
+            self.currency,
+            self.as_of,
+            self.documents,
+        )
+    }
+
     pub(super) fn map(&self, spec: &FieldSpec) -> Amount {
         match spec.name {
             "revenue" => self.revenue(),
@@ -35,6 +88,7 @@ impl Scope<'_> {
             "shareIssuanceProceeds" => payout::issuance(self),
             "continuingCapitalExpenditure" => self.continuing_capex(),
             "totalDebt" => self.debt(),
+            "capitalLeaseObligations" => self.capital_leases(spec),
             "financeLeasesOutsideDebt" => self.outside_debt_leases(),
             "preferredStock" => self.preferred(spec),
             "netIncome" => self.net_income(spec),
@@ -88,7 +142,7 @@ impl Scope<'_> {
 
     fn revenue(&self) -> Amount {
         let net_sales = self.currency_tags(&["SalesRevenueNet"], PeriodKind::Duration);
-        let revenues = self.currency_tags(&["Revenues"], PeriodKind::Duration);
+        let revenues = self.currency_tags(&["Revenues", "Revenue"], PeriodKind::Duration);
         let contracts = self.currency_tags(
             &["RevenueFromContractWithCustomerExcludingAssessedTax"],
             PeriodKind::Duration,
@@ -187,6 +241,7 @@ impl Scope<'_> {
             &[
                 "PaymentsToAcquirePropertyPlantAndEquipment",
                 "PaymentsToAcquireOtherPropertyPlantAndEquipment",
+                "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities",
             ],
             PeriodKind::Duration,
         );
@@ -239,7 +294,10 @@ impl Scope<'_> {
                     "cash payments for physical assets plus separately tagged software or intangible assets",
                 )?,
                 (Ok(physical), Err(FieldFailure::Missing)) => physical,
-                (Err(FieldFailure::Missing), Ok(_)) => return Err(FieldFailure::Missing),
+                (Err(FieldFailure::Missing), Ok(other)) => annotate(
+                    other,
+                    "capitalized software or intangible asset payments used as capital expenditure; no separate physical property payment tag present",
+                ),
                 (Err(error), _) | (_, Err(error)) => return Err(error),
             },
             Err(error) => return Err(error),
@@ -373,11 +431,7 @@ impl Scope<'_> {
                         && doc.filing.filing_date > self.filing.filing_date
                 })
                 .find_map(|doc| {
-                    let scope = Scope {
-                        filing: &doc.filing,
-                        documents: None,
-                        ..*self
-                    };
+                    let scope = self.with_filing(&doc.filing, None);
                     let restated = scope.continuing_cash().ok()?;
                     (restated.amount != original.amount && same_start(original, &restated))
                         .then_some(restated)
@@ -389,7 +443,7 @@ impl Scope<'_> {
             ));
         }
         let mut candidates = documents.values().filter_map(|document| {
-            let scope = Scope { filing: &document.filing, ..*self };
+            let scope = self.with_filing(&document.filing, self.documents);
             if self.filing != &document.filing {
                 let original = known.as_ref()?;
                 let comparable = scope.continuing_cash().ok()?;
@@ -420,8 +474,15 @@ impl Scope<'_> {
     }
 
     fn debt(&self) -> Amount {
+        self.debt_cache.get_or_init(|| self.compute_debt()).clone()
+    }
+
+    fn compute_debt(&self) -> Amount {
         let direct = self.currency_tags(
-            &["DebtLongtermAndShorttermCombinedAmount"],
+            &[
+                "DebtLongtermAndShorttermCombinedAmount",
+                "DebtAndCapitalLeaseObligations",
+            ],
             PeriodKind::Instant,
         );
         let combined = self.currency_tags(
@@ -447,15 +508,40 @@ impl Scope<'_> {
         };
         let long_debt = match with_leases {
             Err(FieldFailure::Missing) => {
-                self.debt_parts("LongTermDebtCurrent", "LongTermDebtNoncurrent")
+                match self.debt_parts("LongTermDebtCurrent", "LongTermDebtNoncurrent") {
+                    Err(FieldFailure::Missing) => {
+                        self.currency_tags(&["LongTermDebt"], PeriodKind::Instant)
+                    }
+                    value => value,
+                }
             }
             value => value,
         };
-        let short = self.currency_tags(&["ShortTermBorrowings"], PeriodKind::Instant);
-        let summed = combine(
+        let has_current_or_total_long = long_debt.as_ref().is_ok_and(|value| {
+            value.values.iter().any(|row| {
+                matches!(
+                    row.tag.as_str(),
+                    "LongTermDebtCurrent"
+                        | "LongTermDebtAndCapitalLeaseObligationsCurrent"
+                        | "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"
+                        | "LongTermDebt"
+                )
+            })
+        });
+        let short = match self.currency_tags(&["ShortTermBorrowings"], PeriodKind::Instant) {
+            Err(FieldFailure::Missing) => {
+                match self.currency_tags(&["CommercialPaper"], PeriodKind::Instant) {
+                    Err(FieldFailure::Missing) if !has_current_or_total_long => {
+                        self.currency_tags(&["DebtCurrent"], PeriodKind::Instant)
+                    }
+                    value => value,
+                }
+            }
+            value => value,
+        };
+        let summed = combine_present(
             long_debt,
             short,
-            false,
             "long-term debt including current maturities plus explicitly reported short-term borrowings",
         );
         let result = match (direct, summed) {
@@ -481,19 +567,44 @@ impl Scope<'_> {
     fn debt_parts(&self, current: &str, noncurrent: &str) -> Amount {
         let current = self.currency_tags(&[current], PeriodKind::Instant);
         let noncurrent = self.currency_tags(&[noncurrent], PeriodKind::Instant);
-        combine(
+        combine_present(
             current,
             noncurrent,
-            false,
             "sum listed concepts once each; same accession, currency, report date, and period",
         )
     }
 
+    fn capital_leases(&self, spec: &FieldSpec) -> Amount {
+        match self.exact(spec) {
+            Err(original @ (FieldFailure::Missing | FieldFailure::Unsupported(_))) => {
+                let current =
+                    self.currency_tags(&["FinanceLeaseLiabilityCurrent"], PeriodKind::Instant);
+                let noncurrent =
+                    self.currency_tags(&["FinanceLeaseLiabilityNoncurrent"], PeriodKind::Instant);
+                match (current, noncurrent) {
+                    (Ok(current), Ok(noncurrent)) => combine(
+                        Ok(current),
+                        Ok(noncurrent),
+                        false,
+                        "aggregate FinanceLeaseLiability absent: summed FinanceLeaseLiabilityCurrent and FinanceLeaseLiabilityNoncurrent",
+                    ),
+                    (Ok(value), Err(FieldFailure::Missing))
+                    | (Err(FieldFailure::Missing), Ok(value)) => Ok(annotate(
+                        value,
+                        "aggregate FinanceLeaseLiability absent: used single reported finance lease liability component",
+                    )),
+                    (Err(FieldFailure::Missing), Err(FieldFailure::Missing)) => Err(original),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
     fn outside_debt_leases(&self) -> Amount {
-        let leases = self.currency_tags(
-            &["FinanceLeaseLiability", "CapitalLeaseObligations"],
-            PeriodKind::Instant,
-        );
+        let leases = super::field_spec("capitalLeaseObligations")
+            .ok_or(FieldFailure::Missing)
+            .and_then(|spec| self.capital_leases(spec));
         if leases.as_ref().is_ok_and(|value| value.amount.is_zero()) {
             return leases;
         }
@@ -549,6 +660,12 @@ impl Scope<'_> {
     }
 
     fn net_income(&self, spec: &FieldSpec) -> Amount {
+        self.net_income_cache
+            .get_or_init(|| self.compute_net_income(spec))
+            .clone()
+    }
+
+    fn compute_net_income(&self, spec: &FieldSpec) -> Amount {
         match self.exact(spec) {
             Err(FieldFailure::Missing | FieldFailure::Unsupported(_)) => {}
             result => return result,
@@ -587,8 +704,17 @@ impl Scope<'_> {
     }
 
     fn consolidated_cash(&self) -> Amount {
+        self.consolidated_cash_cache
+            .get_or_init(|| self.compute_consolidated_cash())
+            .clone()
+    }
+
+    fn compute_consolidated_cash(&self) -> Amount {
         match self.currency_tags(
-            &["NetCashProvidedByUsedInOperatingActivities"],
+            &[
+                "NetCashProvidedByUsedInOperatingActivities",
+                "CashFlowsFromUsedInOperatingActivities",
+            ],
             PeriodKind::Duration,
         ) {
             Err(FieldFailure::Missing) => combine(
@@ -634,18 +760,10 @@ impl Scope<'_> {
         let documents = self.documents?;
         let note = documents.get("0001136893-24-000015")?;
         let successor = documents.get("0001136893-25-000014")?;
-        let comparative = Scope {
-            filing: &note.filing,
-            documents: self.documents,
-            ..*self
-        };
+        let comparative = self.with_filing(&note.filing, self.documents);
         if !["2022-12-31", "2023-12-31"].into_iter().all(|end| {
-            let earlier = Scope { end, ..comparative };
-            let later = Scope {
-                end,
-                filing: &successor.filing,
-                ..comparative
-            };
+            let earlier = comparative.with_filing_and_end(comparative.filing, end);
+            let later = comparative.with_filing_and_end(&successor.filing, end);
             let decomposed = combine(
                 earlier.consolidated_cash(),
                 earlier.discontinued_cash(),
@@ -661,16 +779,8 @@ impl Scope<'_> {
         }
         let latest = documents.get("0001136893-26-000013")?;
         if !["2023-12-31", "2024-12-31"].into_iter().all(|end| {
-            let earlier = Scope {
-                end,
-                filing: &successor.filing,
-                ..comparative
-            };
-            let later = Scope {
-                end,
-                filing: &latest.filing,
-                ..comparative
-            };
+            let earlier = comparative.with_filing_and_end(&successor.filing, end);
+            let later = comparative.with_filing_and_end(&latest.filing, end);
             earlier
                 .continuing_cash_reported()
                 .ok()
@@ -808,29 +918,70 @@ impl Scope<'_> {
     }
 
     fn eps(&self) -> Amount {
+        self.eps_cache.get_or_init(|| self.compute_eps()).clone()
+    }
+
+    fn compute_eps(&self) -> Amount {
         let currency = self.currency.ok_or(FieldFailure::Missing)?;
         let unit = format!("{currency}/shares");
-        let values = super::concept_value(
-            self.gaap,
-            "EarningsPerShareDiluted",
-            &unit,
-            PeriodKind::Duration,
-            self.filing,
-            self.end,
-            self.as_of,
-        )?
-        .ok_or(FieldFailure::Missing)?;
-        let amount = values.first().ok_or(FieldFailure::Missing)?.amount;
-        Ok(FieldValue {
-            amount,
-            unit,
-            values,
-            transformations: Vec::new(),
-        })
+        for (concept, note) in [
+            ("EarningsPerShareDiluted", None),
+            (
+                "EarningsPerShareBasicAndDiluted",
+                Some("combined basic-and-diluted EPS used when separate diluted EPS is absent"),
+            ),
+            ("DilutedEarningsLossPerShare", None),
+            (
+                "BasicAndDilutedEarningsLossPerShare",
+                Some(
+                    "combined basic-and-diluted IFRS EPS used when separate diluted EPS is absent",
+                ),
+            ),
+        ] {
+            if let Some(values) = super::concept_value(
+                self.gaap,
+                concept,
+                &unit,
+                PeriodKind::Duration,
+                self.filing,
+                self.end,
+                self.as_of,
+            )? {
+                let amount = values.first().ok_or(FieldFailure::Missing)?.amount;
+                let value = FieldValue {
+                    amount,
+                    unit,
+                    values,
+                    transformations: Vec::new(),
+                };
+                return Ok(match note {
+                    Some(text) => annotate(value, text),
+                    None => value,
+                });
+            }
+        }
+        Err(FieldFailure::Missing)
     }
 
     fn diluted_shares(&self, spec: &FieldSpec) -> Amount {
-        let mut shares = self.exact(spec)?;
+        let mut shares = match self.exact(spec) {
+            Err(FieldFailure::Missing) => self
+                .exact(&FieldSpec {
+                    name: spec.name,
+                    concepts: &["WeightedAverageNumberOfShareOutstandingBasicAndDiluted"],
+                    unit: UnitKind::Shares,
+                    period: PeriodKind::Duration,
+                    combine: Combine::AgreeingAliases,
+                    unsupported: None,
+                })
+                .map(|value| {
+                    annotate(
+                        value,
+                        "combined basic-and-diluted weighted-average shares used when separate diluted count is absent",
+                    )
+                }),
+            result => result,
+        }?;
         if shares.amount <= Decimal::ZERO {
             return Err(conflict(
                 "weighted-average diluted shares are not positive",
@@ -923,6 +1074,17 @@ fn evidence(mut value: FieldValue, other: FieldValue, explanation: &str) -> Fiel
     value.values.extend(other.values);
     value.transformations.extend(other.transformations);
     annotate(value, explanation)
+}
+
+fn combine_present(left: Amount, right: Amount, explanation: &str) -> Amount {
+    match (left, right) {
+        (Ok(left), Ok(right)) => combine(Ok(left), Ok(right), false, explanation),
+        (Ok(value), Err(FieldFailure::Missing)) | (Err(FieldFailure::Missing), Ok(value)) => {
+            Ok(value)
+        }
+        (Err(FieldFailure::Missing), Err(FieldFailure::Missing)) => Err(FieldFailure::Missing),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
 }
 
 fn combine(left: Amount, right: Amount, subtract: bool, explanation: &str) -> Amount {

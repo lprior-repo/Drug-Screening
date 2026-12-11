@@ -7,7 +7,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -27,6 +27,7 @@ use crate::{
 const RESERVATION_SECONDS: i64 = 120;
 static RESERVATION_NONCE: AtomicU64 = AtomicU64::new(0);
 type RequestState = (Option<String>, i64, Option<String>, Option<String>);
+type ReplayVerified = (StoredCapture, Vec<u8>, (usize, usize, usize));
 type RosterDbRow = (
     i64,
     String,
@@ -374,7 +375,7 @@ impl MarketEvidenceStore {
         let connection = Connection::open(root.join("index.sqlite3"))?;
         connection.busy_timeout(std::time::Duration::from_secs(10))?;
         connection.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
         )?;
         connection.execute_batch(
             "
@@ -481,7 +482,9 @@ impl MarketEvidenceStore {
                ticket INTEGER NOT NULL,
                expires_at TEXT NOT NULL,
                PRIMARY KEY(provider, ticket)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_captures_symbol_asof ON captures(symbol, as_of);
+             CREATE INDEX IF NOT EXISTS idx_roster_rows_state ON roster_rows(roster_id, state);",
         )?;
         secure_file(&root.join("index.sqlite3"))?;
         Ok(Self {
@@ -544,6 +547,13 @@ impl MarketEvidenceStore {
         let manifest = make_manifest(capture)?;
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let id = sha256(&manifest_bytes);
+        let payloads_dir = self.root.join("payloads");
+        for provider_capture in &capture.providers {
+            for payload in &provider_capture.payloads {
+                let hash = sha256(&payload.bytes);
+                write_object(&payloads_dir, &hash, &payload.bytes)?;
+            }
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -563,54 +573,81 @@ impl MarketEvidenceStore {
             return Ok(id);
         }
 
-        for provider_capture in &capture.providers {
-            for payload in &provider_capture.payloads {
-                let hash = sha256(&payload.bytes);
-                write_object(&self.root.join("payloads"), &hash, &payload.bytes)?;
-            }
-        }
         transaction.execute(
             "INSERT INTO captures(id,symbol,from_date,as_of,captured_at,manifest) VALUES(?1,?2,?3,?4,?5,?6)",
             params![id,manifest.symbol,manifest.from_date,manifest.as_of,manifest.captured_at,manifest_bytes],
         )?;
-        for provider in &manifest.providers {
-            transaction.execute(
+        {
+            let mut stmt_provider = transaction.prepare(
                 "INSERT INTO capture_providers(capture_id,provider,state,detail,close_validation_json,coverage_json) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![id,provider.provider,state_id(&provider.state),provider.detail,serde_json::to_string(&provider.close_date_validation)?,serde_json::to_string(&provider.coverage)?],
             )?;
-            for (ordinal, payload) in provider.payloads.iter().enumerate() {
-                let ordinal =
-                    i64::try_from(ordinal).map_err(|_| Error::Limit("payload ordinal".into()))?;
-                let bytes = i64::try_from(payload.bytes)
-                    .map_err(|_| Error::Limit("payload bytes".into()))?;
-                transaction.execute(
-                    "INSERT INTO capture_payloads(capture_id,provider,ordinal,hash,source,retrieved_at,byte_count) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![id,provider.provider,ordinal,payload.hash,payload.source,payload.retrieved_at,bytes],
-                )?;
-            }
-            for row in &provider.prices {
-                transaction.execute(
-                    "INSERT INTO prices(capture_id,provider,date,row_json) VALUES(?1,?2,?3,?4)",
-                    params![id, provider.provider, row.date, serde_json::to_string(row)?],
-                )?;
-            }
-            for row in &provider.splits {
-                transaction.execute(
-                    "INSERT INTO splits(capture_id,provider,date,row_json) VALUES(?1,?2,?3,?4)",
-                    params![id, provider.provider, row.date, serde_json::to_string(row)?],
-                )?;
-            }
-            for gap in &provider.gaps {
-                transaction.execute(
-                    "INSERT INTO evidence_gaps(capture_id,provider,code,detail) VALUES(?1,?2,?3,?4)",
-                    params![id,provider.provider,gap.code,gap.detail],
-                )?;
-            }
-            for conflict in &provider.conflicts {
-                transaction.execute(
-                    "INSERT INTO evidence_conflicts(capture_id,provider,date,field,row_json) VALUES(?1,?2,?3,?4,?5)",
-                    params![id,provider.provider,conflict.date,conflict.field,serde_json::to_string(conflict)?],
-                )?;
+            let mut stmt_payload = transaction.prepare(
+                "INSERT INTO capture_payloads(capture_id,provider,ordinal,hash,source,retrieved_at,byte_count) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            let mut stmt_price = transaction.prepare(
+                "INSERT INTO prices(capture_id,provider,date,row_json) VALUES(?1,?2,?3,?4)",
+            )?;
+            let mut stmt_split = transaction.prepare(
+                "INSERT INTO splits(capture_id,provider,date,row_json) VALUES(?1,?2,?3,?4)",
+            )?;
+            let mut stmt_gap = transaction.prepare(
+                "INSERT INTO evidence_gaps(capture_id,provider,code,detail) VALUES(?1,?2,?3,?4)",
+            )?;
+            let mut stmt_conflict = transaction.prepare(
+                "INSERT INTO evidence_conflicts(capture_id,provider,date,field,row_json) VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for provider in &manifest.providers {
+                stmt_provider.execute(params![
+                    id,
+                    provider.provider,
+                    state_id(&provider.state),
+                    provider.detail,
+                    serde_json::to_string(&provider.close_date_validation)?,
+                    serde_json::to_string(&provider.coverage)?
+                ])?;
+                for (ordinal, payload) in provider.payloads.iter().enumerate() {
+                    let ordinal = i64::try_from(ordinal)
+                        .map_err(|_| Error::Limit("payload ordinal".into()))?;
+                    let bytes = i64::try_from(payload.bytes)
+                        .map_err(|_| Error::Limit("payload bytes".into()))?;
+                    stmt_payload.execute(params![
+                        id,
+                        provider.provider,
+                        ordinal,
+                        payload.hash,
+                        payload.source,
+                        payload.retrieved_at,
+                        bytes
+                    ])?;
+                }
+                for row in &provider.prices {
+                    stmt_price.execute(params![
+                        id,
+                        provider.provider,
+                        row.date,
+                        serde_json::to_string(row)?
+                    ])?;
+                }
+                for row in &provider.splits {
+                    stmt_split.execute(params![
+                        id,
+                        provider.provider,
+                        row.date,
+                        serde_json::to_string(row)?
+                    ])?;
+                }
+                for gap in &provider.gaps {
+                    stmt_gap.execute(params![id, provider.provider, gap.code, gap.detail])?;
+                }
+                for conflict in &provider.conflicts {
+                    stmt_conflict.execute(params![
+                        id,
+                        provider.provider,
+                        conflict.date,
+                        conflict.field,
+                        serde_json::to_string(conflict)?
+                    ])?;
+                }
             }
         }
         transaction.commit()?;
@@ -669,6 +706,11 @@ impl MarketEvidenceStore {
         };
         let bytes = serde_json::to_vec(&manifest)?;
         let id = sha256(&bytes);
+        write_object(
+            &self.root.join("payloads"),
+            &manifest.source.hash,
+            &definition.source.bytes,
+        )?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -687,24 +729,27 @@ impl MarketEvidenceStore {
             self.verify_roster(&id)?;
             return Ok(id);
         }
-        write_object(
-            &self.root.join("payloads"),
-            &manifest.source.hash,
-            &definition.source.bytes,
-        )?;
         let count = i64::try_from(manifest.members.len())
             .map_err(|_| Error::Limit("roster rows".into()))?;
         transaction.execute(
             "INSERT INTO rosters(id,from_date,as_of,captured_at,source_hash,source,expected_rows,status,manifest) VALUES(?1,?2,?3,?4,?5,?6,?7,'incomplete',?8)",
             params![id,manifest.from_date,manifest.as_of,manifest.captured_at,manifest.source.hash,manifest.source.source,count,bytes],
         )?;
-        for (ordinal, member) in manifest.members.iter().enumerate() {
-            let ordinal =
-                i64::try_from(ordinal).map_err(|_| Error::Limit("roster ordinal".into()))?;
-            transaction.execute(
+        {
+            let mut stmt_row = transaction.prepare(
                 "INSERT INTO roster_rows(roster_id,ordinal,symbol,name,classification,state) VALUES(?1,?2,?3,?4,?5,'pending')",
-                params![id,ordinal,member.symbol,member.name,member.classification],
             )?;
+            for (ordinal, member) in manifest.members.iter().enumerate() {
+                let ordinal =
+                    i64::try_from(ordinal).map_err(|_| Error::Limit("roster ordinal".into()))?;
+                stmt_row.execute(params![
+                    id,
+                    ordinal,
+                    member.symbol,
+                    member.name,
+                    member.classification
+                ])?;
+            }
         }
         transaction.commit()?;
         Ok(id)
@@ -719,10 +764,10 @@ impl MarketEvidenceStore {
                     row.get(0)
                 })?;
         let manifest: RosterManifest = serde_json::from_slice(&bytes)?;
-        let source_bytes = fs::read(object_path(
-            &self.root.join("payloads"),
-            &manifest.source.hash,
-        )?)?;
+        let source_bytes = read_regular_object(
+            &object_path(&self.root.join("payloads"), &manifest.source.hash)?,
+            MAX_PAYLOAD_BYTES,
+        )?;
         let mut statement=self.connection.prepare("SELECT ordinal,symbol,name,classification,state,receipt_id,reason,updated_at FROM roster_rows WHERE roster_id=?1 ORDER BY ordinal")?;
         let rows = statement
             .query_map([id], |row| {
@@ -963,6 +1008,7 @@ impl MarketEvidenceStore {
 
     /// Recomputes, but never fabricates, row outcomes. Pending rows leave the roster incomplete.
     pub fn finalize_roster(&mut self, id: &str) -> Result<RosterStatus> {
+        self.require_writable()?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1002,10 +1048,10 @@ impl MarketEvidenceStore {
                 "roster index header differs from manifest".into(),
             ));
         }
-        let source = fs::read(object_path(
-            &self.root.join("payloads"),
-            &manifest.source.hash,
-        )?)?;
+        let source = read_regular_object(
+            &object_path(&self.root.join("payloads"), &manifest.source.hash)?,
+            MAX_PAYLOAD_BYTES,
+        )?;
         if sha256(&source) != manifest.source.hash
             || u64::try_from(source.len()).ok() != Some(manifest.source.bytes)
         {
@@ -1033,6 +1079,31 @@ impl MarketEvidenceStore {
                 "roster row count differs from expected count".into(),
             ));
         }
+        type HistoryEntry = (i64, String, String, Option<String>, Option<String>, String);
+        let mut history_by_ordinal: HashMap<i64, Vec<HistoryEntry>> = HashMap::new();
+        {
+            let mut history_stmt = self.connection.prepare(
+                "SELECT ordinal,sequence,previous_state,new_state,receipt_id,reason,updated_at FROM roster_history WHERE roster_id=?1 ORDER BY ordinal, sequence",
+            )?;
+            let history_rows = history_stmt.query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                    ),
+                ))
+            })?;
+            for entry in history_rows {
+                let (ordinal, item) = entry?;
+                history_by_ordinal.entry(ordinal).or_default().push(item);
+            }
+        }
+        let mut verified_receipts: HashSet<String> = HashSet::new();
         for (i, (ordinal, symbol, name, classification, state, receipt, reason, updated)) in
             actual.iter().enumerate()
         {
@@ -1110,24 +1181,17 @@ impl MarketEvidenceStore {
                         "failed/blocked row has a successful provider response".into(),
                     ));
                 }
-                self.verify(child)?;
+                if verified_receipts.insert(child.to_owned()) {
+                    self.verify(child)?;
+                }
             }
             if let Some(updated) = updated {
                 parse_utc(updated)?;
             }
-            let mut history_stmt=self.connection.prepare("SELECT sequence,previous_state,new_state,receipt_id,reason,updated_at FROM roster_history WHERE roster_id=?1 AND ordinal=?2 ORDER BY sequence")?;
-            let history = history_stmt
-                .query_map(params![id, ordinal], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let history = history_by_ordinal
+                .get(ordinal)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let mut expected_state = "pending".to_owned();
             for (index, (sequence, previous, new, _, _, history_time)) in history.iter().enumerate()
             {
@@ -1181,9 +1245,13 @@ impl MarketEvidenceStore {
         })
     }
 
-    pub fn replay(&self, id: &str) -> Result<StoredCapture> {
-        let manifest = self.read_manifest(id)?;
-        self.verify_index_rows(id, &manifest)?;
+    fn replay_verified(&self, id: &str) -> Result<ReplayVerified> {
+        let manifest_bytes = self.manifest_bytes(id)?;
+        if sha256(&manifest_bytes) != id {
+            return Err(Error::Integrity("receipt manifest hash mismatch".into()));
+        }
+        let manifest: CaptureManifest = serde_json::from_slice(&manifest_bytes)?;
+        let counts = self.verify_index_rows(id, &manifest)?;
         let indexed_identity: (String, String, String, String) = self.connection.query_row(
             "SELECT symbol,from_date,as_of,captured_at FROM captures WHERE id=?1",
             [id],
@@ -1208,12 +1276,16 @@ impl MarketEvidenceStore {
             captured_at: manifest.captured_at.clone(),
             providers: Vec::new(),
         };
+        let payloads_dir = self.root.join("payloads");
         let mut all_hashes = BTreeMap::new();
         for provider in manifest.providers {
             let mut payloads = Vec::new();
             let mut hashes = Vec::new();
             for payload in provider.payloads {
-                let bytes = fs::read(object_path(&self.root.join("payloads"), &payload.hash)?)?;
+                let bytes = read_regular_object(
+                    &object_path(&payloads_dir, &payload.hash)?,
+                    MAX_PAYLOAD_BYTES,
+                )?;
                 if sha256(&bytes) != payload.hash
                     || u64::try_from(bytes.len()).ok() != Some(payload.bytes)
                 {
@@ -1243,21 +1315,24 @@ impl MarketEvidenceStore {
                 conflicts: provider.conflicts,
             });
         }
-        Ok(StoredCapture {
-            id: id.to_owned(),
-            capture,
-            payload_hashes: all_hashes,
-        })
+        Ok((
+            StoredCapture {
+                id: id.to_owned(),
+                capture,
+                payload_hashes: all_hashes,
+            },
+            manifest_bytes,
+            counts,
+        ))
+    }
+
+    pub fn replay(&self, id: &str) -> Result<StoredCapture> {
+        let (stored, _, _) = self.replay_verified(id)?;
+        Ok(stored)
     }
 
     pub fn verify(&self, id: &str) -> Result<VerifyReport> {
-        let manifest_bytes = self.manifest_bytes(id)?;
-        if sha256(&manifest_bytes) != id {
-            return Err(Error::Integrity("receipt manifest hash mismatch".into()));
-        }
-        let manifest: CaptureManifest = serde_json::from_slice(&manifest_bytes)?;
-        let counts = self.verify_index_rows(id, &manifest)?;
-        let stored = self.replay(id)?;
+        let (stored, _, counts) = self.replay_verified(id)?;
         let provider_count = stored.capture.providers.len();
         Ok(VerifyReport {
             id: id.to_owned(),
@@ -1269,16 +1344,19 @@ impl MarketEvidenceStore {
     }
 
     pub fn export_by_id(&self, id: &str, destination: &Path) -> Result<()> {
-        self.verify(id)?;
-        let stored = self.replay(id)?;
+        let (stored, manifest, _) = self.replay_verified(id)?;
         secure_dir(destination)?;
-        secure_dir(&destination.join("payloads"))?;
-        let manifest = self.manifest_bytes(id)?;
+        let export_payloads = destination.join("payloads");
+        secure_dir(&export_payloads)?;
         write_private_file(&destination.join("manifest.json"), &manifest)?;
         sync_dir(destination)?;
-        for provider in stored.capture.providers {
-            for (hash, payload) in self.provider_payloads_for_capture(id, &provider.provider)? {
-                write_object(&destination.join("payloads"), &hash, &payload)?;
+        for provider in &stored.capture.providers {
+            let hashes = stored
+                .payload_hashes
+                .get(&provider.provider)
+                .ok_or_else(|| Error::Integrity("missing verified payload hashes".into()))?;
+            for (hash, payload) in hashes.iter().zip(&provider.payloads) {
+                write_object(&export_payloads, hash, &payload.bytes)?;
             }
         }
         Ok(())
@@ -1569,26 +1647,6 @@ impl MarketEvidenceStore {
         Ok(())
     }
 
-    fn provider_payloads_for_capture(
-        &self,
-        id: &str,
-        provider: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
-        let mut stmt=self.connection.prepare("SELECT hash FROM capture_payloads WHERE capture_id=?1 AND provider=?2 ORDER BY ordinal")?;
-        let hashes: Vec<String> = stmt
-            .query_map(params![id, provider], |row| row.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        hashes
-            .into_iter()
-            .map(|hash| {
-                Ok((
-                    hash.clone(),
-                    fs::read(object_path(&self.root.join("payloads"), &hash)?)?,
-                ))
-            })
-            .collect()
-    }
-
     /// Clears a timed or indefinite provider hold after operator review.
     pub fn clear_cooldown(&mut self, provider: MarketProvider) -> Result<()> {
         self.require_writable()?;
@@ -1626,22 +1684,53 @@ const MAX_RESERVE_ATTEMPTS: usize = 64;
 const MAX_WAITERS_PER_PROVIDER: i64 = 1024;
 const MAX_SPACING_WAIT_SECONDS: i64 = 30;
 
+struct WaiterTicketGuard<'a> {
+    store: &'a mut MarketEvidenceStore,
+    provider: MarketProvider,
+    ticket: Option<i64>,
+}
+
+impl Drop for WaiterTicketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            self.store.delete_waiter_ticket(self.provider, Some(ticket));
+        }
+    }
+}
+
+fn format_utc_fixed(dt: OffsetDateTime) -> String {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.nanosecond()
+    )
+}
+
 impl DurableRequestControl for MarketEvidenceStore {
     fn reserve_request(&mut self, provider: MarketProvider, now_utc: &str) -> Result<bool> {
         self.require_writable()?;
         let start = parse_utc(now_utc)?;
         let started = std::time::Instant::now();
-        let mut my_ticket: Option<i64> = None;
+        let mut guard = WaiterTicketGuard {
+            store: self,
+            provider,
+            ticket: None,
+        };
         for _attempt in 0..MAX_RESERVE_ATTEMPTS {
             let elapsed = Duration::try_from(started.elapsed())
                 .map_err(|_| Error::Invalid("request spacing elapsed time overflow".into()))?;
             let now = start
                 .checked_add(elapsed)
                 .ok_or_else(|| Error::Invalid("request timestamp overflow".into()))?;
-            let now_text = now
-                .format(&Rfc3339)
-                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
-            let transaction = self
+            let now_text = format_utc_fixed(now);
+            let transaction = guard
+                .store
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute(
@@ -1666,7 +1755,7 @@ impl DurableRequestControl for MarketEvidenceStore {
                     .transpose()?
                     .is_some_and(|deadline| deadline > now);
                 if cooldown_active || reservation_active {
-                    if let Some(ticket) = my_ticket.take() {
+                    if let Some(ticket) = guard.ticket.take() {
                         transaction.execute(
                             "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
                             params![provider.id(), ticket],
@@ -1675,7 +1764,26 @@ impl DurableRequestControl for MarketEvidenceStore {
                     transaction.commit()?;
                     return Ok(false);
                 }
-                let ticket = if let Some(existing) = my_ticket {
+                let waiter_expiry = format_utc_fixed(
+                    now.checked_add(provider_spacing(provider))
+                        .and_then(|t| t.checked_add(Duration::seconds(5)))
+                        .ok_or_else(|| Error::Invalid("waiter expiry overflow".into()))?,
+                );
+                let refreshed = if let Some(existing) = guard.ticket {
+                    let updated = transaction.execute(
+                        "UPDATE request_waiters SET expires_at=?3 WHERE provider=?1 AND ticket=?2",
+                        params![provider.id(), existing, waiter_expiry],
+                    )?;
+                    if updated > 0 {
+                        Some(existing)
+                    } else {
+                        guard.ticket = None;
+                        None
+                    }
+                } else {
+                    None
+                };
+                let ticket = if let Some(existing) = refreshed {
                     existing
                 } else {
                     let waiter_count: i64 = transaction.query_row(
@@ -1692,17 +1800,11 @@ impl DurableRequestControl for MarketEvidenceStore {
                         [provider.id()],
                         |row| row.get(0),
                     )?;
-                    let waiter_expiry = now
-                        .checked_add(provider_spacing(provider))
-                        .and_then(|t| t.checked_add(Duration::seconds(5)))
-                        .ok_or_else(|| Error::Invalid("waiter expiry overflow".into()))?
-                        .format(&Rfc3339)
-                        .map_err(|e| Error::Invalid(format!("waiter expiry timestamp: {e}")))?;
                     transaction.execute(
                         "INSERT INTO request_waiters(provider,ticket,expires_at) VALUES(?1,?2,?3)",
                         params![provider.id(), next_ticket, waiter_expiry],
                     )?;
-                    my_ticket = Some(next_ticket);
+                    guard.ticket = Some(next_ticket);
                     next_ticket
                 };
                 let head_ticket: Option<i64> = transaction.query_row(
@@ -1726,7 +1828,7 @@ impl DurableRequestControl for MarketEvidenceStore {
                             })?;
                         let delay_secs = delay_nanos / 1_000_000_000;
                         if delay_secs > i128::from(MAX_SPACING_WAIT_SECONDS) {
-                            if let Some(t) = my_ticket.take() {
+                            if let Some(t) = guard.ticket.take() {
                                 transaction.execute(
                                     "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
                                     params![provider.id(), t],
@@ -1753,22 +1855,20 @@ impl DurableRequestControl for MarketEvidenceStore {
                 }
             }
 
-            if let Some(ticket) = my_ticket.take() {
+            if let Some(ticket) = guard.ticket.take() {
                 transaction.execute(
                     "DELETE FROM request_waiters WHERE provider=?1 AND ticket=?2",
                     params![provider.id(), ticket],
                 )?;
             }
-            let deadline = now
-                .checked_add(Duration::seconds(RESERVATION_SECONDS))
-                .ok_or_else(|| Error::Invalid("reservation deadline overflow".into()))?
-                .format(&Rfc3339)
-                .map_err(|e| Error::Invalid(format!("reservation timestamp: {e}")))?;
-            let next_allowed = now
-                .checked_add(provider_spacing(provider))
-                .ok_or_else(|| Error::Invalid("provider spacing deadline overflow".into()))?
-                .format(&Rfc3339)
-                .map_err(|e| Error::Invalid(format!("provider spacing deadline: {e}")))?;
+            let deadline = format_utc_fixed(
+                now.checked_add(Duration::seconds(RESERVATION_SECONDS))
+                    .ok_or_else(|| Error::Invalid("reservation deadline overflow".into()))?,
+            );
+            let next_allowed = format_utc_fixed(
+                now.checked_add(provider_spacing(provider))
+                    .ok_or_else(|| Error::Invalid("provider spacing deadline overflow".into()))?,
+            );
             let nonce = RESERVATION_NONCE.fetch_add(1, Ordering::Relaxed);
             let token = sha256(
                 format!(
@@ -1782,10 +1882,9 @@ impl DurableRequestControl for MarketEvidenceStore {
             );
             transaction.execute("INSERT INTO request_control(provider,reservation_until,reservation_token,next_allowed_at) VALUES(?1,?2,?3,?4) ON CONFLICT(provider) DO UPDATE SET reservation_until=excluded.reservation_until,reservation_token=excluded.reservation_token,next_allowed_at=excluded.next_allowed_at",params![provider.id(),deadline,token,next_allowed])?;
             transaction.commit()?;
-            self.active_reservations.insert(provider, token);
+            guard.store.active_reservations.insert(provider, token);
             return Ok(true);
         }
-        self.delete_waiter_ticket(provider, my_ticket);
         Ok(false)
     }
 
@@ -1899,11 +1998,34 @@ fn calculate_roster_status(
     transaction: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<RosterStatus> {
-    let mut statement = transaction.prepare("SELECT state FROM roster_rows WHERE roster_id=?1")?;
-    let states = statement
-        .query_map([id], |row| row.get::<_, String>(0))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    roster_status_from_states(&states)
+    let mut statement = transaction
+        .prepare("SELECT state, COUNT(*) FROM roster_rows WHERE roster_id=?1 GROUP BY state")?;
+    let mut has_rows = false;
+    let mut has_pending = false;
+    let mut has_gap = false;
+    let rows = statement.query_map([id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (state, count) = row?;
+        if count <= 0 {
+            continue;
+        }
+        has_rows = true;
+        match state.as_str() {
+            "pending" => has_pending = true,
+            "failed" | "blocked" => has_gap = true,
+            "captured" | "excluded" => {}
+            _ => return Err(Error::Integrity("unknown roster row state".into())),
+        }
+    }
+    if !has_rows || has_pending {
+        Ok(RosterStatus::Incomplete)
+    } else if has_gap {
+        Ok(RosterStatus::CompleteWithGaps)
+    } else {
+        Ok(RosterStatus::Complete)
+    }
 }
 
 fn calculate_roster_status_from_rows(rows: &[RosterDbRow]) -> Result<RosterStatus> {
@@ -1981,21 +2103,26 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
         ));
     }
     parse_utc(&capture.captured_at)?;
-    let mut providers = capture.providers.clone();
+    let mut providers: Vec<&ProviderCapture> = capture.providers.iter().collect();
     providers.sort_by(|a, b| a.provider.cmp(&b.provider));
     let mut seen = BTreeSet::new();
     let mut manifests = Vec::new();
-    for mut provider in providers {
-        if provider.provider.trim().is_empty() || !seen.insert(provider.provider.clone()) {
+    let mut total_bytes = 0_u64;
+    for provider in providers {
+        if provider.provider.trim().is_empty() || !seen.insert(provider.provider.as_str()) {
             return Err(Error::Invalid(
                 "empty or duplicate provider in market capture".into(),
             ));
         }
-        provider.prices.sort_by(|a, b| a.date.cmp(&b.date));
-        provider.splits.sort_by(|a, b| a.date.cmp(&b.date));
-        provider.gaps.sort();
-        provider.gaps.dedup();
-        provider.conflicts.sort();
+        let mut prices = provider.prices.clone();
+        prices.sort_by(|a, b| a.date.cmp(&b.date));
+        let mut splits = provider.splits.clone();
+        splits.sort_by(|a, b| a.date.cmp(&b.date));
+        let mut gaps = provider.gaps.clone();
+        gaps.sort();
+        gaps.dedup();
+        let mut conflicts = provider.conflicts.clone();
+        conflicts.sort();
         match &provider.close_date_validation {
             CloseDateValidation::Matched {
                 requested_date,
@@ -2051,19 +2178,26 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let total_bytes = payloads.iter().try_fold(0_u64, |total, payload| {
-            total
+        for payload in &payloads {
+            total_bytes = total_bytes
                 .checked_add(payload.bytes)
-                .ok_or_else(|| Error::Limit("market payload total overflow".into()))
-        })?;
+                .ok_or_else(|| Error::Limit("market payload total overflow".into()))?;
+        }
         if total_bytes > MAX_SNAPSHOT_PAYLOAD_BYTES {
-            return Err(Error::Limit(
-                "market capture payloads exceed 512 MiB".into(),
-            ));
+            return Err(Error::Limit(format!(
+                "market capture payloads exceed {MAX_SNAPSHOT_PAYLOAD_BYTES} bytes"
+            )));
         }
         let hashes: BTreeSet<&str> = payloads.iter().map(|p| p.hash.as_str()).collect();
-        for row in &provider.prices {
+        let mut seen_price_dates = BTreeSet::new();
+        for row in &prices {
             validate_date(&row.date)?;
+            if !seen_price_dates.insert(row.date.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate price date {} for provider {}",
+                    row.date, provider.provider
+                )));
+            }
             validate_row_payload(&row.payload_sha256, &hashes)?;
             if !row.request_symbol.eq_ignore_ascii_case(&capture.symbol) {
                 return Err(Error::Invalid(format!(
@@ -2086,24 +2220,40 @@ fn make_manifest(capture: &MarketCapture) -> Result<CaptureManifest> {
                 ));
             }
         }
-        for row in &provider.splits {
+        let mut seen_split_dates = BTreeSet::new();
+        for row in &splits {
             validate_date(&row.date)?;
+            if !seen_split_dates.insert(row.date.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "duplicate split date {} for provider {}",
+                    row.date, provider.provider
+                )));
+            }
             if row.numerator <= Decimal::ZERO || row.denominator <= Decimal::ZERO {
                 return Err(Error::Invalid("split ratio must be positive".into()));
             }
             validate_row_payload(&row.payload_sha256, &hashes)?;
         }
+        let mut seen_conflicts = BTreeSet::new();
+        for conflict in &conflicts {
+            if !seen_conflicts.insert((conflict.date.as_str(), conflict.field.as_str())) {
+                return Err(Error::Invalid(format!(
+                    "duplicate conflict ({}, {}) for provider {}",
+                    conflict.date, conflict.field, provider.provider
+                )));
+            }
+        }
         manifests.push(ProviderManifest {
-            provider: provider.provider,
-            state: provider.state,
-            detail: provider.detail,
-            close_date_validation: provider.close_date_validation,
-            coverage: provider.coverage,
+            provider: provider.provider.clone(),
+            state: provider.state.clone(),
+            detail: provider.detail.clone(),
+            close_date_validation: provider.close_date_validation.clone(),
+            coverage: provider.coverage.clone(),
             payloads,
-            prices: provider.prices,
-            splits: provider.splits,
-            gaps: provider.gaps,
-            conflicts: provider.conflicts,
+            prices,
+            splits,
+            gaps,
+            conflicts,
         });
     }
     Ok(CaptureManifest {
@@ -2147,7 +2297,11 @@ fn state_id(state: &ProviderState) -> &'static str {
     }
 }
 fn object_path(root: &Path, hash: &str) -> Result<PathBuf> {
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(Error::Integrity(
             "malformed content hash in evidence index".into(),
         ));
@@ -2238,7 +2392,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::read(path)? == bytes {
+            let limit = u64::try_from(bytes.len())
+                .map_err(|_| Error::Limit("private file length".into()))?;
+            if read_regular_object(path, limit).is_ok_and(|existing| existing == bytes) {
                 return Ok(());
             }
             return Err(Error::Integrity(format!(

@@ -64,6 +64,90 @@ fn source_is_bound(pack: &EvidencePack, section: &EvidenceSection) -> bool {
         })
 }
 
+const PRIMARY_OFFERING_TERMS: &[&str] = &[
+    "product",
+    "service",
+    "platform",
+    "software",
+    "solution",
+    "customer",
+    "segment",
+    "brand",
+    "device",
+    "equipment",
+    "technology",
+    "investment servicing",
+    "investment management",
+    "pharmaceutical distribution",
+    "pharmac",
+    "drug",
+    "healthcare",
+    "medical",
+    "cloud",
+    "businesses",
+    "pharmacies",
+    "applications",
+    "institutional clients",
+    "aerospace",
+    "insurance",
+    "energy",
+    "power",
+    "utility",
+    "oil",
+    "gas",
+    "chemical",
+    "construction",
+    "material",
+    "food",
+    "beverage",
+    "transport",
+    "aircraft",
+    "defense",
+    "retail",
+    "consumer",
+    "semiconductor",
+    "data",
+    "network",
+    "telecommunication",
+    "real estate",
+    "property",
+    "resort",
+    "hotel",
+    "financial services",
+    "infrastructure",
+    "homes",
+    "electric",
+    "media",
+    "entertainment",
+    "household",
+    "water",
+    "industrial",
+    "vehicles",
+    "automotive",
+    "internet",
+    "mortgage",
+    "credit",
+    "trust",
+    "securities",
+    "distribution",
+    "chain",
+    "building",
+    "hospital",
+    "manufacturing",
+    "offerings",
+    "seller",
+    "manufacturing partner",
+    "design and build",
+];
+
+fn paragraphs(body: &str) -> Vec<&str> {
+    if body.contains("\n\n") {
+        body.split("\n\n").collect()
+    } else {
+        body.split('\n').collect()
+    }
+}
+
 pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
     let title = normalize_heading(&section.title);
     let canonical_item1_business = title.starts_with("item 1") && title.contains("business");
@@ -81,25 +165,25 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
         ]
         .iter()
         .any(|term| title.contains(term));
-    let excluded_title = [
-        "audit",
-        "divestiture",
-        "acquisition",
-        "business combination",
-        "debt",
-        "commitment",
-        "legal proceeding",
-        "risk factor",
-        "financial statement",
-        "note ",
-        "commitments",
-        "incorporated by reference",
-        "glossary",
-        "definition",
-        "purchase agreement",
-    ]
-    .iter()
-    .any(|term| title.contains(term));
+    let excluded_title = title.starts_with("note ")
+        || (title.contains("acquisition") && !title.contains("customer acquisition"))
+        || [
+            "audit",
+            "divestiture",
+            "business combination",
+            "debt",
+            "commitment",
+            "legal proceeding",
+            "risk factor",
+            "financial statement",
+            "commitments",
+            "incorporated by reference",
+            "glossary",
+            "definition",
+            "purchase agreement",
+        ]
+        .iter()
+        .any(|term| title.contains(term));
     if !business_title || excluded_title || is_toc_title(&title) {
         return false;
     }
@@ -174,83 +258,9 @@ pub(super) fn is_business_description(section: &EvidenceSection) -> bool {
             "managed",
         ],
     ) || text.contains("provider of");
-    let offering = [
-        "product",
-        "service",
-        "platform",
-        "software",
-        "solution",
-        "customer",
-        "segment",
-        "brand",
-        "device",
-        "equipment",
-        "technology",
-        "investment servicing",
-        "investment management",
-        "pharmaceutical distribution",
-        "pharmac",
-        "drug",
-        "healthcare",
-        "medical",
-        "cloud",
-        "businesses",
-        "pharmacies",
-        "applications",
-        "institutional clients",
-        "aerospace",
-        "insurance",
-        "energy",
-        "power",
-        "utility",
-        "oil",
-        "gas",
-        "chemical",
-        "construction",
-        "material",
-        "food",
-        "beverage",
-        "transport",
-        "aircraft",
-        "defense",
-        "retail",
-        "consumer",
-        "semiconductor",
-        "data",
-        "network",
-        "telecommunication",
-        "real estate",
-        "property",
-        "resort",
-        "hotel",
-        "financial services",
-        "infrastructure",
-        "homes",
-        "electric",
-        "media",
-        "entertainment",
-        "household",
-        "water",
-        "industrial",
-        "vehicles",
-        "automotive",
-        "internet",
-        "mortgage",
-        "credit",
-        "trust",
-        "securities",
-        "distribution",
-        "chain",
-        "building",
-        "hospital",
-        "manufacturing",
-        "offerings",
-        "seller",
-        "manufacturing partner",
-        "design and build",
-    ]
-    .iter()
-    .any(|term| contains_term(&text, term));
+    let offering = PRIMARY_OFFERING_TERMS
+        .iter()
+        .any(|term| contains_term(&text, term));
     let issuer_subject = has_any_word(&text, &["we", "our", "issuer", "company", "its"])
         || has_named_subject_action(&body);
     let definition_intro = [
@@ -458,7 +468,7 @@ fn has_named_subject_action(body: &str) -> bool {
         "generates",
         "is",
     ];
-    body.split("\n\n").any(|paragraph| {
+    paragraphs(body).into_iter().any(|paragraph| {
         let words: Vec<&str> = paragraph
             .split(|character: char| !character.is_ascii_alphanumeric())
             .filter(|word| !word.is_empty())
@@ -856,7 +866,7 @@ fn is_stub_body(body: &str) -> bool {
 }
 
 fn has_business_description_after_intro(body: &str) -> bool {
-    body.split("\n\n").skip(1).any(|paragraph| {
+    paragraphs(body).into_iter().skip(1).any(|paragraph| {
         let text = normalize(paragraph);
         if [" means ", " refers to ", " defined as ", " abbreviation "]
             .iter()
@@ -963,7 +973,7 @@ fn has_business_description_after_intro(body: &str) -> bool {
 }
 
 fn has_standalone_business_description(body: &str) -> bool {
-    body.split("\n\n").any(|paragraph| {
+    paragraphs(body).into_iter().any(|paragraph| {
         let text = normalize(paragraph);
         let subject = has_any_word(&text, &["we", "our", "issuer", "company", "its"]);
         let action = has_any_word(
@@ -1026,24 +1036,9 @@ fn has_standalone_business_description(body: &str) -> bool {
                 "available",
             ],
         );
-        let offering = [
-            "product",
-            "service",
-            "platform",
-            "software",
-            "equipment",
-            "automotive",
-            "industrial",
-            "technology",
-            "customer",
-            "segment",
-            "distribution",
-            "manufacturing",
-            "property",
-            "real estate",
-        ]
-        .iter()
-        .any(|term| contains_term(&text, term));
+        let offering = PRIMARY_OFFERING_TERMS
+            .iter()
+            .any(|term| contains_term(&text, term));
         subject && action && offering
     })
 }

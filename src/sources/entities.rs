@@ -8,6 +8,7 @@ use crate::model::{
 use super::collect::Collector;
 use super::fmp::{self, Member, Profile};
 use super::fmp_request;
+use super::parallel;
 use super::parse::add_gap;
 use super::sec;
 use super::transport::{Provider, Request, Service};
@@ -136,19 +137,31 @@ pub(super) fn collect(
     provider: &mut Provider,
     collector: &mut Collector,
 ) -> Result<Entities> {
+    const WORKERS: usize = 8;
+    const MAX_ATTEMPTS: u32 = 3;
     if members.len() > MAX_SECURITIES {
         return Err(Error::Limit("security member count".into()));
     }
+    let fetched = parallel::collect(
+        provider,
+        collector,
+        WORKERS,
+        MAX_ATTEMPTS,
+        members.into_iter(),
+        |member, provider, collector| {
+            let profile = collect_profile(&member.ticker, provider, collector)?;
+            Ok((member, profile))
+        },
+    )?;
     let mut entities = Entities {
         issuers: BTreeMap::new(),
         securities: Vec::new(),
     };
     entities
         .securities
-        .try_reserve(members.len())
+        .try_reserve(fetched.len())
         .map_err(|_| Error::Limit("security allocation".into()))?;
-    for member in members {
-        let profile = collect_profile(&member.ticker, provider, collector)?;
+    for (member, profile) in fetched {
         let issuer = identify(&member, profile.as_ref(), collector)?;
         let issuer_id = issuer.id.clone();
         let currency = profile

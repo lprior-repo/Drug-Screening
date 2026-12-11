@@ -41,7 +41,9 @@ fn share_floor(shares: Decimal, decimals: &str) -> Option<(Decimal, bool)> {
     }
     let order = u32::try_from(places.checked_neg()?).ok()?;
     let uncertainty = div(Decimal::from(10_u64.checked_pow(order)?), Decimal::TWO)?;
-    Some((sub(shares, uncertainty)?.max(Decimal::ZERO), false))
+    let acceptable = shares > Decimal::ZERO
+        && div(uncertainty, shares).is_some_and(|relative| relative <= Decimal::new(1, 3));
+    Some((sub(shares, uncertainty)?.max(Decimal::ZERO), acceptable))
 }
 
 pub(super) fn filed_equity(
@@ -206,9 +208,15 @@ mod tests {
     #[test]
     fn rounded_cover_counts_supply_only_a_conservative_floor() {
         let shares = Decimal::from(51_300_000);
+        // 50,000 / 51,300,000 ~= 0.097% <= 0.1% relative rounding tolerance.
         assert_eq!(
             share_floor(shares, "-5"),
-            Some((Decimal::from(51_250_000), false))
+            Some((Decimal::from(51_250_000), true))
+        );
+        // 500,000 / 51,300,000 ~= 0.975% > 0.1% remains conservative floor only.
+        assert_eq!(
+            share_floor(shares, "-6"),
+            Some((Decimal::from(50_800_000), false))
         );
         assert_eq!(share_floor(shares, "0"), Some((shares, true)));
         assert_eq!(share_floor(shares, "INF"), Some((shares, true)));

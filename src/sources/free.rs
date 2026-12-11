@@ -201,7 +201,10 @@ pub(super) fn acquire_market_data(
 ) -> Result<()> {
     let tickers: Vec<String> = securities
         .iter()
-        .map(|work| work.security.ticker.clone())
+        .map(|work| work.security.ticker.trim().to_ascii_uppercase())
+        .filter(|ticker| !ticker.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect();
     let price_start = offset_date(&options.as_of, 30)?;
     let split_years = u32::try_from(policy.data.target_annual_years)
@@ -229,27 +232,27 @@ pub(super) fn acquire_market_data(
             )
         },
     )?;
-    let mut data = batches
+    let data = batches
         .into_iter()
         .flatten()
         .collect::<std::collections::BTreeMap<_, _>>();
     for work in securities.iter_mut() {
-        let ticker = &work.security.ticker;
-        match data.remove(ticker) {
+        let ticker = work.security.ticker.trim().to_ascii_uppercase();
+        match data.get(&ticker) {
             Some(ParsedMarketData {
                 price,
                 price_date,
                 splits,
                 split_coverage,
             }) => {
-                work.security.price = price;
-                work.security.price_date = price_date;
-                work.security.splits = splits;
+                work.security.price = price.clone();
+                work.security.price_date = price_date.clone();
+                work.security.splits = splits.clone();
                 work.security.split_history_coverage = Some(split_coverage.clone());
                 if work.security.price.amount().is_none() {
                     add_gap(
                         &mut collector.gaps,
-                        Some(ticker),
+                        Some(&ticker),
                         Dataset::Prices,
                         "free_close_price_unavailable",
                         "no validated USD close was available for the requested as-of date",
@@ -258,10 +261,10 @@ pub(super) fn acquire_market_data(
                 if !split_coverage.complete {
                     add_gap(
                         &mut collector.gaps,
-                        Some(ticker),
+                        Some(&ticker),
                         Dataset::Splits,
                         "free_split_history_incomplete",
-                        split_coverage.limitation.unwrap_or_else(|| {
+                        split_coverage.limitation.clone().unwrap_or_else(|| {
                             "source does not certify complete split history".into()
                         }),
                     )?;
@@ -279,14 +282,14 @@ pub(super) fn acquire_market_data(
                 });
                 add_gap(
                     &mut collector.gaps,
-                    Some(ticker),
+                    Some(&ticker),
                     Dataset::Prices,
                     "free_close_price_unavailable",
                     "no validated USD close was captured; price remains unknown",
                 )?;
                 add_gap(
                     &mut collector.gaps,
-                    Some(ticker),
+                    Some(&ticker),
                     Dataset::Splits,
                     "free_split_history_incomplete",
                     "no complete split-history response was captured; share basis remains unverified",
@@ -294,7 +297,7 @@ pub(super) fn acquire_market_data(
             }
         }
     }
-    let mut history = price_history::acquire_monthly_history(
+    let history = price_history::acquire_monthly_history(
         provider,
         collector,
         &tickers,
@@ -302,7 +305,8 @@ pub(super) fn acquire_market_data(
         policy.data.max_attempts,
     )?;
     for work in securities {
-        work.security.price_history = history.remove(&work.security.ticker);
+        let ticker = work.security.ticker.trim().to_ascii_uppercase();
+        work.security.price_history = history.get(&ticker).cloned();
     }
     Ok(())
 }

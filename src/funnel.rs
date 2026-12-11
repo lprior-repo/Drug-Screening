@@ -181,20 +181,26 @@ impl Stage2Gate {
                     .into(),
             ));
         }
+        Ok(Self::from_validated_run(stage1, full_run))
+    }
+
+    fn from_validated_run(stage1: &Stage1FunnelResult, full_run: F4Run) -> Self {
         let survivor_issuers = survivor_issuer_ids(stage1);
         let survivor_tickers = survivor_tickers(stage1);
         let filing_targets = plan_stage2_filings(stage1);
+        let snapshot_id = full_run.snapshot_id.clone();
+        let as_of = full_run.as_of.clone();
         let run = filter_stage2_run(stage1, full_run);
-        Ok(Self {
+        Self {
             schema_version: FUNNEL_SCHEMA_VERSION,
-            snapshot_id: stage1.snapshot_id.clone(),
-            as_of: stage1.as_of.clone(),
+            snapshot_id,
+            as_of,
             policy_hash: stage1.policy_hash.clone(),
             survivor_issuers,
             survivor_tickers,
             filing_targets,
             run,
-        })
+        }
     }
 
     pub fn is_survivor_issuer(&self, issuer_id: &str) -> bool {
@@ -274,7 +280,18 @@ pub fn run_stage1_with_options(
         inputs.context,
         inputs.prior,
     )?;
-    let lookup = build_stage1_lookup(inputs.snapshot, inputs.policy);
+    run_stage1_from_run(inputs.snapshot, inputs.policy, &run, options)
+}
+
+/// Build a Stage 1 funnel result from a precomputed full-universe `F4Run`
+/// without evaluating the universe a second time.
+pub fn run_stage1_from_run(
+    snapshot: &Snapshot,
+    policy: &Policy,
+    run: &F4Run,
+    options: Stage1Options,
+) -> Result<Stage1FunnelResult> {
+    let lookup = build_stage1_lookup(snapshot, policy);
     let by_issuer = group_securities_by_issuer(&run.securities)?;
     let mut acc = Stage1Accumulator::with_capacity(by_issuer.len())?;
 
@@ -285,10 +302,10 @@ pub fn run_stage1_with_options(
     let telemetry = build_stage1_telemetry(run.securities.len(), &acc);
     Ok(Stage1FunnelResult {
         schema_version: FUNNEL_SCHEMA_VERSION,
-        snapshot_id: run.snapshot_id,
-        as_of: run.as_of,
-        policy_hash: run.policy_hash,
-        market: run.market,
+        snapshot_id: run.snapshot_id.clone(),
+        as_of: run.as_of.clone(),
+        policy_hash: run.policy_hash.clone(),
+        market: run.market.clone(),
         telemetry,
         survivors: acc.survivors,
         rejections: acc.rejections,
@@ -440,7 +457,7 @@ fn build_survivor(
     securities: &[&SecurityResult],
     options: Stage1Options,
 ) -> Result<Stage1Survivor> {
-    let tickers = collect_unique_tickers(securities)?;
+    let tickers = collect_unique_tickers(securities, options)?;
     let mut reasons = Vec::new();
     for security in securities {
         if is_stage1_survivor(security.status, options) {
@@ -459,13 +476,18 @@ fn build_survivor(
     })
 }
 
-fn collect_unique_tickers(securities: &[&SecurityResult]) -> Result<Vec<String>> {
+fn collect_unique_tickers(
+    securities: &[&SecurityResult],
+    options: Stage1Options,
+) -> Result<Vec<String>> {
     let mut tickers = Vec::new();
     tickers
         .try_reserve(securities.len())
         .map_err(|_| Error::Limit("stage1 tickers capacity".into()))?;
     for security in securities {
-        tickers.push(security.ticker.clone());
+        if is_stage1_survivor(security.status, options) {
+            tickers.push(security.ticker.clone());
+        }
     }
     tickers.sort();
     tickers.dedup();
@@ -578,7 +600,9 @@ pub fn run_stage2_survivor_review(
     inputs: &StageInputs<'_>,
     stage1: &Stage1FunnelResult,
 ) -> Result<Stage2Gate> {
-    if stage1.snapshot_id != inputs.snapshot_id || stage1.policy_hash != inputs.policy_hash {
+    let snapshot_matches = inputs.snapshot_id == stage1.snapshot_id
+        || inputs.snapshot.derived_from_snapshot.as_deref() == Some(stage1.snapshot_id.as_str());
+    if !snapshot_matches || stage1.policy_hash != inputs.policy_hash {
         return Err(Error::Integrity(
             "Stage 2 review requires a Stage 1 funnel result matching the snapshot and policy"
                 .into(),
@@ -593,7 +617,7 @@ pub fn run_stage2_survivor_review(
         inputs.context,
         inputs.prior,
     )?;
-    Stage2Gate::from_run(stage1, full_run)
+    Ok(Stage2Gate::from_validated_run(stage1, full_run))
 }
 
 fn is_stage1_survivor(status: F4Status, options: Stage1Options) -> bool {
@@ -969,23 +993,18 @@ mod tests {
             );
         }
 
-        let cpi_dates = [
-            "2021-12-31",
-            "2022-12-31",
-            "2023-12-31",
-            "2024-12-31",
-            "2025-12-31",
-            AS_OF,
-        ];
+        let mut cpi_observations = Vec::new();
+        for year in 2020..=2026_i32 {
+            for month in 1..=12_u8 {
+                cpi_observations.push(DatedObservation {
+                    date: format!("{year:04}-{month:02}-01"),
+                    value: val(Decimal::from(300), "index_1982_1984_100", None),
+                });
+            }
+        }
         let cpi_series = MacroSeries {
             series_id: "CPIAUCSL".into(),
-            observations: cpi_dates
-                .into_iter()
-                .map(|date| DatedObservation {
-                    date: date.into(),
-                    value: val(Decimal::from(300), "index_1982_1984_100", None),
-                })
-                .collect(),
+            observations: cpi_observations,
         };
         let ig_series = MacroSeries {
             series_id: "BAMLC0A0CMEY".into(),
@@ -1140,11 +1159,11 @@ mod tests {
             None,
         )?;
 
-        // Rejected TRAP* and EXCL issuers emit ReviewItems in the full run
-        // (e.g. explain_fcf_gap on TRP1, valuation_review on EXCL), while NANO
-        // is already kept out of Step 0 percentile ranking by min_investable_market_cap.
+        // Rejected ValueTrap issuers (TRP1) no longer emit orphan explain_fcf_gap
+        // ReviewItems, while circle-of-competence exclusions (EXCL) still emit
+        // valuation_review in the full run and NANO is kept out of Step 0 ranking.
         assert!(
-            full_run
+            !full_run
                 .review_items
                 .iter()
                 .any(|item| item.ticker == "TRP1")

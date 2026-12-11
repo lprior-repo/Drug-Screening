@@ -20,6 +20,7 @@ pub struct ReconciliationFinding {
     pub field: String,
     pub status: ReconciliationStatus,
 }
+type FieldSpecTuple<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, bool, bool);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReconciliationStatus {
@@ -138,6 +139,7 @@ fn reconcile_companyfacts_for_accession_inner(
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Source("SEC companyfacts facts object absent".into()))?;
     let us_gaap = facts.get("us-gaap").and_then(Value::as_object);
+    let ifrs_full = facts.get("ifrs-full").and_then(Value::as_object);
     let latest = issuer
         .annuals
         .iter()
@@ -159,72 +161,130 @@ fn reconcile_companyfacts_for_accession_inner(
             }),
         });
     };
-    let Some(us_gaap) = us_gaap else {
-        return Ok(ReconciliationReport {
-            fiscal_year: Some(annual.fiscal_year),
-            period_end: Some(annual.period_end.clone()),
-            findings: missing_all("SEC companyfacts has no us-gaap namespace"),
-        });
+    let (taxonomy, use_ifrs) = match (us_gaap, ifrs_full) {
+        (Some(map), _) => (map, false),
+        (None, Some(map)) => (map, true),
+        (None, None) => {
+            return Ok(ReconciliationReport {
+                fiscal_year: Some(annual.fiscal_year),
+                period_end: Some(annual.period_end.clone()),
+                findings: missing_all("SEC companyfacts has no us-gaap or ifrs-full namespace"),
+            });
+        }
     };
     let domestic_annual = issuer.filings.iter().any(|filing| {
         filing.report_date.as_deref() == Some(annual.period_end.as_str())
-            && matches!(filing.form.as_str(), "10-K" | "10-K/A")
+            && matches!(
+                filing.form.as_str(),
+                "10-K" | "10-K/A" | "10-KT" | "10-KT/A"
+            )
             && filing.filing_date.as_str() <= as_of
     });
     let currency_supported = annual.currency == "USD" || !domestic_annual;
+    let specs: [FieldSpecTuple<'_>; 6] = if use_ifrs {
+        [
+            (
+                "revenue",
+                &[("Revenue", ""), ("RevenueFromContractsWithCustomers", "")][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "operatingIncome",
+                &[("ProfitLossFromOperatingActivities", "")][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "netIncome",
+                &[
+                    ("ProfitLoss", ""),
+                    ("ProfitLossAttributableToOwnersOfParent", ""),
+                ][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "weightedAverageShsOutDil",
+                &[
+                    ("AdjustedWeightedAverageShares", ""),
+                    ("WeightedAverageShares", ""),
+                ][..],
+                "shares",
+                true,
+                false,
+            ),
+            ("totalDebt", &[][..], annual.currency.as_str(), false, true),
+            (
+                "cashAndCashEquivalents",
+                &[("CashAndCashEquivalents", "")][..],
+                annual.currency.as_str(),
+                false,
+                false,
+            ),
+        ]
+    } else {
+        [
+            (
+                "revenue",
+                &[
+                    ("RevenueFromContractWithCustomerExcludingAssessedTax", ""),
+                    ("RevenueFromContractWithCustomerIncludingAssessedTax", ""),
+                    ("Revenues", ""),
+                    ("SalesRevenueNet", ""),
+                    ("RegulatedAndUnregulatedOperatingRevenue", ""),
+                    ("RealEstateRevenueNet", ""),
+                ][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "operatingIncome",
+                &[("OperatingIncomeLoss", "")][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "netIncome",
+                &[("NetIncomeLoss", ""), ("ProfitLoss", "")][..],
+                annual.currency.as_str(),
+                true,
+                false,
+            ),
+            (
+                "weightedAverageShsOutDil",
+                &[
+                    ("WeightedAverageNumberOfDilutedSharesOutstanding", ""),
+                    ("WeightedAverageNumberOfShareOutstandingBasicAndDiluted", ""),
+                ][..],
+                "shares",
+                true,
+                false,
+            ),
+            ("totalDebt", &[][..], annual.currency.as_str(), false, true),
+            (
+                "cashAndCashEquivalents",
+                &[
+                    ("CashAndCashEquivalentsAtCarryingValue", ""),
+                    (
+                        "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+                        "",
+                    ),
+                    ("Cash", ""),
+                ][..],
+                annual.currency.as_str(),
+                false,
+                false,
+            ),
+        ]
+    };
     let mut findings = Vec::new();
-    for (field, concepts, unit, duration, combine) in [
-        (
-            "revenue",
-            &[
-                ("RevenueFromContractWithCustomerExcludingAssessedTax", ""),
-                ("Revenues", ""),
-                ("SalesRevenueNet", ""),
-            ][..],
-            annual.currency.as_str(),
-            true,
-            false,
-        ),
-        (
-            "operatingIncome",
-            &[("OperatingIncomeLoss", "")][..],
-            annual.currency.as_str(),
-            true,
-            false,
-        ),
-        (
-            "netIncome",
-            &[("NetIncomeLoss", ""), ("ProfitLoss", "")][..],
-            annual.currency.as_str(),
-            true,
-            false,
-        ),
-        (
-            "weightedAverageShsOutDil",
-            &[("WeightedAverageNumberOfDilutedSharesOutstanding", "")][..],
-            "shares",
-            true,
-            false,
-        ),
-        (
-            "totalDebt",
-            &[
-                ("LongTermDebtCurrent", ""),
-                ("LongTermDebtNoncurrent", ""),
-                ("ShortTermBorrowings", ""),
-            ][..],
-            annual.currency.as_str(),
-            false,
-            true,
-        ),
-        (
-            "cashAndCashEquivalents",
-            &[("CashAndCashEquivalentsAtCarryingValue", "")][..],
-            annual.currency.as_str(),
-            false,
-            false,
-        ),
-    ] {
+    for (field, concepts, unit, duration, is_debt) in specs {
         let feed = feed_value(annual, field);
         let query = FactQuery {
             unit,
@@ -234,10 +294,10 @@ fn reconcile_companyfacts_for_accession_inner(
             accession,
             strict_latest_conflicts,
         };
-        let (filing, filing_reason) = if combine {
-            sum_concepts(us_gaap, concepts, query)
+        let (filing, filing_reason) = if is_debt {
+            select_total_debt(taxonomy, use_ifrs, query)
         } else {
-            select_concepts(us_gaap, concepts, query)
+            select_concepts(taxonomy, concepts, query)
         };
         let filing = if unit != "shares" && !currency_supported {
             None
@@ -326,12 +386,109 @@ fn sum_concepts(
     (found.then_some(sum), None)
 }
 
+fn select_total_debt(
+    taxonomy: &serde_json::Map<String, Value>,
+    use_ifrs: bool,
+    query: FactQuery<'_>,
+) -> (Option<Decimal>, Option<String>) {
+    if use_ifrs {
+        let (sum, err) = sum_concepts(
+            taxonomy,
+            &[
+                ("NoncurrentPortionOfNoncurrentBorrowings", ""),
+                ("CurrentPortionOfNoncurrentBorrowings", ""),
+                ("ShorttermBorrowings", ""),
+            ],
+            query,
+        );
+        if sum.is_some() || err.is_some() {
+            return (sum, err);
+        }
+        return select_concepts(taxonomy, &[("Borrowings", "")], query);
+    }
+
+    let mut sum = Decimal::ZERO;
+    let mut found = false;
+    let (lt_noncurrent, lt_conflicted) = fact_value(taxonomy, "LongTermDebtNoncurrent", query);
+    if lt_conflicted {
+        return (
+            None,
+            Some("SEC companyfacts concept has conflicting values for this period".into()),
+        );
+    }
+    if let Some(amount) = lt_noncurrent {
+        sum = amount;
+        found = true;
+    }
+
+    let (lt_current, ltc_conflicted) = fact_value(taxonomy, "LongTermDebtCurrent", query);
+    if ltc_conflicted {
+        return (
+            None,
+            Some("SEC companyfacts concept has conflicting values for this period".into()),
+        );
+    }
+    let mut used_debt_current = false;
+    if let Some(amount) = lt_current {
+        let Some(next) = sum.checked_add(amount) else {
+            return (None, Some("SEC companyfacts sum overflowed".into()));
+        };
+        sum = next;
+        found = true;
+    } else {
+        let (debt_current, dc_conflicted) = fact_value(taxonomy, "DebtCurrent", query);
+        if dc_conflicted {
+            return (
+                None,
+                Some("SEC companyfacts concept has conflicting values for this period".into()),
+            );
+        }
+        if let Some(amount) = debt_current {
+            let Some(next) = sum.checked_add(amount) else {
+                return (None, Some("SEC companyfacts sum overflowed".into()));
+            };
+            sum = next;
+            found = true;
+            used_debt_current = true;
+        }
+    }
+
+    if !used_debt_current {
+        let (st_debt, st_err) = select_concepts(
+            taxonomy,
+            &[("ShortTermBorrowings", ""), ("CommercialPaper", "")],
+            query,
+        );
+        if st_err.is_some() {
+            return (None, st_err);
+        }
+        if let Some(amount) = st_debt {
+            let Some(next) = sum.checked_add(amount) else {
+                return (None, Some("SEC companyfacts sum overflowed".into()));
+            };
+            sum = next;
+            found = true;
+        }
+    }
+
+    if found {
+        return (Some(sum), None);
+    }
+    select_concepts(
+        taxonomy,
+        &[
+            ("LongTermDebt", ""),
+            ("LongTermDebtAndCapitalLeaseObligations", ""),
+        ],
+        query,
+    )
+}
+
 fn select_concepts(
     taxonomy: &serde_json::Map<String, Value>,
     concepts: &[(&str, &str)],
     query: FactQuery<'_>,
 ) -> (Option<Decimal>, Option<String>) {
-    let mut values = Vec::new();
     for (concept, _) in concepts {
         let (value, conflicted) = fact_value(taxonomy, concept, query);
         if conflicted {
@@ -340,22 +497,11 @@ fn select_concepts(
                 Some("SEC companyfacts concept has conflicting values for this period".into()),
             );
         }
-        if let Some(value) = value
-            && !values.contains(&value)
-        {
-            values.push(value);
+        if let Some(value) = value {
+            return (Some(value), None);
         }
     }
-    match values.as_slice() {
-        [] => (None, None),
-        [value] => (Some(*value), None),
-        _ => (
-            None,
-            Some(
-                "multiple SEC companyfacts concepts have conflicting values for this period".into(),
-            ),
-        ),
-    }
+    (None, None)
 }
 
 fn fact_value(
@@ -396,13 +542,11 @@ fn fact_value(
         let form = row.get("form").and_then(Value::as_str).unwrap_or("");
         if !matches!(
             form,
-            "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+            "10-K" | "10-K/A" | "10-KT" | "10-KT/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
         ) {
             continue;
         }
-        if row.get("fy").and_then(Value::as_i64) != Some(i64::from(query.annual.fiscal_year))
-            || row.get("fp").and_then(Value::as_str) != Some("FY")
-        {
+        if row.get("fp").and_then(Value::as_str) != Some("FY") {
             continue;
         }
         let valid_period = if query.duration {

@@ -8,6 +8,11 @@ use crate::model::{Dataset, FilingEvidence, RawPayload, sha256};
 
 use super::{FilingChoice, parse_date};
 
+struct ConsolidatedContext<'a> {
+    start: &'a str,
+    end: &'a str,
+}
+
 pub(super) struct FilingDocument<'a> {
     pub(super) hash: String,
     pub(super) filing: FilingChoice,
@@ -15,6 +20,8 @@ pub(super) struct FilingDocument<'a> {
     note: String,
     pub(super) no_common_dividends: Option<&'static str>,
     pub(super) html: &'a str,
+    consolidated_contexts: BTreeMap<&'a str, ConsolidatedContext<'a>>,
+    pub(super) monetary_units: BTreeMap<String, String>,
 }
 
 pub(super) fn filing_documents<'a>(
@@ -80,19 +87,97 @@ pub(super) fn filing_documents<'a>(
                 note: note.chars().take(4_500).collect(),
                 no_common_dividends: no_common_dividend_disclosure(&text),
                 html,
+                consolidated_contexts: parse_consolidated_contexts(html),
+                monetary_units: super::balance_html::monetary_units(html),
             },
         );
     }
     Ok(documents)
 }
 
+fn skipped_tag_close(after_lt: &str) -> Option<&'static str> {
+    for (open, close) in [
+        ("ix:header", "</ix:header>"),
+        ("head", "</head>"),
+        ("style", "</style>"),
+        ("script", "</script>"),
+    ] {
+        if let Some(prefix) = after_lt.get(..open.len())
+            && prefix.eq_ignore_ascii_case(open)
+            && after_lt
+                .as_bytes()
+                .get(open.len())
+                .is_some_and(|byte| matches!(byte, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+        {
+            return Some(close);
+        }
+    }
+    None
+}
+
+fn find_closing_tag_end(haystack: &str, closing: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = haystack.get(offset..)?.find("</") {
+        let pos = offset.checked_add(rel)?;
+        let end = pos.checked_add(closing.len())?;
+        if haystack
+            .get(pos..end)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(closing))
+        {
+            return Some(end);
+        }
+        offset = pos.checked_add(2)?;
+    }
+    None
+}
+
 fn leading_text(html: &str) -> String {
     // EDGAR notes use inline layout markup. Whitespace normalization allows
     // dates and prose spread over several elements to be compared literally.
     let mut text = String::new();
-    for segment in html.split('<').take(50_000) {
-        let Some((_, content)) = segment.split_once('>') else {
+    let mut cursor = html;
+    let mut tag_count: usize = 0;
+    while let Some(lt) = cursor.find('<') {
+        let Some(after_lt) = lt.checked_add(1).and_then(|start| cursor.get(start..)) else {
+            break;
+        };
+        if let Some(close_tag) = skipped_tag_close(after_lt) {
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let self_closing = gt
+                .checked_sub(1)
+                .and_then(|idx| after_lt.as_bytes().get(idx))
+                == Some(&b'/');
+            let Some(after_open) = gt.checked_add(1).and_then(|start| after_lt.get(start..)) else {
+                break;
+            };
+            if self_closing {
+                cursor = after_open;
+                continue;
+            }
+            let Some(close_end) = find_closing_tag_end(after_open, close_tag) else {
+                break;
+            };
+            cursor = after_open.get(close_end..).unwrap_or("");
             continue;
+        }
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > 50_000 {
+            break;
+        }
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let Some(after_gt) = gt.checked_add(1).and_then(|start| after_lt.get(start..)) else {
+            break;
+        };
+        let (content, next_cursor) = match after_gt.find('<') {
+            Some(next_lt) => (
+                after_gt.get(..next_lt).unwrap_or(""),
+                after_gt.get(next_lt..).unwrap_or(""),
+            ),
+            None => (after_gt, ""),
         };
         if !content.is_empty() {
             text.push(' ');
@@ -101,6 +186,7 @@ fn leading_text(html: &str) -> String {
         if text.len() > 120_000 {
             break;
         }
+        cursor = next_cursor;
     }
     text.replace("&#160;", " ")
         .replace("&nbsp;", " ")
@@ -283,7 +369,7 @@ pub(super) fn resolved_notice(
     period_end: &str,
 ) -> bool {
     filings.iter().any(|filing| {
-        filing.filing_date == notice.filing_date
+        filing.filing_date >= notice.filing_date
             && documents
                 .get(&filing.accession)
                 .is_some_and(|document| document.restates(period_end))
@@ -342,12 +428,9 @@ impl FilingDocument<'_> {
             return None;
         }
         if tag_attribute(tag, "format").is_some_and(|format| {
-            !matches!(
-                format,
-                "ixt:num-dot-decimal" | "ixt:numdotdecimal" | "ixt-sec:num-dot-decimal"
-            )
-        }) || tag_attribute(tag, "sign").is_some_and(|sign| sign == "-")
-        {
+            let local = format.rsplit_once(':').map_or(format, |(_, local)| local);
+            !matches!(local, "num-dot-decimal" | "numdotdecimal")
+        }) {
             return None;
         }
         let context = tag_attribute(tag, "contextRef")?;
@@ -435,42 +518,29 @@ impl FilingDocument<'_> {
             }
         }
         let raw = Decimal::from_str_exact(&number.trim().replace(',', "")).ok()?;
+        let raw = if tag_attribute(tag, "sign") == Some("-") {
+            raw.checked_mul(Decimal::NEGATIVE_ONE)?
+        } else {
+            raw
+        };
         let inline_scale =
             tag_attribute(tag, "scale").map_or(Some(0), |value| value.parse().ok())?;
+        let element_id = tag_attribute(tag, "id")
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| format!("offset-{element_start}"), str::to_owned);
         Some(StatementFact {
             raw,
             inline_scale,
             header,
-            element_id: tag_attribute(tag, "id")?.into(),
+            element_id,
             row_offset: row_start,
         })
     }
 
     fn consolidated_context(&self, id: &str, start: &str, end: &str) -> bool {
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return false;
-        }
-        let mut cursor = self.html;
-        while let Some((_, rest)) = cursor.split_once("<xbrli:context") {
-            let Some((open_tag, after_open)) = rest.split_once('>') else {
-                return false;
-            };
-            let Some((context, after_close)) = after_open.split_once("</xbrli:context>") else {
-                return false;
-            };
-            if tag_attribute(open_tag, "id") == Some(id) {
-                return !context.contains("<xbrli:segment")
-                    && !context.contains("<xbrli:scenario")
-                    && context.contains(&format!("<xbrli:startDate>{start}</xbrli:startDate>"))
-                    && context.contains(&format!("<xbrli:endDate>{end}</xbrli:endDate>"));
-            }
-            cursor = after_close;
-        }
-        false
+        self.consolidated_contexts
+            .get(id)
+            .is_some_and(|ctx| ctx.start == start && ctx.end == end)
     }
 }
 
@@ -490,10 +560,51 @@ fn cashflow_section(text: &str) -> Option<&str> {
         .map(|(_, section)| section)
 }
 
+fn parse_consolidated_contexts<'a>(html: &'a str) -> BTreeMap<&'a str, ConsolidatedContext<'a>> {
+    let mut contexts = BTreeMap::new();
+    let mut cursor = html;
+    while let Some((_, rest)) = cursor.split_once("<xbrli:context") {
+        let Some((open_tag, after_open)) = rest.split_once('>') else {
+            break;
+        };
+        let Some((context, after_close)) = after_open.split_once("</xbrli:context>") else {
+            break;
+        };
+        cursor = after_close;
+        if context.contains("<xbrli:segment") || context.contains("<xbrli:scenario") {
+            continue;
+        }
+        let Some(id) = tag_attribute(open_tag, "id") else {
+            continue;
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            continue;
+        }
+        let Some(start) = context
+            .split_once("<xbrli:startDate>")
+            .and_then(|(_, tail)| tail.split_once("</xbrli:startDate>"))
+            .map(|(value, _)| value.trim())
+        else {
+            continue;
+        };
+        let Some(end) = context
+            .split_once("<xbrli:endDate>")
+            .and_then(|(_, tail)| tail.split_once("</xbrli:endDate>"))
+            .map(|(value, _)| value.trim())
+        else {
+            continue;
+        };
+        contexts.insert(id, ConsolidatedContext { start, end });
+    }
+    contexts
+}
+
 fn tag_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
-    let key = format!(" {attribute}=\"");
-    let (_, tail) = tag.split_once(&key)?;
-    tail.split_once('"').map(|(value, _)| value)
+    super::balance_html::attribute(tag, attribute)
 }
 
 #[cfg(test)]
@@ -502,11 +613,11 @@ mod payout_tests {
 
     #[test]
     fn annual_amendment_scope_handles_encoded_apostrophes_and_proxy_language() {
-        let filing = FilingChoice {
-            filing_date: "2026-02-04".into(),
-            form: "10-K/A".into(),
-            accession: "0000000001-26-000021".into(),
-        };
+        let filing = FilingChoice::new(
+            "2026-02-04".into(),
+            "10-K/A".into(),
+            "0000000001-26-000021".into(),
+        );
         let cases = [
             (
                 "<p>Solely for the purpose of correcting the Management&#8217;s Discussion and Analysis. This amendment does not amend, update or change any other disclosures.</p>",
@@ -533,6 +644,8 @@ mod payout_tests {
                 note: leading_text(html),
                 no_common_dividends: None,
                 html,
+                consolidated_contexts: parse_consolidated_contexts(html),
+                monetary_units: BTreeMap::new(),
             };
             assert_eq!(document.leaves_financial_statements_unchanged(), unchanged);
         }
@@ -606,6 +719,8 @@ mod payout_tests {
             note: "our previously issued financial statements for the year ended december 31, 2024 should no longer be relied upon. this filing includes restated consolidated financial statements as of and for the year ended december 31, 2024.".into(),
             no_common_dividends: None,
             html: "",
+            consolidated_contexts: BTreeMap::new(),
+            monetary_units: BTreeMap::new(),
         };
         let documents = BTreeMap::from([(filing_2025.accession.clone(), doc)]);
         assert!(resolved_notice(&documents, &filings, &notice, "2024-12-31"));

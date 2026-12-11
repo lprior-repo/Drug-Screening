@@ -17,8 +17,8 @@ EXTENDS Naturals
 \*     hurdleBps              -> src/sources/macro_valuation.rs::MacroValuationSummary::fcf_yield_hurdle & src/filter4.rs::MarketContext::fcf_yield_hurdle
 \*     dgs3moState, dtb3State -> src/filter4.rs::market_context (DGS3MO / DTB3 observation age: Absent | Stale | Fresh | Future)
 \*     tbillSeries            -> src/filter4.rs::MarketContext::tbill_series ("DGS3MO" | "DTB3"; defaults to "DGS3MO" when both absent at src/filter4.rs:1114;
-\*                               note: TbillFallbackOrderSoundness models src/filter4.rs::market_context [DGS3MO primary -> DTB3 fallback],
-\*                               whereas src/sources/macro_valuation.rs::resolve_tbill_observation checks DTB3 first -> DGS3MO fallback)
+\*                               note: both src/filter4.rs::market_context and src/sources/macro_valuation.rs::resolve_tbill_observation
+\*                               check DGS3MO first -> DTB3 fallback)
 \*     tbillFresh             -> src/filter4.rs::MarketContext::tbill_3m.is_some()
 \*     ownerCapeHigh          -> src/filter4.rs::OwnerInputs::cape (display-only CLI override; never triggers defensive)
 \*     ownerCapeDisplay       -> src/filter4.rs::MarketContext::owner_cape (cape_used.or(owner.cape))

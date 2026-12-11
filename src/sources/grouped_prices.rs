@@ -6,7 +6,7 @@
 //! strictly distinct; a raw close is never silently copied into
 //! `split_adjusted_close`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rust_decimal::Decimal;
@@ -26,7 +26,7 @@ use super::{
 };
 
 pub const MAX_GROUPED_ROWS: usize = 30_000;
-pub const MAX_US_BATCH_TICKERS: usize = 10_000;
+pub const MAX_US_BATCH_TICKERS: usize = 15_000;
 pub const SYMBOLS_PER_QUERY: usize = 100;
 
 const MAX_CSV_COLUMNS: usize = 64;
@@ -569,6 +569,13 @@ pub fn apply_verified_splits(
     compute_split_adjusted_close(raw_close, &applicable)
 }
 
+fn split_adjusted_close_agrees(existing: Decimal, adjusted: Decimal) -> bool {
+    let tolerance = Decimal::new(5, 3);
+    existing
+        .checked_sub(adjusted)
+        .is_some_and(|diff| diff.abs() <= tolerance)
+}
+
 /// Applies a verified complete split schedule to rows belonging to `ticker`
 /// when `split_adjusted_close` was omitted, or verifies agreement if present.
 pub fn apply_verified_splits_to_rows(
@@ -582,7 +589,7 @@ pub fn apply_verified_splits_to_rows(
     for row in rows.iter_mut().filter(|r| r.ticker == target) {
         let adjusted = apply_verified_splits(row.raw_close, &row.date, as_of, splits, coverage)?;
         match row.split_adjusted_close {
-            Some(existing) if existing != adjusted => {
+            Some(existing) if !split_adjusted_close_agrees(existing, adjusted) => {
                 return Err(Error::Integrity(format!(
                     "feed split_adjusted_close disagrees with verified split schedule for {} on {}",
                     row.ticker, row.date
@@ -591,6 +598,132 @@ pub fn apply_verified_splits_to_rows(
             Some(_) => {}
             None => row.split_adjusted_close = Some(adjusted),
         }
+    }
+    Ok(())
+}
+
+struct ValidatedSplitSchedule<'a> {
+    from_date: &'a str,
+    splits: Vec<(&'a str, Decimal, Decimal)>,
+}
+
+fn build_verified_split_index<'a>(
+    verified_splits: &'a BTreeMap<String, (Vec<Split>, SplitHistoryCoverage)>,
+    as_of: &str,
+) -> Result<HashMap<String, ValidatedSplitSchedule<'a>>> {
+    validate_date(as_of)?;
+    let mut indexed = HashMap::new();
+    indexed
+        .try_reserve(verified_splits.len())
+        .map_err(|_| Error::Limit("verified split index allocation".into()))?;
+    for (raw_ticker, (splits, coverage)) in verified_splits {
+        let normalized = normalize_requested_ticker(raw_ticker)?;
+        let key = canonical_symbol_key(&normalized);
+        if !coverage.complete {
+            return Err(Error::Integrity(
+                "cannot derive split_adjusted_close without verified complete split-history coverage"
+                    .into(),
+            ));
+        }
+        let from_date = coverage.from_date.as_deref().ok_or_else(|| {
+            Error::Integrity("verified split-history coverage requires from_date".into())
+        })?;
+        validate_date(from_date)?;
+        validate_date(&coverage.through_date)?;
+        if coverage.through_date.as_str() < as_of {
+            return Err(Error::Integrity(
+                "split-history coverage does not span [row_date, as_of]".into(),
+            ));
+        }
+        if splits.len() > MAX_SPLITS_PER_TICKER {
+            return Err(Error::Limit(
+                "verified split schedule exceeds MAX_SPLITS_PER_TICKER".into(),
+            ));
+        }
+        let mut seen_dates = BTreeSet::new();
+        let mut validated = Vec::new();
+        validated
+            .try_reserve(splits.len())
+            .map_err(|_| Error::Limit("validated splits allocation".into()))?;
+        for split in splits {
+            validate_date(&split.date)?;
+            if !seen_dates.insert(split.date.as_str()) {
+                return Err(Error::Integrity(format!(
+                    "duplicate split date {} in verified schedule",
+                    split.date
+                )));
+            }
+            let num = split
+                .numerator
+                .amount()
+                .filter(|v| *v > Decimal::ZERO)
+                .ok_or_else(|| {
+                    Error::Integrity(format!("split {} lacks positive numerator", split.date))
+                })?;
+            let den = split
+                .denominator
+                .amount()
+                .filter(|v| *v > Decimal::ZERO)
+                .ok_or_else(|| {
+                    Error::Integrity(format!("split {} lacks positive denominator", split.date))
+                })?;
+            if split.date.as_str() <= as_of {
+                validated.push((split.date.as_str(), num, den));
+            }
+        }
+        validated.sort_by(|a, b| a.0.cmp(b.0));
+        if indexed
+            .insert(
+                key,
+                ValidatedSplitSchedule {
+                    from_date,
+                    splits: validated,
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::Invalid(format!(
+                "ambiguous verified split schedules for canonical ticker {normalized}"
+            )));
+        }
+    }
+    Ok(indexed)
+}
+
+fn apply_indexed_split_to_row(
+    row: &mut GroupedDailyRow,
+    as_of: &str,
+    schedule: &ValidatedSplitSchedule<'_>,
+) -> Result<()> {
+    if row.raw_close <= Decimal::ZERO {
+        return Err(Error::Invalid(
+            "raw_close must be positive for split adjustment".into(),
+        ));
+    }
+    if row.date.as_str() > as_of {
+        return Err(Error::Invalid(
+            "row_date cannot follow as_of during split adjustment".into(),
+        ));
+    }
+    if schedule.from_date > row.date.as_str() {
+        return Err(Error::Integrity(
+            "split-history coverage does not span [row_date, as_of]".into(),
+        ));
+    }
+    let start_idx = schedule
+        .splits
+        .partition_point(|(split_date, _, _)| *split_date <= row.date.as_str());
+    let applicable = schedule.splits.get(start_idx..).unwrap_or(&[]);
+    let adjusted = compute_split_adjusted_close(row.raw_close, applicable)?;
+    match row.split_adjusted_close {
+        Some(existing) if !split_adjusted_close_agrees(existing, adjusted) => {
+            return Err(Error::Integrity(format!(
+                "feed split_adjusted_close disagrees with verified split schedule for {} on {}",
+                row.ticker, row.date
+            )));
+        }
+        Some(_) => {}
+        None => row.split_adjusted_close = Some(adjusted),
     }
     Ok(())
 }
@@ -660,17 +793,25 @@ fn collect_grouped_daily_rows(
     as_of: &str,
     verified_splits: Option<&BTreeMap<String, (Vec<Split>, SplitHistoryCoverage)>>,
 ) -> Result<BTreeMap<String, BTreeMap<String, GroupedDailyRow>>> {
+    let split_index = verified_splits
+        .map(|schedules| build_verified_split_index(schedules, as_of))
+        .transpose()?;
     let mut by_ticker: BTreeMap<String, BTreeMap<String, GroupedDailyRow>> = BTreeMap::new();
     for payload in payloads {
-        let mut parsed = parse_payload_with_index(payload, index)?;
-        parsed.retain(|row| row.date.as_str() <= as_of);
-        if let Some(schedules) = verified_splits {
-            for (ticker, (splits, coverage)) in schedules {
-                apply_verified_splits_to_rows(&mut parsed, ticker, as_of, splits, coverage)?;
+        let parsed = parse_payload_with_index(payload, index)?;
+        for row in parsed {
+            if row.date.as_str() <= as_of {
+                merge_grouped_daily_row(&mut by_ticker, row)?;
             }
         }
-        for row in parsed {
-            merge_grouped_daily_row(&mut by_ticker, row)?;
+    }
+    if let Some(split_index) = &split_index {
+        for (ticker, dated_rows) in &mut by_ticker {
+            if let Some(schedule) = split_index.get(&canonical_symbol_key(ticker)) {
+                for row in dated_rows.values_mut() {
+                    apply_indexed_split_to_row(row, as_of, schedule)?;
+                }
+            }
         }
     }
     Ok(by_ticker)
@@ -995,7 +1136,7 @@ fn chunk_ordered_batches(ordered: &[String]) -> Result<Vec<Vec<String>>> {
     Ok(batches)
 }
 
-/// Deduplicates and sorts valid tickers up to `MAX_US_BATCH_TICKERS` (10,000),
+/// Deduplicates and sorts valid tickers up to `MAX_US_BATCH_TICKERS` (15,000),
 /// then chunks them deterministically into batches of `SYMBOLS_PER_QUERY` (100).
 pub fn plan_alpaca_batches(tickers: &[String]) -> Result<BatchPlan> {
     if tickers.len() > MAX_US_BATCH_TICKERS {
@@ -1092,7 +1233,7 @@ fn resolve_csv_columns(headers: &csv::StringRecord) -> Result<CsvColumns> {
             "ticker" | "symbol" => set_unique_col(&mut ticker, idx, "ticker")?,
             "date" => set_unique_col(&mut date, idx, "date")?,
             "close" | "raw_close" => set_unique_col(&mut raw_close, idx, "close")?,
-            "split_adjusted_close" | "adj_close" | "adjusted_close" => {
+            "split_adjusted_close" => {
                 set_unique_col(&mut split_adjusted_close, idx, "split_adjusted_close")?;
             }
             "volume" => set_unique_col(&mut volume, idx, "volume")?,
@@ -1131,7 +1272,14 @@ fn parse_positive_decimal_text(text: &str, label: &str) -> Result<Decimal> {
         )));
     }
     let value = Decimal::from_str_exact(trimmed)
-        .map_err(|_| Error::Source(format!("grouped-daily {label} is not a valid decimal")))?;
+        .ok()
+        .or_else(|| {
+            trimmed
+                .contains(['e', 'E'])
+                .then(|| Decimal::from_scientific(trimmed).ok())
+                .flatten()
+        })
+        .ok_or_else(|| Error::Source(format!("grouped-daily {label} is not a valid decimal")))?;
     if value <= Decimal::ZERO {
         return Err(Error::Source(format!(
             "grouped-daily {label} must be strictly positive"
@@ -1194,21 +1342,11 @@ fn json_split_adjusted_close(
     object: &serde_json::Map<String, Value>,
     line_num: u64,
 ) -> Result<Option<Decimal>> {
-    let mut resolved = None;
-    for key in ["split_adjusted_close", "adj_close", "adjusted_close"] {
-        if let Some(candidate) = json_optional_decimal(object.get(key), key, line_num)? {
-            match resolved {
-                Some(existing) if existing != candidate => {
-                    return Err(Error::Source(format!(
-                        "grouped-daily JSONL line {line_num} has conflicting split-adjusted close fields"
-                    )));
-                }
-                Some(_) => {}
-                None => resolved = Some(candidate),
-            }
-        }
-    }
-    Ok(resolved)
+    json_optional_decimal(
+        object.get("split_adjusted_close"),
+        "split_adjusted_close",
+        line_num,
+    )
 }
 
 fn json_optional_decimal(
@@ -1743,7 +1881,9 @@ BRK-A,2026-12-04,712500.00,712500.00,1500,USD
             Some("T5999")
         );
 
-        let too_many: Vec<String> = (0..10_001_usize).map(|idx| format!("X{idx:05}")).collect();
+        let too_many: Vec<String> = (0..MAX_US_BATCH_TICKERS.saturating_add(1))
+            .map(|idx| format!("X{idx:05}"))
+            .collect();
         assert!(matches!(
             plan_alpaca_batches(&too_many),
             Err(Error::Limit(_))

@@ -8,6 +8,12 @@ fn cli(store: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
         .arg("--store")
         .arg(store)
         .args(args)
+        .env_remove("FMP_API_KEY")
+        .env_remove("FRED_API_KEY")
+        .env_remove("SEC_USER_AGENT")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
         .output()?;
     assert!(
         output.status.success(),
@@ -24,11 +30,33 @@ fn operator_reported_ffo_has_verifiable_provenance_and_sector_value() -> Result<
     let store = dir.path().join("store");
     let input = dir.path().join("facts.json");
     let pol = dir.path().join("policy.toml");
-    let facts:Vec<_>=(2015..=2025).map(|year|json!({
-        "field":"fundsFromOperations","currency":"USD","period_end":format!("{year}-12-31"),
-        "amount":"20000000","report_url":"https://example.invalid/synthetic-ffo","location":"invented reconciliation table, row 12",
-        "quote":"Synthetic funds from operations (USD) 20,000,000"
-    })).collect();
+    let ffo_by_year: [(i32, i64); 11] = [
+        (2015, 14_000_000),
+        (2016, 18_500_000),
+        (2017, 16_000_000),
+        (2018, 22_500_000),
+        (2019, 19_000_000),
+        (2020, 15_500_000),
+        (2021, 24_000_000),
+        (2022, 21_500_000),
+        (2023, 26_000_000),
+        (2024, 23_000_000),
+        (2025, 28_500_000),
+    ];
+    let facts: Vec<_> = ffo_by_year
+        .iter()
+        .map(|(year, amount)| {
+            json!({
+                "field": "fundsFromOperations",
+                "currency": "USD",
+                "period_end": format!("{year}-12-31"),
+                "amount": amount.to_string(),
+                "report_url": "https://example.invalid/synthetic-ffo",
+                "location": "invented reconciliation table, row 12",
+                "quote": format!("Synthetic funds from operations (USD) {amount}")
+            })
+        })
+        .collect();
     fs::write(
         &input,
         serde_json::to_vec(&json!({"issuer_id":"cik:0000000002","facts":facts}))?,
@@ -107,8 +135,11 @@ fn operator_reported_ffo_has_verifiable_provenance_and_sector_value() -> Result<
         .ok_or("FFO start year underflow")?
         .checked_add(1)
         .ok_or("FFO start year")?;
-    let mut inflation_factors = Decimal::ZERO;
-    for year in first_year..=2025 {
+    let mut real_ffo_sum = Decimal::ZERO;
+    for (year, nominal) in ffo_by_year {
+        if year < first_year || year > 2025 {
+            continue;
+        }
         let prefix = format!("{year:04}-12-");
         let end = series
             .observations
@@ -118,19 +149,27 @@ fn operator_reported_ffo_has_verifiable_provenance_and_sector_value() -> Result<
         let factor = current
             .checked_div(trailing_mean(&series.observations, end)?)
             .ok_or("CPI factor")?;
-        inflation_factors = inflation_factors
-            .checked_add(factor)
-            .ok_or("inflation factor sum")?;
+        let real_ffo = Decimal::from(nominal)
+            .checked_mul(factor)
+            .ok_or("real FFO")?;
+        real_ffo_sum = real_ffo_sum.checked_add(real_ffo).ok_or("real FFO sum")?;
     }
-    let mean_factor = inflation_factors
+    let normalized_ffo = real_ffo_sum
         .checked_div(Decimal::from(policy.data.target_annual_years))
-        .ok_or("mean inflation factor")?;
-    // The source contributes the same $20m nominal FFO for every target year,
-    // so real normalization scales the existing $17 nominal sector value by
-    // the independently calculated mean CPI restatement factor.
-    let expected = Decimal::from(17)
-        .checked_mul(mean_factor)
-        .ok_or("expected sector value")?;
+        .ok_or("normalized FFO")?;
+    let maintained_ffo = normalized_ffo
+        .checked_mul(
+            Decimal::ONE
+                .checked_sub(policy.valuation.reit_maintenance_allowance)
+                .ok_or("maintenance factor")?,
+        )
+        .ok_or("maintained FFO")?;
+    let equity_value = maintained_ffo
+        .checked_div(policy.valuation.sector_discount_rate)
+        .ok_or("REIT equity value")?;
+    let expected = equity_value
+        .checked_div(Decimal::from(10_000_000))
+        .ok_or("expected sector value per share")?;
     assert!(
         actual
             .checked_sub(expected)

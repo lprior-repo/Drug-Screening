@@ -6,7 +6,7 @@ use rust_decimal::Decimal;
 
 use super::{
     FactValue, FieldValue, FilingChoice,
-    balance_html::{attribute, inline_amount, monetary_units, rendered_text, valid_identifier},
+    balance_html::{attribute, inline_amount, rendered_text, valid_identifier},
     documents::FilingDocument,
     parse_date, valid_duration,
 };
@@ -349,7 +349,7 @@ fn statements(
     if contexts.is_empty() {
         return Vec::new();
     }
-    let units = monetary_units(document.html);
+    let units = &document.monetary_units;
     document
         .html
         .split("<table")
@@ -361,7 +361,7 @@ fn statements(
                 && table.contains("NetCashProvidedByUsedInInvestingActivities")
                 && table.contains("NetCashProvidedByUsedInFinancingActivities")
         })
-        .flat_map(|table| parse_table(table, document, &contexts, &units))
+        .flat_map(|table| parse_table(table, document, &contexts, units))
         .collect()
 }
 
@@ -377,9 +377,15 @@ fn parse_table(
             continue;
         };
         let label = row
-            .split_once('>')
-            .and_then(|(_, cells)| cells.split_once("</td>"))
-            .map_or_else(String::new, |(cell, _)| rendered_text(cell));
+            .split("<td")
+            .skip(1)
+            .find_map(|cell| {
+                let (_, body) = cell.split_once('>')?;
+                let (body, _) = body.split_once("</td>").unwrap_or((body, ""));
+                let text = rendered_text(body);
+                text.chars().any(char::is_alphabetic).then_some(text)
+            })
+            .unwrap_or_default();
         for cell in row.split("<ix:nonFraction").skip(1) {
             let Some((context, currency, fact, kind)) =
                 tagged_fact(cell, &label, document, contexts, units)

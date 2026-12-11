@@ -3,7 +3,10 @@
 //! This module has no I/O or clock access. Source field names intentionally match
 //! the provider-normalized annual records in `sources::fmp`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use time::format_description::BorrowedFormatItem;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -219,6 +222,166 @@ impl NumericSemantics {
     }
 }
 
+pub(super) struct ScreenIndex<'a> {
+    issuers_by_id: BTreeMap<&'a str, (usize, &'a Issuer)>,
+    securities_by_issuer: BTreeMap<&'a str, Vec<&'a Security>>,
+    share_basis_gap_subjects: BTreeSet<&'a str>,
+    cpi_trailing_12m: BTreeMap<(i32, u8), Decimal>,
+    latest_cpi_mean: Option<Decimal>,
+    latest_ig_yield: Option<Decimal>,
+}
+
+impl<'a> ScreenIndex<'a> {
+    fn build(snapshot: &'a Snapshot, policy: &Policy) -> Result<Self> {
+        let issuers_by_id = snapshot
+            .issuers
+            .iter()
+            .enumerate()
+            .map(|(idx, issuer)| (issuer.id.as_str(), (idx, issuer)))
+            .collect();
+        let mut securities_by_issuer: BTreeMap<&'a str, Vec<&'a Security>> = BTreeMap::new();
+        for security in &snapshot.securities {
+            securities_by_issuer
+                .entry(security.issuer_id.as_str())
+                .or_default()
+                .push(security);
+        }
+        let share_basis_gap_subjects = snapshot
+            .gaps
+            .iter()
+            .filter(|gap| gap.code == "share_basis_unverified")
+            .filter_map(|gap| gap.subject.as_deref())
+            .collect();
+        let (cpi_trailing_12m, latest_cpi_mean) =
+            build_cpi_trailing_12m(snapshot, &policy.data.cpi_series, &snapshot.as_of)?;
+        let latest_ig_yield = latest_yield(snapshot);
+        Ok(Self {
+            issuers_by_id,
+            securities_by_issuer,
+            share_basis_gap_subjects,
+            cpi_trailing_12m,
+            latest_cpi_mean,
+            latest_ig_yield,
+        })
+    }
+
+    pub(super) fn securities_for(&self, issuer_id: &str) -> &[&'a Security] {
+        self.securities_by_issuer
+            .get(issuer_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn equivalent_class_basis(&self, issuer_id: &str) -> bool {
+        equivalent_class_basis_for_members(self.securities_for(issuer_id).iter().copied())
+    }
+
+    pub(super) fn cpi_mean(&self, year: i32, month: u8) -> Option<Decimal> {
+        self.cpi_trailing_12m.get(&(year, month)).copied()
+    }
+
+    pub(super) fn latest_cpi_mean(&self) -> Option<Decimal> {
+        self.latest_cpi_mean
+    }
+
+    fn issuer_index(&self, issuer_id: &str) -> Option<usize> {
+        self.issuers_by_id.get(issuer_id).map(|(idx, _)| *idx)
+    }
+
+    fn has_share_basis_gap(&self, issuer_id: &str) -> bool {
+        self.share_basis_gap_subjects.contains(issuer_id)
+    }
+}
+
+struct ScreenContext<'a> {
+    snapshot: &'a Snapshot,
+    policy: &'a Policy,
+    semantics: NumericSemantics,
+    index: &'a ScreenIndex<'a>,
+}
+type CpiTrailing12m = (BTreeMap<(i32, u8), Decimal>, Option<Decimal>);
+
+fn build_cpi_trailing_12m(
+    snapshot: &Snapshot,
+    series_id: &str,
+    as_of: &str,
+) -> Result<CpiTrailing12m> {
+    let mut table = BTreeMap::new();
+    let Some(series) = snapshot
+        .macro_series
+        .iter()
+        .find(|item| item.series_id == series_id)
+    else {
+        return Ok((table, None));
+    };
+    if series.observations.len() > 25_000 {
+        return Err(Error::Limit("CPI observation bound".into()));
+    }
+    for (end, observation) in series.observations.iter().enumerate() {
+        let Some(ym) = year_month(&observation.date) else {
+            continue;
+        };
+        let Some(start) = end.checked_sub(11) else {
+            table.remove(&ym);
+            continue;
+        };
+        let Some(window) = series.observations.get(start..=end) else {
+            table.remove(&ym);
+            continue;
+        };
+        if window.len() != 12 || window.iter().any(|item| item.value.amount().is_none()) {
+            table.remove(&ym);
+            continue;
+        }
+        let mut consecutive = true;
+        let mut previous_month: Option<i32> = None;
+        for item in window {
+            let Some((obs_year, obs_month)) = year_month(&item.date) else {
+                consecutive = false;
+                break;
+            };
+            let Some(ordinal) = obs_year
+                .checked_mul(12)
+                .and_then(|base| base.checked_add(i32::from(obs_month)))
+            else {
+                return Err(Error::Invalid("CPI month ordinal overflow".into()));
+            };
+            if previous_month.is_some_and(|previous| ordinal != previous.saturating_add(1)) {
+                consecutive = false;
+                break;
+            }
+            previous_month = Some(ordinal);
+        }
+        if !consecutive {
+            table.remove(&ym);
+            continue;
+        }
+        let total = window
+            .iter()
+            .filter_map(|item| item.value.amount())
+            .try_fold(Decimal::ZERO, |acc, value| acc.checked_add(value))
+            .ok_or_else(|| Error::Invalid("CPI average overflow".into()))?;
+        let mean = total
+            .checked_div(Decimal::from(12))
+            .ok_or_else(|| Error::Invalid("CPI average overflow".into()))?;
+        table.insert(ym, mean);
+    }
+    let latest = series
+        .observations
+        .iter()
+        .rev()
+        .find(|item| item.date.as_str() <= as_of && item.value.amount().is_some())
+        .and_then(|last| year_month(&last.date))
+        .and_then(|ym| table.get(&ym).copied());
+    Ok((table, latest))
+}
+
+fn iso_date_format() -> Option<&'static [BorrowedFormatItem<'static>]> {
+    static FORMAT: OnceLock<Option<Vec<BorrowedFormatItem<'static>>>> = OnceLock::new();
+    FORMAT
+        .get_or_init(|| time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok())
+        .as_deref()
+}
+
 fn screen_with_semantics(
     snapshot: &Snapshot,
     policy: &Policy,
@@ -231,16 +394,19 @@ fn screen_with_semantics(
     {
         return Err(Error::Limit("numeric screener input count".into()));
     }
+    let index = ScreenIndex::build(snapshot, policy)?;
+    let ctx = ScreenContext {
+        snapshot,
+        policy,
+        semantics,
+        index: &index,
+    };
     let mut result = Vec::new();
     result
         .try_reserve(snapshot.securities.len())
         .map_err(|_| Error::Limit("numeric result allocation".into()))?;
     for security in &snapshot.securities {
-        let Some(issuer) = snapshot
-            .issuers
-            .iter()
-            .find(|item| item.id == security.issuer_id)
-        else {
+        let Some(&(_, issuer)) = index.issuers_by_id.get(security.issuer_id.as_str()) else {
             return Err(Error::Integrity(format!(
                 "security {} has no issuer",
                 security.ticker
@@ -258,24 +424,10 @@ fn screen_with_semantics(
                     .iter()
                     .filter_map(crate::model::SecAnnualRecord::as_annual_record)
                     .collect();
-                screen_one(
-                    &basis_issuer,
-                    security,
-                    snapshot,
-                    policy,
-                    semantics,
-                    effective_policy_hash,
-                )
+                screen_one(&basis_issuer, security, &ctx, effective_policy_hash)
             }
         } else {
-            screen_one(
-                issuer,
-                security,
-                snapshot,
-                policy,
-                semantics,
-                effective_policy_hash,
-            )
+            screen_one(issuer, security, &ctx, effective_policy_hash)
         } {
             Ok(row) => row,
             Err(error) => failed_metrics(security, &error.to_string()),
@@ -444,7 +596,7 @@ fn annual_window_comparable(issuer: &Issuer, window: usize) -> bool {
     {
         return false;
     }
-    let Ok(format) = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]") else {
+    let Some(format) = iso_date_format() else {
         return false;
     };
     for pair in records.collect::<Vec<_>>().windows(2) {
@@ -458,8 +610,8 @@ fn annual_window_comparable(issuer: &Issuer, window: usize) -> bool {
             return false;
         }
         let (Ok(start), Ok(end)) = (
-            time::Date::parse(&earlier.period_end, &format),
-            time::Date::parse(&later.period_end, &format),
+            time::Date::parse(&earlier.period_end, format),
+            time::Date::parse(&later.period_end, format),
         ) else {
             return false;
         };
@@ -495,11 +647,13 @@ fn split_history_usable(snapshot: &Snapshot, security: &Security) -> bool {
 fn screen_one(
     issuer: &Issuer,
     security: &Security,
-    snapshot: &Snapshot,
-    policy: &Policy,
-    semantics: NumericSemantics,
+    ctx: &ScreenContext<'_>,
     effective_policy_hash: &str,
 ) -> Result<Metrics> {
+    let snapshot = ctx.snapshot;
+    let policy = ctx.policy;
+    let semantics = ctx.semantics;
+    let index = ctx.index;
     let legacy = semantics == NumericSemantics::Legacy;
     let require_complete_split_history =
         snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
@@ -507,12 +661,8 @@ fn screen_one(
     let years = issuer.annuals.len();
     let normalization_years = policy.data.target_annual_years.min(years);
     let mut gaps = Vec::new();
-    let class_count = snapshot
-        .securities
-        .iter()
-        .filter(|item| item.issuer_id == issuer.id)
-        .count();
-    if class_count > 1 && !equivalent_class_basis(issuer, snapshot) {
+    let class_count = index.securities_for(&issuer.id).len();
+    if class_count > 1 && !index.equivalent_class_basis(&issuer.id) {
         gaps.push("multiple listed share classes lack a verified economic claim allocation".into());
     }
     let sector_classified = policy
@@ -673,16 +823,7 @@ fn screen_one(
         policy,
         require_complete_split_history,
     )?;
-    let growth = growth_lens(
-        issuer,
-        snapshot,
-        latest,
-        &normalized,
-        security,
-        semantics,
-        policy,
-    )?;
-    let revenue_history = revenue_history(issuer, snapshot, policy)?;
+    let revenue_history = revenue_history(issuer, index)?;
     let real_growth_five_year = revenue_growth(&revenue_history, 5, policy, semantics)?;
     let real_growth_ten_year = revenue_growth(&revenue_history, 10, policy, semantics)?;
     let credited_growth_rate = match (
@@ -697,6 +838,15 @@ fn screen_one(
         _ => NumericValue::Missing("real revenue CAGRs unavailable".into()),
     };
     let reinvestment_rate = median_reinvestment(issuer, policy, semantics)?;
+    let growth = growth_lens(
+        issuer,
+        latest,
+        &normalized,
+        security,
+        &revenue_history,
+        &reinvestment_rate,
+        ctx,
+    )?;
     let (sector_value, simple_sector_value) =
         if !legacy && unsupported_currency && sector_classified {
             (
@@ -706,11 +856,15 @@ fn screen_one(
                 true,
             )
         } else {
-            if semantics.is_historic() {
-                sector::calculate(issuer, latest, security, snapshot, policy)?
-            } else {
-                sector::calculate_current(issuer, latest, security, snapshot, policy)?
-            }
+            sector::calculate_with_index(
+                issuer,
+                latest,
+                security,
+                snapshot,
+                policy,
+                index,
+                !semantics.is_historic(),
+            )?
         };
     let sector_lens = match sector_value.amount() {
         Some(value) => lens_from_value(
@@ -725,15 +879,7 @@ fn screen_one(
     if missing_core && !simple_sector_value {
         gaps.push("missing revenue or operating income".into());
     }
-    let anchors = anchors(
-        issuer,
-        latest,
-        security,
-        valuation_price,
-        snapshot,
-        policy,
-        semantics,
-    )?;
+    let anchors = anchors(issuer, latest, security, valuation_price, ctx)?;
     let mut flags = Vec::new();
     if low_return_years >= policy.quality.low_return_years {
         flags.push("return on capital below discount rate in threshold number of years".into());
@@ -777,15 +923,19 @@ fn screen_one(
         if let (Some(charge), Some(equity)) = (
             field(annual, "goodwillImpairment"),
             field(annual, "totalStockholdersEquity"),
-        ) && equity > Decimal::ZERO
-            && charge
-                > mul(
-                    equity,
-                    policy.quality.goodwill_equity_fraction,
-                    "goodwill impairment threshold",
-                )?
-        {
-            goodwill_flagged = true;
+        ) {
+            let magnitude = decimal_abs(charge)?;
+            if magnitude > Decimal::ZERO
+                && (equity <= Decimal::ZERO
+                    || magnitude
+                        > mul(
+                            equity,
+                            policy.quality.goodwill_equity_fraction,
+                            "goodwill impairment threshold",
+                        )?)
+            {
+                goodwill_flagged = true;
+            }
         }
     }
     if goodwill_flagged {
@@ -812,8 +962,8 @@ fn screen_one(
             .into(),
         );
     }
-    if let Some((year, decline)) = worst_real_revenue_decline(issuer, snapshot, policy, semantics)?
-    {
+    let worst_revenue_decline = worst_real_revenue_decline(issuer, &revenue_history, semantics)?;
+    if let Some((year, decline)) = worst_revenue_decline {
         if decline > policy.quality.revenue_decline {
             flags.push(format!(
                 "real revenue declined over policy threshold in {year}"
@@ -930,9 +1080,7 @@ fn screen_one(
             Err(_) => gaps.push("price date is invalid or not an exchange session".into()),
         },
     }
-    if snapshot.gaps.iter().any(|gap| {
-        gap.subject.as_deref() == Some(issuer.id.as_str()) && gap.code == "share_basis_unverified"
-    }) {
+    if index.has_share_basis_gap(&issuer.id) {
         gaps.push("diluted share count split basis is unverified".into());
     }
     let active_value_available = if simple_sector_value {
@@ -993,10 +1141,7 @@ fn screen_one(
         net_debt_to_operating_income_before_depreciation: net_debt,
         worst_year,
         worst_margin_year: worst_year,
-        worst_revenue_decline_year: worst_real_revenue_decline(
-            issuer, snapshot, policy, semantics,
-        )?
-        .map(|entry| entry.0),
+        worst_revenue_decline_year: worst_revenue_decline.map(|entry| entry.0),
         revenue_history,
         real_growth_five_year,
         real_growth_ten_year,
@@ -1005,9 +1150,7 @@ fn screen_one(
         same_accession_one_year_share_change,
         derivations: derivations(
             issuer,
-            snapshot,
             security,
-            policy,
             effective_policy_hash,
             DerivationContext {
                 semantics,
@@ -1015,6 +1158,7 @@ fn screen_one(
                     == Some(crate::model::FinancialBasis::SecCompanyFacts),
                 include_same_accession_share_change: same_accession_one_year_share_change.is_some(),
             },
+            ctx,
         )?,
     })
 }
@@ -1037,12 +1181,13 @@ struct DerivationContext {
 
 fn derivations(
     issuer: &Issuer,
-    snapshot: &Snapshot,
     security: &Security,
-    policy: &Policy,
     effective_policy_hash: &str,
     context: DerivationContext,
+    ctx: &ScreenContext<'_>,
 ) -> Result<Vec<MetricDerivation>> {
+    let policy = ctx.policy;
+    let index = ctx.index;
     let DerivationContext {
         semantics,
         sec_basis,
@@ -1079,10 +1224,8 @@ fn derivations(
         )
     {
         let latest_index = issuer.sec_annuals.len().saturating_sub(1);
-        let issuer_index = snapshot
-            .issuers
-            .iter()
-            .position(|candidate| candidate.id == issuer.id)
+        let issuer_index = index
+            .issuer_index(&issuer.id)
             .ok_or_else(|| Error::Integrity("SEC issuer absent from snapshot array".into()))?;
         let prior_location =
             prior.fact.locations.first().ok_or_else(|| {
@@ -1207,20 +1350,20 @@ fn annual_duration(fact: &crate::model::SecFactValue, period_end: &str) -> bool 
 }
 
 fn elapsed_calendar_days(start: &str, end: &str) -> Option<i64> {
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
-    let start = time::Date::parse(start, &format).ok()?;
-    let end = time::Date::parse(end, &format).ok()?;
+    let format = iso_date_format()?;
+    let start = time::Date::parse(start, format).ok()?;
+    let end = time::Date::parse(end, format).ok()?;
     Some(i64::from(
         end.to_julian_day().checked_sub(start.to_julian_day())?,
     ))
 }
 
 fn next_calendar_day(date: &str) -> Option<String> {
-    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
-    time::Date::parse(date, &format)
+    let format = iso_date_format()?;
+    time::Date::parse(date, format)
         .ok()?
         .next_day()?
-        .format(&format)
+        .format(format)
         .ok()
 }
 
@@ -1271,8 +1414,7 @@ fn derive_one(
 
 fn worst_real_revenue_decline(
     issuer: &Issuer,
-    snapshot: &Snapshot,
-    policy: &Policy,
+    revenue_history: &[RevenuePoint],
     semantics: NumericSemantics,
 ) -> Result<Option<(i32, Decimal)>> {
     let comparable = if semantics.is_historic() {
@@ -1283,29 +1425,12 @@ fn worst_real_revenue_decline(
     if !comparable {
         return Ok(None);
     }
-    let Some(current_cpi) = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
-    else {
-        return Ok(None);
-    };
     let mut points = Vec::new();
-    for annual in issuer.annuals.iter().rev().take(11).rev() {
-        let Some(revenue) = field(annual, "revenue") else {
+    for point in revenue_history.iter().rev().take(11).rev() {
+        let Some(real_revenue) = point.real.amount() else {
             return Ok(None);
         };
-        let Some((year, month)) = year_month(&annual.period_end) else {
-            return Ok(None);
-        };
-        let Some(cpi) = cpi_mean(snapshot, &policy.data.cpi_series, year, month)? else {
-            return Ok(None);
-        };
-        points.push((
-            annual.fiscal_year,
-            mul(
-                revenue,
-                div(current_cpi, cpi, "real revenue adjustment")?,
-                "real revenue",
-            )?,
-        ));
+        points.push((point.fiscal_year, real_revenue));
     }
     let mut worst = None;
     for pair in points.windows(2) {
@@ -1329,12 +1454,8 @@ fn worst_real_revenue_decline(
     Ok(worst)
 }
 
-fn revenue_history(
-    issuer: &Issuer,
-    snapshot: &Snapshot,
-    policy: &Policy,
-) -> Result<Vec<RevenuePoint>> {
-    let current_cpi = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?;
+fn revenue_history(issuer: &Issuer, index: &ScreenIndex<'_>) -> Result<Vec<RevenuePoint>> {
+    let current_cpi = index.latest_cpi_mean();
     let mut output = Vec::new();
     output
         .try_reserve(issuer.annuals.len())
@@ -1349,7 +1470,7 @@ fn revenue_history(
             year_month(&annual.period_end),
         ) {
             (Some(value), Some(current), Some((year, month))) => {
-                match cpi_mean(snapshot, &policy.data.cpi_series, year, month)? {
+                match index.cpi_mean(year, month) {
                     Some(cpi) => NumericValue::Amount(mul(
                         value,
                         div(current, cpi, "real revenue adjustment")?,
@@ -1781,13 +1902,16 @@ fn cagr_unbounded(start: Decimal, end: Decimal, years: u32) -> Result<Decimal> {
 
 fn growth_lens(
     issuer: &Issuer,
-    snapshot: &Snapshot,
     latest: Option<&crate::model::AnnualRecord>,
     normalized: &NumericValue,
     security: &Security,
-    semantics: NumericSemantics,
-    policy: &Policy,
+    revenue_history: &[RevenuePoint],
+    reinvestment_rate: &NumericValue,
+    ctx: &ScreenContext<'_>,
 ) -> Result<ValueLens> {
+    let snapshot = ctx.snapshot;
+    let policy = ctx.policy;
+    let semantics = ctx.semantics;
     let legacy = semantics.is_legacy();
     let historic = semantics.is_historic();
     let require_complete_split_history =
@@ -1813,38 +1937,30 @@ fn growth_lens(
     let Some(latest) = latest else {
         return Ok(missing_lens("latest fiscal period unavailable"));
     };
-    let Some(current_cpi) = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
-    else {
+    if ctx.index.latest_cpi_mean().is_none() {
         return Ok(missing_lens("current CPI window unavailable"));
-    };
+    }
     let mut real = Vec::new();
     real.try_reserve(growth_window)
         .map_err(|_| Error::Limit("real revenue allocation".into()))?;
     let mut previous_fiscal_year = None;
-    let start = issuer.annuals.len().saturating_sub(growth_window);
-    for annual in issuer.annuals.iter().skip(start).take(growth_window) {
+    let start = revenue_history.len().saturating_sub(growth_window);
+    for point in revenue_history.iter().skip(start).take(growth_window) {
         if previous_fiscal_year
-            .is_some_and(|year: i32| annual.fiscal_year.checked_sub(year) != Some(1))
+            .is_some_and(|year: i32| point.fiscal_year.checked_sub(year) != Some(1))
         {
             return Ok(missing_lens(
                 "annual revenue series has missing fiscal years",
             ));
         }
-        let Some(revenue) = field(annual, "revenue") else {
+        if point.nominal.amount().is_none() {
             return Ok(missing_lens("nominal revenue unavailable"));
+        }
+        let Some(real_revenue) = point.real.amount() else {
+            return Ok(missing_lens(numeric_state(&point.real)));
         };
-        let Some((year, month)) = year_month(&annual.period_end) else {
-            return Ok(missing_lens("invalid fiscal period"));
-        };
-        let Some(period_cpi) = cpi_mean(snapshot, &policy.data.cpi_series, year, month)? else {
-            return Ok(missing_lens("fiscal CPI window unavailable"));
-        };
-        real.push(mul(
-            revenue,
-            div(current_cpi, period_cpi, "CPI restatement")?,
-            "real revenue",
-        )?);
-        previous_fiscal_year = Some(annual.fiscal_year);
+        real.push(real_revenue);
+        previous_fiscal_year = Some(point.fiscal_year);
     }
     if real.len() < 11 {
         return Ok(missing_lens(
@@ -1888,77 +2004,11 @@ fn growth_lens(
         .min(cagr_value(start10, 10)?)
         .max(Decimal::ZERO)
         .min(policy.valuation.growth_cap);
-    let mut rates = Vec::new();
-    for year in issuer.annuals.iter().rev().take(10) {
-        let (Some(capex), Some(acquisitions), Some(depreciation), Some(operating)) = (
-            field(year, "capitalExpenditure"),
-            field(year, "acquisitionsNet"),
-            field(year, "depreciationAndAmortization"),
-            field(year, "operatingIncome"),
-        ) else {
-            return Ok(missing_lens("reinvestment input unavailable"));
-        };
-        let after = mul(
-            operating,
-            sub(
-                Decimal::ONE,
-                policy.normalization.tax_rate,
-                "after-tax rate",
-            )?,
-            "reinvestment denominator",
-        )?;
-        if after <= Decimal::ZERO {
-            return Ok(missing_lens(
-                "nonpositive income prevents reinvestment estimate",
-            ));
+    let median = match reinvestment_rate {
+        NumericValue::Amount(value) => *value,
+        NumericValue::Missing(reason) | NumericValue::NotApplicable(reason) => {
+            return Ok(missing_lens(reason));
         }
-        // FMP reports capital expenditure as signed cash flow (usually negative);
-        // acquisitionsNet remains signed so disposal proceeds offset spending.
-        let reinvestment = div(
-            sub(
-                add(
-                    decimal_abs(capex)?,
-                    negate(acquisitions)
-                        .ok_or_else(|| Error::Invalid("acquisition sign overflow".into()))?,
-                    "reinvestment",
-                )?,
-                depreciation,
-                "reinvestment",
-            )?,
-            after,
-            "reinvestment rate",
-        )?;
-        rates.push(if historic {
-            reinvestment
-                .max(policy.valuation.reinvestment_min)
-                .min(policy.valuation.reinvestment_max)
-        } else {
-            reinvestment
-        });
-    }
-    if rates.len() != 10 {
-        return Ok(missing_lens("ten reinvestment years unavailable"));
-    }
-    rates.sort();
-    let median = div(
-        add(
-            *rates
-                .get(4)
-                .ok_or_else(|| Error::Integrity("median missing".into()))?,
-            *rates
-                .get(5)
-                .ok_or_else(|| Error::Integrity("median missing".into()))?,
-            "median",
-        )?,
-        Decimal::TWO,
-        "median",
-    )?;
-    let median = if historic {
-        median
-    } else {
-        median
-            .max(policy.valuation.reinvestment_min)
-            .min(policy.valuation.reinvestment_max)
     };
     let Some(base) = amount(normalized) else {
         return Ok(missing_lens("normalized operating income unavailable"));
@@ -2114,10 +2164,15 @@ fn adjusted_shares_with_basis(
 }
 
 fn equivalent_class_basis(issuer: &Issuer, snapshot: &Snapshot) -> bool {
-    let mut members = snapshot
-        .securities
-        .iter()
-        .filter(|item| item.issuer_id == issuer.id);
+    equivalent_class_basis_for_members(
+        snapshot
+            .securities
+            .iter()
+            .filter(|item| item.issuer_id == issuer.id),
+    )
+}
+
+fn equivalent_class_basis_for_members<'a>(mut members: impl Iterator<Item = &'a Security>) -> bool {
     let Some(first) = members
         .next()
         .and_then(|security| security.share_basis_override.as_ref())
@@ -2298,10 +2353,12 @@ fn anchors(
     latest: Option<&crate::model::AnnualRecord>,
     security: &Security,
     valuation_price: Option<Decimal>,
-    snapshot: &Snapshot,
-    policy: &Policy,
-    semantics: NumericSemantics,
+    ctx: &ScreenContext<'_>,
 ) -> Result<Anchors> {
+    let snapshot = ctx.snapshot;
+    let policy = ctx.policy;
+    let semantics = ctx.semantics;
+    let index = ctx.index;
     let require_complete_split_history =
         snapshot.financial_basis == Some(crate::model::FinancialBasis::SecCompanyFacts);
     let no = || {
@@ -2318,7 +2375,7 @@ fn anchors(
         .ok()
         .flatten()
     });
-    let avg_income = average_real_net_income(issuer, snapshot, policy, semantics.is_historic())?;
+    let avg_income = average_real_net_income(issuer, index, policy, semantics.is_historic())?;
     let cycle_average_pe = match (price, shares, avg_income) {
         (Some(price), Some(shares), Some(income)) if income > Decimal::ZERO => {
             NumericValue::Amount(div(
@@ -2366,7 +2423,7 @@ fn anchors(
         price,
         shares,
         latest.and_then(|year| field(year, "netIncome")),
-        latest_yield(snapshot),
+        index.latest_ig_yield,
     ) {
         (Some(price), Some(shares), Some(earnings), Some(yield_rate))
             if price > Decimal::ZERO && earnings > Decimal::ZERO =>
@@ -2491,7 +2548,7 @@ fn anchors(
 
 fn average_real_net_income(
     issuer: &Issuer,
-    snapshot: &Snapshot,
+    index: &ScreenIndex<'_>,
     policy: &Policy,
     legacy: bool,
 ) -> Result<Option<Decimal>> {
@@ -2506,8 +2563,7 @@ fn average_real_net_income(
     if issuer.annuals.len() < policy.data.minimum_annual_years || !comparable {
         return Ok(None);
     }
-    let Some(current_cpi) = latest_cpi_mean(snapshot, &policy.data.cpi_series, &snapshot.as_of)?
-    else {
+    let Some(current_cpi) = index.latest_cpi_mean() else {
         return Ok(None);
     };
     let mut sum = Decimal::ZERO;
@@ -2524,7 +2580,7 @@ fn average_real_net_income(
         let Some((year, month)) = year_month(&annual.period_end) else {
             return Ok(None);
         };
-        let Some(cpi) = cpi_mean(snapshot, &policy.data.cpi_series, year, month)? else {
+        let Some(cpi) = index.cpi_mean(year, month) else {
             return Ok(None);
         };
         sum = add(

@@ -28,6 +28,7 @@ pub const MAX_EXCLUDED_LISTINGS: usize = MAX_COMBINED_LISTINGS;
 const MAX_PIPE_LINES: usize = MAX_EXCHANGE_TICKER_ROWS.saturating_mul(2);
 const MAX_SEC_FIELDS: usize = 64;
 const MAX_SYMBOL_LEN: usize = 24;
+const MAX_MALFORMED_DIRECTORY_ROWS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecExchangeTickerEntry {
@@ -189,7 +190,10 @@ pub fn map_exchange_code(code: &str) -> String {
 
 /// Canonicalizes a ticker across SEC (`BRK-B`) and exchange (`BRK.B` / `BRK B`) formats.
 pub fn canonical_ticker(symbol: &str) -> String {
-    symbol.trim().to_ascii_uppercase().replace(['.', ' '], "-")
+    symbol
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['.', ' ', '/'], "-")
 }
 
 /// Parses SEC `files/company_tickers_exchange.json` into normalized entries.
@@ -213,11 +217,34 @@ pub fn parse_sec_ticker_exchange_map(payload: &RawPayload) -> Result<Vec<SecExch
     entries
         .try_reserve(rows.len())
         .map_err(|_| Error::Limit("SEC ticker exchange allocation".into()))?;
+    let mut malformed = 0_usize;
+    let mut first_error: Option<Error> = None;
     for row in rows {
-        let cols = row
+        let parsed = row
             .as_array()
-            .ok_or_else(|| Error::Source("SEC ticker exchange row must be an array".into()))?;
-        entries.push(parse_sec_row(cols, indices)?);
+            .ok_or_else(|| Error::Source("SEC ticker exchange row must be an array".into()))
+            .and_then(|cols| parse_sec_row(cols, indices));
+        match parsed {
+            Ok(entry) => entries.push(entry),
+            Err(err) => {
+                malformed = malformed.saturating_add(1);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                if malformed > MAX_MALFORMED_DIRECTORY_ROWS {
+                    return Err(first_error.unwrap_or_else(|| {
+                        Error::Source(
+                            "SEC ticker exchange map exceeded malformed row threshold".into(),
+                        )
+                    }));
+                }
+            }
+        }
+    }
+    if entries.is_empty()
+        && let Some(err) = first_error
+    {
+        return Err(err);
     }
     Ok(entries)
 }
@@ -339,7 +366,7 @@ fn parse_nasdaq_listed_row(cols: &[&str; 8]) -> Result<NasdaqTraderListing> {
         .map(str::to_owned);
     let round_lot_size = parse_optional_u32(lot_raw, "Round Lot Size")?;
     let is_etf = parse_yn(etf_raw, "ETF")?;
-    let is_next_shares = parse_yn(next_raw, "NextShares")?;
+    let is_next_shares = parse_optional_yn(next_raw, "NextShares")?;
     let issue_class = classify_issue(test_issue, is_etf, is_next_shares);
     Ok(NasdaqTraderListing {
         feed: NasdaqTraderFeed::NasdaqListed,
@@ -428,6 +455,8 @@ fn parse_pipe_directory(
         .map_err(|_| Error::Source("Nasdaq Trader directory is not valid UTF-8".into()))?;
     let mut header_verified = false;
     let mut rows = Vec::new();
+    let mut malformed = 0_usize;
+    let mut first_error: Option<Error> = None;
     for (line_idx, raw_line) in text.lines().enumerate() {
         if line_idx >= MAX_PIPE_LINES {
             return Err(Error::Limit(format!(
@@ -451,13 +480,34 @@ fn parse_pipe_directory(
                 "Nasdaq Trader directory exceeds {MAX_EXCHANGE_TICKER_ROWS} rows"
             )));
         }
-        let cols = parse_pipe_columns(line)?;
-        rows.try_reserve(1)
-            .map_err(|_| Error::Limit("Nasdaq Trader directory allocation".into()))?;
-        rows.push(parse_row(&cols)?);
+        match parse_pipe_columns(line).and_then(|cols| parse_row(&cols)) {
+            Ok(row) => {
+                rows.try_reserve(1)
+                    .map_err(|_| Error::Limit("Nasdaq Trader directory allocation".into()))?;
+                rows.push(row);
+            }
+            Err(err) => {
+                malformed = malformed.saturating_add(1);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                if malformed > MAX_MALFORMED_DIRECTORY_ROWS {
+                    return Err(first_error.unwrap_or_else(|| {
+                        Error::Source(
+                            "Nasdaq Trader directory exceeded malformed row threshold".into(),
+                        )
+                    }));
+                }
+            }
+        }
     }
     if !header_verified {
         return Err(Error::Source("Nasdaq Trader directory is empty".into()));
+    }
+    if rows.is_empty()
+        && let Some(err) = first_error
+    {
+        return Err(err);
     }
     Ok(rows)
 }
@@ -518,6 +568,14 @@ fn parse_yn(raw: &str, field: &str) -> Result<bool> {
         _ => Err(Error::Source(format!(
             "Nasdaq Trader row invalid Y/N flag for {field}"
         ))),
+    }
+}
+
+fn parse_optional_yn(raw: &str, field: &str) -> Result<bool> {
+    if raw.trim().is_empty() {
+        Ok(false)
+    } else {
+        parse_yn(raw, field)
     }
 }
 
@@ -820,6 +878,21 @@ fn is_spac_name(name: &str) -> bool {
         || has_any_token(name, &["SPAC", "SPACS"])
 }
 
+fn has_preferred_symbol_suffix(upper: &str) -> bool {
+    if upper.contains('$') || upper.contains("-PR") || upper.contains(".PR") {
+        return true;
+    }
+    for sep in ["-P", ".P"] {
+        if let Some((_, tail)) = upper.split_once(sep)
+            && tail.len() == 1
+            && tail.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_preferred_listing(listing: &NasdaqTraderListing) -> bool {
     for raw in listing_raw_symbols(listing) {
         let trimmed = raw.trim();
@@ -827,15 +900,19 @@ fn is_preferred_listing(listing: &NasdaqTraderListing) -> bool {
             return true;
         }
         let upper = trimmed.to_ascii_uppercase();
-        if upper.contains('$') || upper.contains("-P") || upper.contains(".P") {
+        if has_preferred_symbol_suffix(&upper) {
             return true;
         }
     }
     let upper = listing.name.to_ascii_uppercase();
-    upper.contains("PREFERRED")
+    if upper.contains("COMMON STOCK") || upper.contains("COMMON SHARES") {
+        return false;
+    }
+    upper.contains("PREFERRED STOCK")
+        || upper.contains("PREFERRED SHARES")
+        || upper.contains("CUMULATIVE PREFERRED")
         || upper.contains("DEPOSITARY SHARES")
-        || upper.contains("SERIES A PREFERRED")
-        || upper.contains("CUMULATIVE")
+        || (upper.contains("SERIES ") && upper.contains("PREFERRED"))
 }
 
 fn is_warrant_listing(listing: &NasdaqTraderListing) -> bool {
@@ -867,6 +944,14 @@ fn is_unit_listing(listing: &NasdaqTraderListing) -> bool {
             return true;
         }
     }
+    let upper = listing.name.to_ascii_uppercase();
+    if upper.contains("COMMON UNITS")
+        || upper.contains("COMMON UNIT")
+        || upper.contains("LIMITED PARTNERSHIP")
+        || upper.contains("COMMON STOCK")
+    {
+        return false;
+    }
     has_any_token(&listing.name, &["UNIT", "UNITS"])
 }
 
@@ -882,6 +967,13 @@ fn is_right_listing(listing: &NasdaqTraderListing) -> bool {
         {
             return true;
         }
+    }
+    let upper = listing.name.to_ascii_uppercase();
+    if upper.contains("COMMON STOCK")
+        || upper.contains("COMMON SHARES")
+        || upper.contains("COMMON UNITS")
+    {
+        return false;
     }
     has_any_token(&listing.name, &["RIGHT", "RIGHTS"])
 }
@@ -1130,6 +1222,33 @@ pub(super) fn classify_filer_type_from_forms<'a>(
     }
 }
 
+fn classify_filer_type_from_filings(filings: &[crate::model::FilingEvidence]) -> SecFilerType {
+    let latest_annual = filings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.form.trim(),
+                "10-K" | "10-K/A" | "10-KT" | "10-KT/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A"
+            )
+        })
+        .max_by(|left, right| {
+            (
+                left.report_date.as_deref().unwrap_or(""),
+                left.filing_date.as_str(),
+                left.accession.as_str(),
+            )
+                .cmp(&(
+                    right.report_date.as_deref().unwrap_or(""),
+                    right.filing_date.as_str(),
+                    right.accession.as_str(),
+                ))
+        });
+    match latest_annual {
+        Some(filing) => classify_filer_type_from_forms([filing.form.as_str()]),
+        None => SecFilerType::Unknown,
+    }
+}
+
 /// Applies deterministic SIC-6770 SPAC and foreign-private (`20-F`/`40-F`)
 /// exclusions after live SEC submissions populate `issuer.industry` and `filings`.
 pub(super) fn post_enrichment_exclusion_reason(
@@ -1142,8 +1261,7 @@ pub(super) fn post_enrichment_exclusion_reason(
         return Some("spac_or_shell_sic_6770");
     }
     if config.foreign_issuers == ForeignIssuerPolicy::Exclude {
-        let filer_type =
-            classify_filer_type_from_forms(issuer.filings.iter().map(|f| f.form.as_str()));
+        let filer_type = classify_filer_type_from_filings(&issuer.filings);
         if matches!(
             filer_type,
             SecFilerType::Foreign20F | SecFilerType::Canadian40F

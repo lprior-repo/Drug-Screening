@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::model::{
-    AttemptState, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, MAX_PAYLOADS, MAX_SNAPSHOT_PAYLOAD_BYTES,
-    PayloadRef, RawPayload,
+    AttemptState, Dataset, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, MAX_PAYLOADS,
+    MAX_SNAPSHOT_PAYLOAD_BYTES, PayloadRef, RawPayload,
 };
 use crate::store::StagingStore;
 
@@ -18,9 +20,18 @@ const MAX_STAGED_CAPTURE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 // Leave room for that attribution and one entire bounded response before I/O.
 const POLICY_RESERVE_BYTES: u64 = 256 * 1024;
 
+fn dataset_label(dataset: &Dataset) -> &'static str {
+    match dataset {
+        Dataset::Prices => "alpaca_prices",
+        Dataset::Splits => "alpaca_splits",
+        _ => "batch",
+    }
+}
+
 pub(super) struct Collector<'a> {
     pub payloads: Vec<RawPayload>,
     pub references: Vec<PayloadRef>,
+    payload_hashes: HashSet<String>,
     batch_attributions: Vec<(PayloadRef, PayloadRef)>,
     current: Option<(usize, RawPayload)>,
     pub attempts: Vec<FetchAttempt>,
@@ -35,6 +46,7 @@ impl<'a> Collector<'a> {
         Self {
             payloads: Vec::new(),
             references: Vec::new(),
+            payload_hashes: HashSet::new(),
             batch_attributions: Vec::new(),
             current: None,
             attempts: Vec::new(),
@@ -46,7 +58,16 @@ impl<'a> Collector<'a> {
     }
 
     pub fn fetch(&mut self, provider: &mut Provider, request: &Request) -> Result<Option<usize>> {
-        self.fetch_inner(provider, request, None)
+        self.fetch_inner(provider, request, None, None)
+    }
+
+    pub fn fetch_batch(
+        &mut self,
+        provider: &mut Provider,
+        request: &Request,
+        batch: &str,
+    ) -> Result<Option<usize>> {
+        self.fetch_inner(provider, request, None, Some(batch))
     }
 
     pub fn fetch_controlled(
@@ -55,7 +76,7 @@ impl<'a> Collector<'a> {
         request: &Request,
         control: &mut dyn DurableRequestControl,
     ) -> Result<Option<usize>> {
-        self.fetch_inner(provider, request, Some(control))
+        self.fetch_inner(provider, request, Some(control), None)
     }
 
     fn fetch_inner(
@@ -63,6 +84,7 @@ impl<'a> Collector<'a> {
         provider: &mut Provider,
         request: &Request,
         control: Option<&mut dyn DurableRequestControl>,
+        batch: Option<&str>,
     ) -> Result<Option<usize>> {
         if self.max_attempts == 0 || self.max_attempts > 3 {
             return Err(Error::Invalid("max_attempts must be within 1..=3".into()));
@@ -74,6 +96,14 @@ impl<'a> Collector<'a> {
                 break;
             }
             self.preflight()?;
+            let label = |detail: String| match batch {
+                Some(batch) => format!("{detail}; batch {batch}"),
+                None => detail,
+            };
+            let gap_subject = || match batch {
+                Some(batch) => Some(format!("{}_batch:{batch}", dataset_label(&request.dataset))),
+                None => request.subject.clone(),
+            };
             let delivery = match control.as_deref_mut() {
                 Some(control) => provider.fetch_controlled(request, control)?,
                 None => provider.fetch(request)?,
@@ -87,14 +117,14 @@ impl<'a> Collector<'a> {
                         &source,
                         AttemptState::Success,
                         Some(hash),
-                        "SEC filing cache hit; original retrieval retained".into(),
+                        label("SEC filing cache hit; original retrieval retained".into()),
                     )?;
                     return Ok(Some(index));
                 }
                 Delivery::Received { body, status } => {
                     let index = self.keep(request, &source, body)?;
                     let hash = self.payload(index)?.reference.hash.clone();
-                    self.attempt(request, &source, AttemptState::Success, Some(hash), format!("HTTP {status}; bounded response received on attempt {attempt}; content validation follows"))?;
+                    self.attempt(request, &source, AttemptState::Success, Some(hash), label(format!("HTTP {status}; bounded response received on attempt {attempt}; content validation follows")))?;
                     return Ok(Some(index));
                 }
                 Delivery::NotConfigured { detail } => {
@@ -103,7 +133,7 @@ impl<'a> Collector<'a> {
                         &source,
                         AttemptState::NotConfigured,
                         None,
-                        detail.clone(),
+                        label(detail.clone()),
                     )?;
                     let code = if provider.synthetic() {
                         "missing_fixture_payload"
@@ -112,7 +142,7 @@ impl<'a> Collector<'a> {
                     };
                     add_gap(
                         &mut self.gaps,
-                        request.subject.as_deref(),
+                        gap_subject().as_deref(),
                         request.dataset.clone(),
                         code,
                         detail,
@@ -120,10 +150,16 @@ impl<'a> Collector<'a> {
                     return Ok(None);
                 }
                 Delivery::Throttled { detail } => {
-                    self.attempt(request, &source, AttemptState::Failed, None, detail.clone())?;
+                    self.attempt(
+                        request,
+                        &source,
+                        AttemptState::Failed,
+                        None,
+                        label(detail.clone()),
+                    )?;
                     add_gap(
                         &mut self.gaps,
-                        request.subject.as_deref(),
+                        gap_subject().as_deref(),
                         request.dataset.clone(),
                         "provider_throttled",
                         detail,
@@ -142,17 +178,24 @@ impl<'a> Collector<'a> {
                         &source,
                         AttemptState::Failed,
                         hash,
-                        format!("attempt {attempt}: {detail}"),
+                        label(format!("attempt {attempt}: {detail}")),
                     )?;
                     if retry == Retry::Stop || attempt == self.max_attempts {
                         add_gap(
                             &mut self.gaps,
-                            request.subject.as_deref(),
+                            gap_subject().as_deref(),
                             request.dataset.clone(),
                             code,
                             detail,
                         )?;
                         return Ok(None);
+                    }
+                    if !provider.synthetic() {
+                        let backoff_ms = match attempt {
+                            1 => 250_u64,
+                            _ => 1_000_u64,
+                        };
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
                     }
                 }
             }
@@ -218,7 +261,7 @@ impl<'a> Collector<'a> {
                 )?;
                 add_gap(
                     &mut self.gaps,
-                    None,
+                    request.subject.as_deref(),
                     request.dataset.clone(),
                     "incomplete_local_file",
                     detail,
@@ -264,7 +307,7 @@ impl<'a> Collector<'a> {
         self.attempts
             .len()
             .checked_add(other.attempts.len())
-            .filter(|count| *count < MAX_ATTEMPTS_RECORDED)
+            .filter(|count| *count <= MAX_ATTEMPTS_RECORDED)
             .ok_or_else(|| Error::Limit("recorded fetch-attempt count".into()))?;
         self.gaps
             .len()
@@ -325,7 +368,8 @@ impl<'a> Collector<'a> {
         let initial_payloads = self.payloads.len();
         let initial_batch_attrs = self.batch_attributions.len();
         let initial_bytes = self.bytes;
-        let initial_current = self.current.clone();
+        let initial_current = self.current.take();
+        let other_had_payloads = !other.payloads.is_empty();
         let replay = other
             .payloads
             .into_iter()
@@ -348,7 +392,11 @@ impl<'a> Collector<'a> {
             self.batch_attributions.truncate(initial_batch_attrs);
             self.bytes = initial_bytes;
             self.current = initial_current;
+            self.payload_hashes = self.references.iter().map(|r| r.hash.clone()).collect();
             return Err(error);
+        }
+        if !other_had_payloads {
+            self.current = initial_current;
         }
         self.attempts.extend(other.attempts);
         self.gaps.extend(other.gaps);
@@ -358,38 +406,55 @@ impl<'a> Collector<'a> {
     /// Records a symbol present in a parsed batch without another HTTP call
     /// and without duplicating batch bytes in memory or against byte ceilings.
     pub fn attribute_batch_subject(&mut self, batch: &RawPayload, ticker: &str) -> Result<()> {
-        self.preflight()?;
-        self.references
-            .try_reserve(1)
-            .map_err(|_| Error::Limit("batch payload reference allocation".into()))?;
-        self.attempts
-            .try_reserve(1)
-            .map_err(|_| Error::Limit("batch attribution attempt allocation".into()))?;
-
         let mut reference = batch.reference.clone();
         reference.subject = Some(ticker.into());
+        self.preflight_attribution(1)?;
         if let Some(stage) = self.staging.as_deref_mut() {
+            self.references
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch payload reference allocation".into()))?;
+            self.attempts
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch attribution attempt allocation".into()))?;
             stage.attribute_batch_subject(&batch.reference, &reference)?;
         } else {
             // Ensure the underlying batch bytes exist once (zero-copy for the
             // remaining 99 symbols in a 100-symbol batch).
-            if !self
-                .payloads
-                .iter()
-                .any(|existing| existing.reference.hash == batch.reference.hash)
-            {
+            let needs_batch = !self.payload_hashes.contains(&batch.reference.hash);
+            let added_refs = if needs_batch { 2_usize } else { 1_usize };
+            self.preflight_attribution(added_refs)?;
+            if needs_batch {
+                let next_bytes = self
+                    .bytes
+                    .checked_add(batch.reference.bytes)
+                    .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
+                if next_bytes > MAX_SNAPSHOT_PAYLOAD_BYTES {
+                    return Err(Error::Limit(format!(
+                        "refresh exceeds its aggregate byte bound or {MAX_PAYLOADS} payload attributions"
+                    )));
+                }
                 self.payloads
                     .try_reserve(1)
                     .map_err(|_| Error::Limit("batch payload allocation".into()))?;
+            }
+            self.references
+                .try_reserve(added_refs)
+                .map_err(|_| Error::Limit("batch payload reference allocation".into()))?;
+            self.attempts
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch attribution attempt allocation".into()))?;
+            self.batch_attributions
+                .try_reserve(1)
+                .map_err(|_| Error::Limit("batch attribution allocation".into()))?;
+            if needs_batch {
                 self.bytes = self
                     .bytes
                     .checked_add(batch.reference.bytes)
                     .ok_or_else(|| Error::Limit("aggregate payload bytes overflow".into()))?;
+                self.payload_hashes.insert(batch.reference.hash.clone());
+                self.references.push(batch.reference.clone());
                 self.payloads.push(batch.clone());
             }
-            self.batch_attributions
-                .try_reserve(1)
-                .map_err(|_| Error::Limit("batch attribution allocation".into()))?;
             self.batch_attributions
                 .push((batch.reference.clone(), reference.clone()));
         }
@@ -444,6 +509,20 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
+    fn preflight_attribution(&self, added_refs: usize) -> Result<()> {
+        let next_refs = self
+            .references
+            .len()
+            .checked_add(added_refs)
+            .ok_or_else(|| Error::Limit("payload attribution count overflow".into()))?;
+        if next_refs > MAX_PAYLOADS.saturating_sub(1)
+            || self.attempts.len() >= MAX_ATTEMPTS_RECORDED.saturating_sub(1)
+        {
+            return Err(Error::Limit("no capacity reserved for another payload attribution and the policy; prior evidence retained".into()));
+        }
+        Ok(())
+    }
+
     pub fn not_requested(
         &mut self,
         request: &Request,
@@ -493,7 +572,26 @@ impl<'a> Collector<'a> {
         self.record_payload(payload)
     }
 
-    fn record_payload(&mut self, payload: RawPayload) -> Result<usize> {
+    pub(super) fn record_preloaded(&mut self, payload: RawPayload, detail: &str) -> Result<usize> {
+        let index = self.record_payload(payload.clone())?;
+        if self.attempts.len() >= MAX_ATTEMPTS_RECORDED {
+            return Err(Error::Limit("recorded fetch-attempt count".into()));
+        }
+        self.attempts
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("attempt allocation".into()))?;
+        self.attempts.push(FetchAttempt {
+            source: payload.reference.source,
+            dataset: payload.reference.dataset,
+            subject: payload.reference.subject,
+            state: AttemptState::Success,
+            payload_hash: Some(payload.reference.hash),
+            detail: detail.into(),
+        });
+        Ok(index)
+    }
+
+    pub(super) fn record_payload(&mut self, payload: RawPayload) -> Result<usize> {
         let bytes = self
             .bytes
             .checked_add(payload.reference.bytes)
@@ -528,6 +626,7 @@ impl<'a> Collector<'a> {
         if reference != payload.reference {
             return Err(Error::Integrity("staged payload reference mismatch".into()));
         }
+        self.payload_hashes.insert(reference.hash.clone());
         self.references.push(reference);
         if self.staging.is_some() {
             self.current = Some((index, payload));
@@ -674,6 +773,110 @@ mod tests {
         main_collector.merge(worker)?;
         assert_eq!(main_collector.references.len(), 102);
         assert_eq!(main_collector.bytes, 4096 + 13);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_batch_outcomes_record_distinct_attempts_and_one_payload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            r#"{
+  "synthetic": true,
+  "description": "synthetic empty Alpaca batch responses",
+  "payloads": [
+    {"source":"alpaca","dataset":"splits","subject":null,"path":"empty.json","retrieved_at":"2026-12-09T00:00:00Z","status":200,"endpoint":"v1/corporate-actions"},
+    {"source":"alpaca","dataset":"prices","subject":null,"path":"forbidden.json","retrieved_at":"2026-12-09T00:00:00Z","status":403,"endpoint":"v2/stocks/bars"}
+  ]
+}"#,
+        )?;
+        std::fs::write(
+            dir.path().join("empty.json"),
+            r#"{"corporate_actions":{"forward_splits":[],"reverse_splits":[],"unit_splits":[],"stock_dividends":[]},"next_page_token":null}"#,
+        )?;
+        std::fs::write(dir.path().join("forbidden.json"), "forbidden")?;
+        let mut provider = Provider::fixture(dir.path())?;
+        let store = crate::store::Store::open(dir.path())?;
+        let mut stage = store.begin_stage()?;
+        let mut collector = Collector::new(1, Some(&mut stage));
+        let splits = Request {
+            dataset: Dataset::Splits,
+            subject: None,
+            service: Service::Alpaca,
+            endpoint: "v1/corporate-actions".into(),
+            query: Vec::new(),
+        };
+        let bars = Request {
+            dataset: Dataset::Prices,
+            subject: None,
+            service: Service::Alpaca,
+            endpoint: "v2/stocks/bars".into(),
+            query: Vec::new(),
+        };
+        for label in ["A..B", "C..D"] {
+            assert!(
+                collector
+                    .fetch_batch(&mut provider, &splits, label)?
+                    .is_some()
+            );
+            assert!(
+                collector
+                    .fetch_batch(&mut provider, &bars, label)?
+                    .is_none()
+            );
+        }
+        let (mut attempts, gaps) = (collector.attempts.clone(), collector.gaps.clone());
+        drop(collector);
+        attempts.sort_by(|a, b| {
+            (&a.source, &a.dataset, &a.subject, &a.detail)
+                .cmp(&(&b.source, &b.dataset, &b.subject, &b.detail))
+        });
+        assert_eq!(attempts.len(), 4);
+        assert!(
+            attempts.windows(2).all(|pair| pair[0] != pair[1]),
+            "batch attempts must stay distinct: {attempts:?}"
+        );
+        assert!(attempts
+            .iter()
+            .all(|attempt| attempt.detail.ends_with("A..B") || attempt.detail.ends_with("C..D")));
+        let references = stage.payload_refs()?;
+        assert_eq!(
+            references.len(),
+            2,
+            "the shared empty split body and the shared 403 body each stage once: {references:?}"
+        );
+        assert_eq!(
+            references
+                .iter()
+                .filter(|reference| reference.dataset == Dataset::Splits)
+                .count(),
+            1
+        );
+        assert_eq!(
+            references
+                .iter()
+                .filter(|reference| reference.dataset == Dataset::Prices)
+                .count(),
+            1
+        );
+        assert!(
+            references.windows(2).all(|pair| pair[0] != pair[1]),
+            "payload attributions must stay distinct"
+        );
+        let mut subjects: Vec<_> = gaps.iter().map(|gap| gap.subject.clone()).collect();
+        subjects.sort();
+        assert_eq!(
+            subjects,
+            vec![
+                Some("alpaca_prices_batch:A..B".to_owned()),
+                Some("alpaca_prices_batch:C..D".to_owned())
+            ],
+            "each failed batch keeps one gap with a batch-scoped subject: {gaps:?}"
+        );
+        assert!(
+            gaps.iter()
+                .all(|gap| gap.code == "entitlement_or_auth" && gap.dataset == Dataset::Prices)
+        );
         Ok(())
     }
 }

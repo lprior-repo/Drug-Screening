@@ -14,7 +14,12 @@ use screener::{
     store::Store,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 const LEGACY_ENGINE_VERSION: &str = "0.2.0";
 const PREVIOUS_ENGINE_VERSION: &str = "0.2.1";
@@ -127,6 +132,179 @@ fn issuer<'a>(data: &'a Snapshot, ticker: &str) -> Result<&'a Issuer> {
         .find(|i| i.id == sec.issuer_id)
         .ok_or_else(|| Error::Integrity("missing issuer".into()))
 }
+type SuccessfulAttempts<'a> = BTreeMap<Dataset, BTreeMap<&'a str, Vec<(&'a str, &'a str)>>>;
+type AmendmentAttempts<'a> = BTreeMap<&'a str, Vec<&'a model::FetchAttempt>>;
+
+struct SnapshotIndex<'a> {
+    securities_by_ticker: BTreeMap<&'a str, &'a model::Security>,
+    issuers_by_id: BTreeMap<&'a str, &'a Issuer>,
+    payloads_by_key: BTreeMap<Dataset, BTreeMap<&'a str, Vec<&'a model::PayloadRef>>>,
+    successful_attempts: SuccessfulAttempts<'a>,
+    amendment_attempts: AmendmentAttempts<'a>,
+    blocking_gaps: BTreeMap<Dataset, BTreeSet<&'a str>>,
+    unresolved_annual_gaps: BTreeMap<&'a str, Vec<&'a model::Gap>>,
+}
+
+impl<'a> SnapshotIndex<'a> {
+    fn new(data: &'a Snapshot) -> Self {
+        let mut securities_by_ticker = BTreeMap::new();
+        for security in &data.securities {
+            securities_by_ticker
+                .entry(security.ticker.as_str())
+                .or_insert(security);
+        }
+        let mut issuers_by_id = BTreeMap::new();
+        for issuer in &data.issuers {
+            issuers_by_id.entry(issuer.id.as_str()).or_insert(issuer);
+        }
+        let mut payloads_by_key: BTreeMap<Dataset, BTreeMap<&'a str, Vec<&'a model::PayloadRef>>> =
+            BTreeMap::new();
+        for payload in &data.payloads {
+            if let Some(subject) = payload.subject.as_deref() {
+                payloads_by_key
+                    .entry(payload.dataset.clone())
+                    .or_default()
+                    .entry(subject)
+                    .or_default()
+                    .push(payload);
+            }
+        }
+        let mut successful_attempts = SuccessfulAttempts::new();
+        let mut amendment_attempts = AmendmentAttempts::new();
+        for attempt in &data.attempts {
+            if let Some(subject) = attempt.subject.as_deref() {
+                if attempt.state == model::AttemptState::Success
+                    && let Some(hash) = attempt.payload_hash.as_deref()
+                {
+                    successful_attempts
+                        .entry(attempt.dataset.clone())
+                        .or_default()
+                        .entry(subject)
+                        .or_default()
+                        .push((hash, attempt.source.as_str()));
+                }
+                if attempt.dataset == Dataset::AnnualReportAmendment {
+                    amendment_attempts.entry(subject).or_default().push(attempt);
+                }
+            }
+        }
+        let mut blocking_gaps: BTreeMap<Dataset, BTreeSet<&'a str>> = BTreeMap::new();
+        let mut unresolved_annual_gaps: BTreeMap<&'a str, Vec<&'a model::Gap>> = BTreeMap::new();
+        for gap in &data.gaps {
+            if let Some(subject) = gap.subject.as_deref() {
+                if matches!(
+                    gap.code.as_str(),
+                    "parse_error" | "issuer_identity_conflict" | "entitlement_or_provider_error"
+                ) {
+                    blocking_gaps
+                        .entry(gap.dataset.clone())
+                        .or_default()
+                        .insert(subject);
+                }
+                if gap.dataset == Dataset::SecSubmissions
+                    && gap.code == "annual_filing_period_unresolved"
+                {
+                    unresolved_annual_gaps.entry(subject).or_default().push(gap);
+                }
+            }
+        }
+        Self {
+            securities_by_ticker,
+            issuers_by_id,
+            payloads_by_key,
+            successful_attempts,
+            amendment_attempts,
+            blocking_gaps,
+            unresolved_annual_gaps,
+        }
+    }
+
+    fn issuer(&self, ticker: &str) -> Result<&'a Issuer> {
+        let sec = self
+            .securities_by_ticker
+            .get(ticker)
+            .copied()
+            .ok_or_else(|| Error::NotFound(format!("security {ticker}")))?;
+        self.issuers_by_id
+            .get(sec.issuer_id.as_str())
+            .copied()
+            .ok_or_else(|| Error::Integrity("missing issuer".into()))
+    }
+
+    fn attachment(&self, dataset: &Dataset, issuer_id: &str) -> Option<&'a model::PayloadRef> {
+        if self
+            .blocking_gaps
+            .get(dataset)
+            .is_some_and(|subjects| subjects.contains(issuer_id))
+        {
+            return None;
+        }
+        let valid_attempts = self
+            .successful_attempts
+            .get(dataset)
+            .and_then(|by_subject| by_subject.get(issuer_id))?;
+        self.payloads_by_key
+            .get(dataset)
+            .and_then(|by_subject| by_subject.get(issuer_id))?
+            .iter()
+            .copied()
+            .filter(|payload| {
+                valid_attempts.iter().any(|(attempt_hash, attempt_source)| {
+                    *attempt_hash == payload.hash.as_str()
+                        && *attempt_source == payload.source.as_str()
+                })
+            })
+            .max_by(|left, right| left.retrieved_at.cmp(&right.retrieved_at))
+    }
+
+    fn filing(&self, data: &Snapshot, issuer: &Issuer) -> Result<String> {
+        let docs: Vec<_> = [Dataset::AnnualReport, Dataset::Proxy]
+            .iter()
+            .filter_map(|d| self.attachment(d, &issuer.id))
+            .map(|r| (&r.dataset, &r.hash))
+            .collect();
+        let events: Vec<_> = issuer
+            .filings
+            .iter()
+            .filter(|f| {
+                f.amended_annual
+                    || f.non_reliance
+                    || matches!(f.form.as_str(), "10-K" | "20-F" | "40-F" | "DEF 14A")
+            })
+            .collect();
+        let incomplete_boundary = (issuer.filing_history_complete == Some(false))
+            .then_some((&data.as_of, &data.captured_at));
+        let amendment_attempts: Vec<_> = self
+            .amendment_attempts
+            .get(issuer.id.as_str())
+            .map(|attempts| {
+                attempts
+                    .iter()
+                    .map(|attempt| (&attempt.source, &attempt.state, &attempt.payload_hash))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unresolved_annual: Vec<_> = self
+            .unresolved_annual_gaps
+            .get(issuer.id.as_str())
+            .map(|gaps| gaps.iter().map(|gap| (&gap.code, &gap.detail)).collect())
+            .unwrap_or_default();
+        let bytes = if amendment_attempts.is_empty() && unresolved_annual.is_empty() {
+            serde_json::to_vec(&(&issuer.id, docs, events, incomplete_boundary))?
+        } else {
+            serde_json::to_vec(&(
+                "filing-stamp-with-annual-context-v1",
+                &issuer.id,
+                docs,
+                events,
+                amendment_attempts,
+                unresolved_annual,
+                incomplete_boundary,
+            ))?
+        };
+        Ok(model::sha256(&bytes))
+    }
+}
 
 fn attachment<'a>(
     data: &'a Snapshot,
@@ -143,17 +321,20 @@ fn attachment<'a>(
     }) {
         return None;
     }
-    let attempt = data.attempts.iter().find(|a| {
-        &a.dataset == dataset
-            && a.subject.as_deref() == Some(issuer)
-            && a.state == model::AttemptState::Success
-    })?;
-    data.payloads.iter().find(|p| {
-        &p.dataset == dataset
-            && p.subject == attempt.subject
-            && p.source == attempt.source
-            && attempt.payload_hash.as_deref() == Some(&p.hash)
-    })
+    data.payloads
+        .iter()
+        .filter(|p| {
+            &p.dataset == dataset
+                && p.subject.as_deref() == Some(issuer)
+                && data.attempts.iter().any(|a| {
+                    &a.dataset == dataset
+                        && a.subject.as_deref() == Some(issuer)
+                        && a.state == model::AttemptState::Success
+                        && a.source == p.source
+                        && a.payload_hash.as_deref() == Some(p.hash.as_str())
+                })
+        })
+        .max_by(|left, right| left.retrieved_at.cmp(&right.retrieved_at))
 }
 
 fn successful_attachments<'a>(
@@ -432,8 +613,9 @@ fn freeze(root: &Path, store: &Store, options: RunOptions<'_>) -> Result<()> {
     let mut answers = Vec::new();
     let mut owners = Vec::new();
     let registry_hash = reg.canonical_hash()?;
+    let index = SnapshotIndex::new(&snap);
     for iss in &snap.issuers {
-        let stamp = filing(&snap, iss)?;
+        let stamp = index.filing(&snap, iss)?;
         answers.extend(
             archive.current_prefix(ArtifactKind::Answer, &format!("{registry_hash}/{stamp}/"))?,
         );

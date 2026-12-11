@@ -746,14 +746,16 @@ fn split_between_year_end_and_filing_is_not_applied_twice() -> Result<()> {
 }
 
 #[test]
-fn missing_cpi_is_data_incomplete_not_nominal() -> Result<()> {
+fn missing_cpi_never_invents_a_normalized_earnings_yield() -> Result<()> {
     let mut snap = snapshot(&universe(quality(Decimal::from(9))));
     snap.macro_series
         .retain(|series| series.series_id != "CPIAUCSL");
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let chp = find(&result, "CHP")?;
-    assert_eq!(chp.status, F4Status::DataIncomplete);
+    assert_eq!(chp.status, F4Status::ReviewRequired);
     assert_eq!(chp.metrics.normalized_earnings_yield, None);
+    assert_eq!(chp.valuation.intrinsic_value_per_share, None);
+    assert_eq!(chp.valuation.epv_per_share, None);
     Ok(())
 }
 
@@ -1042,7 +1044,7 @@ fn strict_bond_anchor_holds_when_normalized_earnings_are_missing() -> Result<()>
 }
 
 #[test]
-fn cash_conversion_rejection_keeps_the_explanation() -> Result<()> {
+fn cash_conversion_rejection_names_the_gap_without_a_review_item() -> Result<()> {
     let mut company = quality(Decimal::from(9));
     company.profile.net_income = 300;
     let result = run(&universe(company), &OwnerInputs::default())?;
@@ -1050,11 +1052,18 @@ fn cash_conversion_rejection_keeps_the_explanation() -> Result<()> {
     assert_eq!(chp.status, F4Status::ValueTrap);
     assert_eq!(chp.valuation.trigger_price, None);
     assert!(
+        chp.reasons
+            .iter()
+            .any(|reason| reason.contains("free cash flow is only")),
+        "{:?}",
+        chp.reasons
+    );
+    assert!(
         result
             .review_items
             .iter()
-            .any(|item| item.id == "CHP:explain_fcf_gap"
-                && item.evidence.contains_key("fcf_to_net_income"))
+            .all(|item| item.id != "CHP:explain_fcf_gap"),
+        "a rejected issuer keeps no orphan explain_fcf_gap review item"
     );
     Ok(())
 }
@@ -1069,6 +1078,8 @@ fn a_known_cash_yield_failure_rejects_even_without_a_composite() -> Result<()> {
         .flat_map(|issuer| &mut issuer.annuals)
     {
         annual.fields.remove("shareIssuanceProceeds");
+        annual.fields.remove("operatingIncome");
+        annual.fields.remove("netIncome");
     }
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let stock = find(&result, "CHP")?;
@@ -1084,13 +1095,19 @@ fn a_known_trap_gate_rejects_before_an_incomplete_composite() -> Result<()> {
     let mut company = quality(Decimal::from(9));
     company.profile.net_income = 300;
     let mut snap = snapshot(&universe(company));
-    for annual in snap
+    for issuer in snap
         .issuers
         .iter_mut()
         .filter(|issuer| issuer.id == "test:CHP")
-        .flat_map(|issuer| &mut issuer.annuals)
     {
-        annual.fields.remove("shareIssuanceProceeds");
+        for (index, annual) in issuer.annuals.iter_mut().enumerate() {
+            annual.fields.remove("shareIssuanceProceeds");
+            annual.fields.remove("operatingIncome");
+            // Keep latest 3 years of netIncome for cash_conversion while omitting 5-year earnings yield.
+            if index < 7 {
+                annual.fields.remove("netIncome");
+            }
+        }
     }
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let stock = find(&result, "CHP")?;
@@ -1127,7 +1144,8 @@ fn optimistic_fcf_ceiling_only_proves_rejection() -> Result<()> {
         let stock = find(&result, "CHP")?;
         assert!(stock.metrics.normalized_fcf_yield.is_none());
         assert!(stock.metrics.fcf_yield_upper_bound.is_some());
-        assert!(stock.ranking.position.is_none());
+        assert!(stock.ranking.position.is_some());
+        assert_eq!(stock.ranking.metrics_used, 4);
         assert_eq!(stock.status, expected);
         assert!(stock.valuation.trigger_price.is_none());
     }
@@ -1156,13 +1174,18 @@ fn relative_gate_failure_does_not_make_an_incomplete_composite_decisive() -> Res
     {
         annual.fields.remove("interestPaid");
     }
-    for annual in snap
+    for issuer in snap
         .issuers
         .iter_mut()
         .filter(|issuer| issuer.id == "test:CHP")
-        .flat_map(|issuer| &mut issuer.annuals)
     {
-        annual.fields.remove("shareIssuanceProceeds");
+        for (index, annual) in issuer.annuals.iter_mut().enumerate() {
+            annual.fields.remove("shareIssuanceProceeds");
+            annual.fields.remove("operatingIncome");
+            if index < 7 {
+                annual.fields.remove("netIncome");
+            }
+        }
     }
     let result = run_snapshot(&snap, &OwnerInputs::default())?;
     let stock = find(&result, "CHP")?;
@@ -1276,5 +1299,83 @@ fn unverified_prior_watch_trend_does_not_latch_stabilization_hold() -> Result<()
     let chp2 = find(&week2, "CHP")?;
     assert_eq!(chp2.trend.state, Some(filter4::TimingState::Confirmed));
     assert_eq!(chp2.status, F4Status::Pass);
+    Ok(())
+}
+
+#[test]
+fn non_degenerate_epv_with_varying_cpi_and_negative_ev_net_cash_issuer() -> Result<()> {
+    // Part A: varying 12-month trailing CPI (200 in 2016..=2025, 300 in 2026 => exact 1.5x factor)
+    // and CapEx (80) != D&A (50), so min(CapEx, D&A) = 50 is distinct from reported CapEx.
+    let mut company = quality(Decimal::from(9));
+    company.profile.ocf = 210;
+    let mut snap = snapshot(&universe(company));
+    for issuer in &mut snap.issuers {
+        if issuer.id == "test:CHP" {
+            for annual in &mut issuer.annuals {
+                annual.fields.insert(
+                    "capitalExpenditure".into(),
+                    value(Decimal::from(-80), "USD"),
+                );
+            }
+        }
+    }
+    for series in &mut snap.macro_series {
+        if series.series_id == "CPIAUCSL" {
+            for row in &mut series.observations {
+                let index_val = if row.date.starts_with("2026-") {
+                    Decimal::from(300)
+                } else {
+                    Decimal::from(200)
+                };
+                row.value = value(index_val, "index_1982_1984_100");
+            }
+        }
+    }
+    let result = run_with_context(&snap, &complete_context())?;
+    let chp = find(&result, "CHP")?;
+    // Real unlevered FCF = (210 + 10 * 0.75 - min(80, 50)) * (300 / 200) = 167.5 * 1.5 = 251.25.
+    // EPV = (251.25 / 0.09 - (200 - 100)) / 100 = 8075 / 300 = 26.91666666666666666666666667...
+    let epv = chp
+        .valuation
+        .epv_per_share
+        .ok_or_else(|| screener::error::Error::Integrity("epv missing".into()))?;
+    let expected_epv = Decimal::from(8_075)
+        .checked_div(Decimal::from(300))
+        .ok_or_else(|| screener::error::Error::Integrity("expected epv division".into()))?;
+    let diff = epv
+        .checked_sub(expected_epv)
+        .ok_or_else(|| screener::error::Error::Integrity("epv diff overflow".into()))?
+        .abs();
+    assert!(
+        diff <= Decimal::new(1, 20),
+        "epv={epv} expected={expected_epv} diff={diff}"
+    );
+
+    // Part B: negative-EV net-cash issuer (market_cap = 900, debt = 200, cash = 1500 => EV = -400).
+    // Even with ebitda_to_ev = None, 4 of 5 cheapness factors (>= min_metrics = 3) are present,
+    // so the issuer must be ranked and Pass rather than falling to DataIncomplete.
+    let mut net_cash_snap = snapshot(&universe(quality(Decimal::from(9))));
+    for issuer in &mut net_cash_snap.issuers {
+        if issuer.id == "test:CHP" {
+            for annual in &mut issuer.annuals {
+                annual.fields.insert(
+                    "cashAndCashEquivalents".into(),
+                    value(Decimal::from(1_500), "USD"),
+                );
+            }
+        }
+    }
+    let net_cash_result = run_with_context(&net_cash_snap, &complete_context())?;
+    let net_cash_chp = find(&net_cash_result, "CHP")?;
+    assert_eq!(net_cash_chp.enterprise_value, Some(Decimal::from(-400)));
+    assert_eq!(net_cash_chp.metrics.ebitda_to_ev, None);
+    assert_eq!(net_cash_chp.ranking.metrics_used, 4);
+    assert!(net_cash_chp.ranking.position.is_some());
+    assert_eq!(
+        net_cash_chp.status,
+        F4Status::Pass,
+        "{:?}",
+        net_cash_chp.reasons
+    );
     Ok(())
 }

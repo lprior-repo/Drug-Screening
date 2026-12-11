@@ -294,11 +294,11 @@ mod tests {
     use super::*;
 
     fn filing() -> FilingChoice {
-        FilingChoice {
-            accession: "0000000001-26-000010".into(),
-            filing_date: "2026-02-20".into(),
-            form: "10-K".into(),
-        }
+        FilingChoice::new(
+            "2026-02-20".into(),
+            "10-K".into(),
+            "0000000001-26-000010".into(),
+        )
     }
 
     fn fact(amount: i32) -> Value {
@@ -309,14 +309,14 @@ mod tests {
     }
 
     fn scope<'a>(filing: &'a FilingChoice, taxonomy: &'a Map<String, Value>) -> Scope<'a> {
-        Scope {
-            gaap: taxonomy,
+        Scope::new(
+            taxonomy,
             filing,
-            end: "2025-12-31",
-            currency: Some("USD"),
-            as_of: "2026-02-24",
-            documents: None,
-        }
+            "2025-12-31",
+            Some("USD"),
+            "2026-02-24",
+            None,
+        )
     }
 
     #[test]

@@ -143,11 +143,12 @@ pub(super) fn sp500_earnings_yield_request(endpoint: &str) -> Request {
 }
 
 /// Canonical FRED series required for Filter 4 hurdle, CPI, and yield-curve checks.
-pub fn required_fred_series() -> [&'static str; 4] {
+pub fn required_fred_series() -> [&'static str; 5] {
     [
         SERIES_IG_YIELD,
         SERIES_TREASURY_10Y,
         SERIES_TBILL_3M,
+        SERIES_TBILL_3M_CMT,
         SERIES_CPI,
     ]
 }
@@ -686,25 +687,31 @@ pub(crate) fn compute_fcf_yield_hurdle(
     ig_yield_pct
         .map(|ig_pct| {
             let ig_dec = percent_to_decimal(ig_pct, "IG yield")?;
-            let bps_scale = Decimal::from(10_000_i64);
-            if let (Some(ig_s), Some(sp_s), Some(min_s)) = (
-                ig_dec.checked_mul(bps_scale),
-                policy.fcf_spread_over_ig.checked_mul(bps_scale),
-                policy.min_fcf_yield.checked_mul(bps_scale),
-            ) && ig_s.fract().is_zero()
-                && sp_s.fract().is_zero()
-                && min_s.fract().is_zero()
-                && let (Ok(ig_b), Ok(sp_b), Ok(min_b)) = (
-                    i64::try_from(ig_s),
-                    i64::try_from(sp_s),
-                    i64::try_from(min_s),
-                )
-                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&ig_b)
-                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&sp_b)
-                && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&min_b)
-            {
-                let out_bps = crate::kernel::hurdle_rate_bps(ig_b, sp_b, min_b);
-                return Ok(Decimal::new(out_bps, 4));
+            for (scale_dp, scale_factor) in [
+                (4_u32, 10_000_i64),
+                (5_u32, 100_000_i64),
+                (6_u32, 1_000_000_i64),
+            ] {
+                let scale = Decimal::from(scale_factor);
+                if let (Some(ig_s), Some(sp_s), Some(min_s)) = (
+                    ig_dec.checked_mul(scale),
+                    policy.fcf_spread_over_ig.checked_mul(scale),
+                    policy.min_fcf_yield.checked_mul(scale),
+                ) && ig_s.fract().is_zero()
+                    && sp_s.fract().is_zero()
+                    && min_s.fract().is_zero()
+                    && let (Ok(ig_b), Ok(sp_b), Ok(min_b)) = (
+                        i64::try_from(ig_s),
+                        i64::try_from(sp_s),
+                        i64::try_from(min_s),
+                    )
+                    && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&ig_b)
+                    && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&sp_b)
+                    && (0..=crate::kernel::MAX_HURDLE_INPUT_BPS).contains(&min_b)
+                {
+                    let out = crate::kernel::hurdle_rate_bps(ig_b, sp_b, min_b);
+                    return Ok(Decimal::new(out, scale_dp));
+                }
             }
             let spread = ig_dec
                 .checked_add(policy.fcf_spread_over_ig)
@@ -784,10 +791,14 @@ fn open_csv<'a>(
     payload: &'a RawPayload,
     label: &str,
 ) -> Result<(csv::StringRecord, csv::Reader<&'a [u8]>)> {
+    let bytes = payload
+        .bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(payload.bytes.as_slice());
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .flexible(false)
-        .from_reader(payload.bytes.as_slice());
+        .from_reader(bytes);
     let headers = reader.headers()?.clone();
     if headers.len() > MAX_COLUMNS {
         return Err(Error::Limit(format!("{label} CSV column count")));
@@ -1228,11 +1239,18 @@ fn is_missing_marker(text: &str) -> bool {
 
 fn parse_decimal_text(text: &str) -> Result<Decimal> {
     let trimmed = text.trim();
-    if trimmed.len() > MAX_DECIMAL_LEN {
+    if trimmed.is_empty() || trimmed.len() > MAX_DECIMAL_LEN {
         return Err(Error::Source("numeric field exceeds length limit".into()));
     }
     Decimal::from_str_exact(trimmed)
-        .map_err(|_| Error::Source(format!("decimal cannot be represented exactly: {trimmed}")))
+        .ok()
+        .or_else(|| {
+            trimmed
+                .contains(['e', 'E'])
+                .then(|| Decimal::from_scientific(trimmed).ok())
+                .flatten()
+        })
+        .ok_or_else(|| Error::Source(format!("decimal cannot be represented exactly: {trimmed}")))
 }
 
 fn json_scalar_text(value: Option<&Value>) -> Result<Option<String>> {
@@ -1662,7 +1680,7 @@ mod tests {
 
         assert_eq!(
             required_fred_series(),
-            ["BAMLC0A0CMEY", "DGS10", "DTB3", "CPIAUCSL"]
+            ["BAMLC0A0CMEY", "DGS10", "DTB3", "DGS3MO", "CPIAUCSL"]
         );
         Ok(())
     }

@@ -284,11 +284,11 @@ pub fn pe_times_pb_auto_exemption(
         .goodwill_plus_intangibles
         .zip(input.total_assets.filter(|assets| *assets > Decimal::ZERO))
         .and_then(|(intangibles, assets)| div(intangibles, assets))
-        .is_some_and(|ratio| ratio > thresholds.intangible_heavy_fraction);
+        .is_some_and(|ratio| ratio >= thresholds.intangible_heavy_fraction);
 
     if intangible_heavy {
         reasons.push(format!(
-            "intangible-heavy balance sheet (>{}% of assets)",
+            "intangible-heavy balance sheet (>={}% of assets)",
             pct_label(thresholds.intangible_heavy_fraction)
         ));
     }
@@ -374,9 +374,9 @@ pub fn pretag_mispricing_causes(input: &MispricingPretagInput<'_>) -> Vec<Mispri
     tags
 }
 
-fn latest_ebit_window(
-    samples_chronological: &[EbitMarginSample],
-) -> Option<Vec<(Decimal, Decimal)>> {
+fn latest_ebit_window<'a>(
+    samples_chronological: &'a [EbitMarginSample],
+) -> Option<Vec<(&'a str, Decimal, Decimal)>> {
     let latest_raw = samples_chronological.last()?;
     if latest_raw.revenue.is_none_or(|rev| rev <= Decimal::ZERO)
         || latest_raw.operating_income.is_none()
@@ -384,13 +384,13 @@ fn latest_ebit_window(
         return None;
     }
 
-    let valid: Vec<(Decimal, Decimal)> = samples_chronological
+    let valid: Vec<(&'a str, Decimal, Decimal)> = samples_chronological
         .iter()
         .filter_map(|sample| {
             let revenue = sample.revenue.filter(|rev| *rev > Decimal::ZERO)?;
             let operating_income = sample.operating_income?;
             let margin = div(operating_income, revenue)?;
-            Some((revenue, margin))
+            Some((sample.period_end.as_str(), revenue, margin))
         })
         .collect();
 
@@ -415,22 +415,30 @@ fn temporary_earnings_depression_tag(
     samples_chronological: &[EbitMarginSample],
 ) -> Option<MispricingPretag> {
     let window = latest_ebit_window(samples_chronological)?;
-    let prior = window.get(window.len().checked_sub(2)?)?;
+    let prior_len = window.len().checked_sub(1)?;
+    let prior = window.get(prior_len.checked_sub(1)?)?;
     let latest = window.last()?;
-    let (prior_revenue, _) = *prior;
-    let (latest_revenue, latest_margin) = *latest;
+    let (prior_period, prior_revenue, _) = *prior;
+    let (latest_period, latest_revenue, latest_margin) = *latest;
+    if !date_days(prior_period, latest_period).is_some_and(|days| (350..=380).contains(&days)) {
+        return None;
+    }
     if latest_revenue < prior_revenue {
         return None;
     }
 
-    let margins: Vec<Decimal> = window.iter().map(|(_, margin)| *margin).collect();
-    let median_margin = median(&margins)?;
+    let baseline: Vec<Decimal> = window
+        .get(..prior_len)?
+        .iter()
+        .map(|(_, _, margin)| *margin)
+        .collect();
+    let median_margin = median(&baseline)?;
     if latest_margin >= median_margin {
         return None;
     }
 
-    let mean_margin = mean(&margins)?;
-    let variance = margin_variance(&margins, mean_margin)?;
+    let mean_margin = mean(&baseline)?;
+    let variance = margin_variance(&baseline, mean_margin)?;
     let gap = sub(median_margin, latest_margin)?;
     let gap_sq = mul(gap, gap)?;
     let sigma_sq_threshold = mul(Decimal::new(225, 2), variance)?;
@@ -440,9 +448,9 @@ fn temporary_earnings_depression_tag(
             cause: MispricingCause::TemporaryEarningsDepression,
             code: "temporary_earnings_depression",
             detail: format!(
-                "latest EBIT margin {} is >=1.5 sigma below {}-year median {} with flat/growing revenue ({} vs {})",
+                "latest EBIT margin {} is >=1.5 sigma below prior {}-year median {} with flat/growing revenue ({} vs {})",
                 latest_margin.round_dp(4),
-                margins.len(),
+                baseline.len(),
                 median_margin.round_dp(4),
                 latest_revenue.round_dp(2),
                 prior_revenue.round_dp(2),
@@ -539,7 +547,8 @@ impl StressTestOutcome {
 }
 
 /// Evaluates whether either the stressed intrinsic value (`0.75 * IV`) or
-/// stressed EPV distributable cash yield (`0.75 * cash / market_cap >= hurdle`)
+/// stressed EPV distributable cash yield (`0.75 * cash / denominator >= hurdle`,
+/// where `market_cap` carries positive enterprise value for unlevered EPV cash)
 /// clears the 25% margin-of-safety sensitivity stress test.
 /// Delegates exact price-margin and outcome lattice resolution to `crate::kernel`.
 pub fn evaluate_stress_test_25pct(input: &StressTestInput) -> StressTestOutcome {
@@ -871,8 +880,8 @@ mod tests {
         );
         ensure_eq(
             &exempt_intang,
-            &Some("intangible-heavy balance sheet (>40% of assets)".to_owned()),
-            "intangibles > 40% of assets",
+            &Some("intangible-heavy balance sheet (>=40% of assets)".to_owned()),
+            "intangibles >= 40% of assets",
         )?;
 
         let exempt_yield = pe_times_pb_auto_exemption(
@@ -896,7 +905,7 @@ mod tests {
                 buybacks: Some(Decimal::from(50)),
                 fcf: Some(Decimal::from(100)),
                 buybacks_over_market_cap: Some(Decimal::new(2, 2)),
-                goodwill_plus_intangibles: Some(Decimal::from(400)),
+                goodwill_plus_intangibles: Some(Decimal::from(399)),
                 total_assets: Some(Decimal::from(1000)),
             },
             &thresholds,
@@ -1270,7 +1279,7 @@ mod proptests {
             };
             let exempt = pe_times_pb_auto_exemption(&input, &thresholds).is_some();
             let expected = (buybacks.saturating_mul(2) > fcf)
-                || (intangibles.saturating_mul(5) > assets.saturating_mul(2));
+                || (intangibles.saturating_mul(5) >= assets.saturating_mul(2));
             prop_assert_eq!(exempt, expected);
         }
     }

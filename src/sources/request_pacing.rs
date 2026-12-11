@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 
 const MAX_PACING_WAITERS: usize = 1024;
-const MAX_WAIT_ITERATIONS: usize = 4096;
+const MAX_WAITABLE_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_WAIT_DURATION: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct State {
@@ -18,15 +19,31 @@ struct State {
 }
 
 impl State {
-    fn cooldown_reason(&self, now: Instant) -> Option<String> {
+    fn blocking_cooldown_reason(&self, now: Instant) -> Option<String> {
         match self.cooldown {
             Some(Cooldown::UntilRefreshEnds) => {
                 Some("provider cooldown active for the remainder of this refresh".into())
             }
-            Some(Cooldown::Until(until)) if until > now => {
+            Some(Cooldown::Until(until))
+                if until.saturating_duration_since(now) > MAX_WAITABLE_COOLDOWN =>
+            {
                 Some("provider cooldown active; request skipped without network access".into())
             }
             _ => None,
+        }
+    }
+
+    fn waitable_cooldown_delay(&self, now: Instant) -> Duration {
+        match self.cooldown {
+            Some(Cooldown::Until(until)) => {
+                let remaining = until.saturating_duration_since(now);
+                if remaining <= MAX_WAITABLE_COOLDOWN {
+                    remaining
+                } else {
+                    Duration::ZERO
+                }
+            }
+            _ => Duration::ZERO,
         }
     }
 }
@@ -76,54 +93,70 @@ impl RequestPacing {
             .state
             .lock()
             .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
-        Ok(state.cooldown_reason(Instant::now()))
+        Ok(state.blocking_cooldown_reason(Instant::now()))
     }
 
     /// Reserves a request start in FIFO ticket order or returns the active cooldown reason.
+    /// Short bounded cooldowns (`<= 60s`) are waited out in-place rather than failing queued work.
     pub(super) fn reserve(&self) -> Result<Option<String>> {
-        let mut guard = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
-            if let Some(reason) = state.cooldown_reason(Instant::now()) {
-                return Ok(Some(reason));
-            }
-            if state.queue.len() >= MAX_PACING_WAITERS {
-                return Err(Error::Limit("request pacing waiter queue is full".into()));
-            }
-            let ticket = state.next_ticket;
-            state.next_ticket = ticket
-                .checked_add(1)
-                .ok_or_else(|| Error::Limit("request pacing ticket overflow".into()))?;
-            state.queue.push_back(ticket);
-            QueueGuard {
-                pacing: self,
-                ticket,
-                active: true,
-            }
-        };
+        let deadline = Instant::now()
+            .checked_add(MAX_WAIT_DURATION)
+            .ok_or_else(|| Error::Limit("request pacing deadline overflow".into()))?;
 
+        // Declared before `state` so `state` (MutexGuard) drops first on any exit,
+        // preventing deadlock when `QueueGuard::drop` re-acquires `self.state`.
+        let mut guard = QueueGuard {
+            pacing: self,
+            ticket: 0,
+            active: false,
+        };
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
-        for _ in 0..MAX_WAIT_ITERATIONS {
+
+        if let Some(reason) = state.blocking_cooldown_reason(Instant::now()) {
+            return Ok(Some(reason));
+        }
+        if state.queue.len() >= MAX_PACING_WAITERS {
+            return Err(Error::Limit("request pacing waiter queue is full".into()));
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("request pacing ticket overflow".into()))?;
+        state.queue.push_back(ticket);
+        guard.ticket = ticket;
+        guard.active = true;
+
+        loop {
             let now = Instant::now();
-            if let Some(reason) = state.cooldown_reason(now) {
-                drop(state);
+            if let Some(reason) = state.blocking_cooldown_reason(now) {
                 return Ok(Some(reason));
             }
+            let Some(remaining_budget) = deadline
+                .checked_duration_since(now)
+                .filter(|remaining| !remaining.is_zero())
+            else {
+                return Err(Error::Limit(
+                    "request pacing wait exceeded its bound".into(),
+                ));
+            };
             if state.queue.front() == Some(&guard.ticket) {
-                if let Some(last) = state.last_start
-                    && let Some(delay) = self
-                        .spacing
-                        .checked_sub(now.saturating_duration_since(last))
-                    && !delay.is_zero()
-                {
+                let spacing_delay = state
+                    .last_start
+                    .and_then(|last| {
+                        self.spacing
+                            .checked_sub(now.saturating_duration_since(last))
+                    })
+                    .unwrap_or(Duration::ZERO);
+                let cooldown_delay = state.waitable_cooldown_delay(now);
+                let delay = spacing_delay.max(cooldown_delay);
+                if !delay.is_zero() {
+                    let wait = delay.min(remaining_budget);
                     let (next_state, _) = self
                         .condvar
-                        .wait_timeout(state, delay)
+                        .wait_timeout(state, wait)
                         .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
                     state = next_state;
                     continue;
@@ -134,17 +167,11 @@ impl RequestPacing {
                 self.condvar.notify_all();
                 return Ok(None);
             }
-            let wait_slice = self.spacing.max(Duration::from_millis(50));
-            let (next_state, _) = self
+            state = self
                 .condvar
-                .wait_timeout(state, wait_slice)
+                .wait(state)
                 .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
-            state = next_state;
         }
-        drop(state);
-        Err(Error::Limit(
-            "request pacing wait exceeded its bound".into(),
-        ))
     }
 
     #[cfg(test)]
@@ -154,10 +181,13 @@ impl RequestPacing {
             .lock()
             .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
         let now = Instant::now();
-        if state.cooldown_reason(now).is_some() {
+        if state.blocking_cooldown_reason(now).is_some() {
             return Ok(Reservation::Hold);
         }
         if !state.queue.is_empty() {
+            return Ok(Reservation::Wait);
+        }
+        if !state.waitable_cooldown_delay(now).is_zero() {
             return Ok(Reservation::Wait);
         }
         if let Some(last) = state.last_start
@@ -184,6 +214,27 @@ impl RequestPacing {
         });
         self.condvar.notify_all();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_indefinite_cooldown(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
+        Ok(matches!(state.cooldown, Some(Cooldown::UntilRefreshEnds)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn cooldown_until(&self) -> Result<Option<Instant>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::Integrity("request pacing lock poisoned".into()))?;
+        Ok(match state.cooldown {
+            Some(Cooldown::Until(until)) => Some(until),
+            _ => None,
+        })
     }
 }
 
@@ -228,6 +279,20 @@ mod tests {
             .map_err(|_| Error::Integrity("waiter panicked".into()))??;
         assert!(waited.is_some());
         assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn short_bounded_cooldown_waits_instead_of_throttling() -> Result<()> {
+        let gate = RequestPacing::new(Duration::ZERO);
+        let short_until = Instant::now()
+            .checked_add(Duration::from_millis(40))
+            .ok_or_else(|| Error::Limit("test short cooldown deadline".into()))?;
+        gate.apply_cooldown(Some(short_until))?;
+        assert!(gate.active_cooldown()?.is_none());
+        let started = Instant::now();
+        assert!(gate.reserve()?.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(30));
         Ok(())
     }
 }

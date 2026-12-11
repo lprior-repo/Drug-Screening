@@ -130,16 +130,16 @@ fn fixture() -> TestResult {
             .value_per_share
             .amount()
             .ok_or("growth value missing")?,
-        "24.95198125015130",
-        Decimal::new(1, 10),
+        "24.95198125015130247733521776",
+        Decimal::new(1, 20),
     )?;
     close(
         full.growth
             .trigger_price
             .amount()
             .ok_or("growth trigger missing")?,
-        "16.46830762509986",
-        Decimal::new(1, 10),
+        "16.46830762509985963504124372",
+        Decimal::new(1, 20),
     )?;
     Ok(())
 }
@@ -451,11 +451,9 @@ fn stale_older_period_does_not_invalidate_current_window_value() -> TestResult {
         .iter_mut()
         .find(|issuer| issuer.id == issuer_id)
         .ok_or("FULL issuer absent")?;
-    issuer
-        .annuals
-        .first_mut()
-        .ok_or("oldest annual absent")?
-        .fiscal_year = 2010;
+    let oldest = issuer.annuals.first_mut().ok_or("oldest annual absent")?;
+    oldest.fiscal_year = 2010;
+    oldest.period_end = "2010-12-31".into();
     let rows = screen(&snapshot, &policy)?;
     let full = rows
         .iter()
@@ -1233,38 +1231,40 @@ fn price_unit_must_match_usd_valuation_before_comparison_or_anchors() -> TestRes
         );
     }
 
-    let mut nonpositive_price = base.clone();
-    let security = nonpositive_price
-        .securities
-        .iter_mut()
-        .find(|item| item.ticker == "FULL")
-        .ok_or("FULL security absent")?;
-    if let Observation::Value { provenance, .. } = security.price.clone() {
-        security.price = Observation::Value {
-            amount: Decimal::NEGATIVE_ONE,
-            provenance,
-        };
+    for invalid_price in [Decimal::ZERO, Decimal::NEGATIVE_ONE] {
+        let mut nonpositive_price = base.clone();
+        let security = nonpositive_price
+            .securities
+            .iter_mut()
+            .find(|item| item.ticker == "FULL")
+            .ok_or("FULL security absent")?;
+        if let Observation::Value { provenance, .. } = security.price.clone() {
+            security.price = Observation::Value {
+                amount: invalid_price,
+                provenance,
+            };
+        }
+        let metrics = screen(&nonpositive_price, &policy)?;
+        let run = decision::build_run(
+            &sha256(&bytes),
+            &nonpositive_price,
+            &policy,
+            &metrics,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
+            None,
+        )?;
+        let company = run
+            .companies
+            .iter()
+            .find(|company| company.ticker == "FULL")
+            .ok_or("FULL decision absent")?;
+        assert!(matches!(
+            company.price,
+            NumericValue::Missing(ref reason) if reason.contains("positive current price")
+        ));
+        assert!(company.choices.iter().all(|choice| !choice.eligible));
     }
-    let metrics = screen(&nonpositive_price, &policy)?;
-    let run = decision::build_run(
-        &sha256(&bytes),
-        &nonpositive_price,
-        &policy,
-        &metrics,
-        &std::collections::BTreeMap::new(),
-        &std::collections::BTreeMap::new(),
-        None,
-    )?;
-    let company = run
-        .companies
-        .iter()
-        .find(|company| company.ticker == "FULL")
-        .ok_or("FULL decision absent")?;
-    assert!(matches!(
-        company.price,
-        NumericValue::Missing(ref reason) if reason.contains("positive current price")
-    ));
-    assert!(company.choices.iter().all(|choice| !choice.eligible));
 
     // Reverse mismatch: USD quote with CAD statements must not make CAD
     // values comparable through USD price-dependent lenses.

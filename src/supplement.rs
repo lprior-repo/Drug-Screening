@@ -184,7 +184,8 @@ mod tests {
                   "field": "goodwillImpairment",
                   "amount": "100",
                   "report_url": "https://example.com/10k",
-                  "location": "Note 5"
+                  "location": "Note 5",
+                  "quote": "Verbatim excerpt"
                 },
                 {
                   "period_end": "2024-12-31",
@@ -192,7 +193,8 @@ mod tests {
                   "field": "goodwillImpairment",
                   "amount": "50",
                   "report_url": "https://example.com/10k",
-                  "location": "Note 5"
+                  "location": "Note 5",
+                  "quote": "Verbatim excerpt"
                 }
               ]
             }"#,

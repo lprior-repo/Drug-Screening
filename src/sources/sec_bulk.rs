@@ -41,14 +41,15 @@ const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_FLAG_ENCRYPTED: u16 = 0x0001;
 const ZIP_FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 const ZIP_FLAG_UNSUPPORTED_CRYPTO: u16 = 0x0060;
-const MAX_ZIP_MEMBERS: usize = 500_000;
+const MAX_ZIP_MEMBERS: usize = 2_000_000;
 const MAX_ZIP_HEADER_STEPS: usize = MAX_ZIP_MEMBERS.saturating_add(1);
 const MAX_ZIP_EXTRA_FIELDS: usize = 16_384;
 const MAX_ZIP_NAME_BYTES: usize = 256;
 const IO_CHUNK_BYTES: usize = 32 * 1024;
 const MAX_ENTRY_READ_STEPS: u64 = MAX_BULK_ENTRY_BYTES.saturating_add(1);
 const MAX_ARCHIVE_READ_STEPS: u64 = MAX_BULK_ARCHIVE_BYTES.saturating_add(1);
-const BULK_TX_BATCH_SIZE: usize = 50;
+const BULK_TX_BATCH_SIZE: usize = 250;
+const ZIP_BUF_CAPACITY: usize = 1024 * 1024;
 const MAX_SUBMISSION_ROWS: usize = 50_000;
 const MAX_FILINGS_PER_CIK: usize = 100_000;
 const MAX_CONCEPTS_PER_TAXONOMY: usize = 20_000;
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS sec_bulk_facts (
     form TEXT NOT NULL, fp TEXT, fy INTEGER, val TEXT NOT NULL,
     PRIMARY KEY(cik, taxonomy, concept, unit, row_index)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS sec_bulk_facts_cik_end ON sec_bulk_facts(cik, end_date);";
+CREATE INDEX IF NOT EXISTS sec_bulk_facts_cik_end ON sec_bulk_facts(cik, end_date);
+CREATE INDEX IF NOT EXISTS sec_bulk_facts_cik_concept ON sec_bulk_facts(cik, concept);";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BulkFeed {
@@ -545,6 +547,68 @@ fn drain_deflate(
     Err(Error::Limit("ZIP deflate read step ceiling".into()))
 }
 
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    total_bytes: u64,
+}
+
+impl<R> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn finalize_digest(self) -> String {
+        format!("{:x}", self.hasher.finalize())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let n_u64 = u64::try_from(n).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "file read length overflow")
+            })?;
+            let next = self.total_bytes.checked_add(n_u64).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "archive byte counter overflow",
+                )
+            })?;
+            if next > MAX_BULK_ARCHIVE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("SEC bulk archive exceeds {MAX_BULK_ARCHIVE_BYTES} bytes"),
+                ));
+            }
+            let slice = buf.get(..n).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid read length")
+            })?;
+            self.hasher.update(slice);
+            self.total_bytes = next;
+        }
+        Ok(n)
+    }
+}
+
+fn drain_hashing_reader<R: Read>(reader: &mut HashingReader<R>) -> Result<()> {
+    let mut buf = [0_u8; IO_CHUNK_BYTES];
+    for _ in 0..MAX_ARCHIVE_READ_STEPS {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+    Err(Error::Limit(format!(
+        "SEC bulk archive exceeds {MAX_BULK_ARCHIVE_BYTES} bytes"
+    )))
+}
+
 struct BatchTx<'a> {
     conn: &'a Connection,
     active: bool,
@@ -608,8 +672,10 @@ impl SecBulkStore {
         let mut connection = Connection::open_with_flags(path, flags)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "journal_mode", "DELETE")?;
-        connection.pragma_update(None, "synchronous", "EXTRA")?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        connection.pragma_update(None, "cache_size", -131_072_i64)?;
+        connection.pragma_update(None, "temp_store", "MEMORY")?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != 0 && version != BULK_DB_VERSION {
@@ -632,21 +698,27 @@ impl SecBulkStore {
     ) -> Result<BulkIngestStats> {
         validate_date(as_of)?;
         validate_timestamp(updated_at)?;
-        let archive_sha256 = sha256_file(zip_path)?;
-        let reader = BufReader::new(File::open(zip_path)?);
-        let mut stats = BulkIngestStats {
-            archive_sha256: archive_sha256.clone(),
-            ..Default::default()
-        };
+        let mut reader =
+            BufReader::with_capacity(ZIP_BUF_CAPACITY, HashingReader::new(File::open(zip_path)?));
+        let mut stats = BulkIngestStats::default();
         let mut batch = BatchTx::new(&self.connection);
         let ctx = SubmissionIngestContext {
             as_of: Some(as_of),
             updated_at,
         };
-        let res = stream_zip_members(reader, |name, bytes| {
+        let res = stream_zip_members(&mut reader, |name, bytes| {
             ingest_submissions_member(&mut batch, &ctx, name, bytes, &mut stats)
         });
         batch.finish(res.map(|_| ()))?;
+        let mut hashing = reader.into_inner();
+        drain_hashing_reader(&mut hashing)?;
+        let archive_sha256 = hashing.finalize_digest();
+        stats.archive_sha256 = archive_sha256.clone();
+        if stats.issuers_processed == 0 {
+            return Err(Error::Source(
+                "SEC submissions ZIP archive contained zero issuer records".into(),
+            ));
+        }
         self.set_watermark(&WatermarkUpdate {
             feed: BulkFeed::Submissions,
             last_date: as_of,
@@ -665,16 +737,23 @@ impl SecBulkStore {
     ) -> Result<BulkIngestStats> {
         validate_timestamp(updated_at)?;
         let last_date = date_from_timestamp(updated_at)?;
-        let archive_sha256 = sha256_file(zip_path)?;
-        let reader = BufReader::new(File::open(zip_path)?);
-        let mut stats = BulkIngestStats {
-            archive_sha256: archive_sha256.clone(),
-            ..Default::default()
-        };
-        let conn = &mut self.connection;
-        stream_zip_members(reader, |name, bytes| {
-            ingest_companyfacts_member(conn, name, bytes, updated_at, &mut stats)
-        })?;
+        let mut reader =
+            BufReader::with_capacity(ZIP_BUF_CAPACITY, HashingReader::new(File::open(zip_path)?));
+        let mut stats = BulkIngestStats::default();
+        let mut batch = BatchTx::new(&self.connection);
+        let res = stream_zip_members(&mut reader, |name, bytes| {
+            ingest_companyfacts_member(&mut batch, name, bytes, updated_at, &mut stats)
+        });
+        batch.finish(res.map(|_| ()))?;
+        let mut hashing = reader.into_inner();
+        drain_hashing_reader(&mut hashing)?;
+        let archive_sha256 = hashing.finalize_digest();
+        stats.archive_sha256 = archive_sha256.clone();
+        if stats.issuers_processed == 0 {
+            return Err(Error::Source(
+                "SEC companyfacts ZIP archive contained zero issuer records".into(),
+            ));
+        }
         self.set_watermark(&WatermarkUpdate {
             feed: BulkFeed::CompanyFacts,
             last_date: &last_date,
@@ -823,6 +902,22 @@ impl SecBulkStore {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT last_date FROM sec_bulk_watermarks WHERE feed = ?1",
+                params![update.feed.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_date) = existing
+            && update.last_date < existing_date.as_str()
+        {
+            return Err(Error::Integrity(format!(
+                "SEC bulk watermark regression for {}: {} < {existing_date}",
+                update.feed.as_str(),
+                update.last_date,
+            )));
+        }
         tx.execute(
             "INSERT INTO sec_bulk_watermarks (feed, last_date, source_url, archive_sha256, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -869,7 +964,9 @@ impl SecBulkStore {
                 let sic_code = sic_text
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()))
+                    .filter(|s| {
+                        (s.len() == 3 || s.len() == 4) && s.bytes().all(|b| b.is_ascii_digit())
+                    })
                     .and_then(|s| s.parse::<u32>().ok());
                 metadata.insert(
                     cik,
@@ -880,38 +977,131 @@ impl SecBulkStore {
                 );
             }
         }
-        let mut form_flags = std::collections::BTreeMap::<String, (bool, bool, bool)>::new();
         {
-            let mut stmt = self
-                .connection
-                .prepare("SELECT DISTINCT cik, form FROM sec_bulk_filings")?;
+            let mut stmt = self.connection.prepare(
+                "SELECT cik, form FROM sec_bulk_filings
+                 WHERE form IN ('10-K', '10-K/A', '10-KT', '10-KT/A', '20-F', '20-F/A', '40-F', '40-F/A')
+                 ORDER BY cik ASC, COALESCE(report_date, '') DESC, filing_date DESC, accession DESC",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let cik: String = row.get(0)?;
                 let form: String = row.get(1)?;
-                let entry = form_flags.entry(cik).or_insert((false, false, false));
-                match form.trim() {
-                    "10-K" | "10-K/A" | "10-KT" | "10-KT/A" => entry.0 = true,
-                    "40-F" | "40-F/A" => entry.1 = true,
-                    "20-F" | "20-F/A" => entry.2 = true,
-                    _ => {}
+                if let Some(entry) = metadata.get_mut(&cik)
+                    && entry.filer_type == crate::model::SecFilerType::Unknown
+                {
+                    entry.filer_type = match form.trim() {
+                        "10-K" | "10-K/A" | "10-KT" | "10-KT/A" => {
+                            crate::model::SecFilerType::Domestic10K
+                        }
+                        "40-F" | "40-F/A" => crate::model::SecFilerType::Canadian40F,
+                        "20-F" | "20-F/A" => crate::model::SecFilerType::Foreign20F,
+                        _ => crate::model::SecFilerType::Unknown,
+                    };
                 }
             }
         }
-        for (cik, (has_10k, has_40f, has_20f)) in form_flags {
-            if let Some(entry) = metadata.get_mut(&cik) {
-                entry.filer_type = if has_10k {
-                    crate::model::SecFilerType::Domestic10K
-                } else if has_40f {
-                    crate::model::SecFilerType::Canadian40F
-                } else if has_20f {
-                    crate::model::SecFilerType::Foreign20F
-                } else {
-                    crate::model::SecFilerType::Unknown
-                };
-            }
-        }
         Ok(metadata)
+    }
+
+    pub fn reconstruct_companyfacts_payload(
+        &self,
+        cik: &str,
+        issuer_id: &str,
+        retrieved_at: &str,
+    ) -> Result<Option<crate::model::RawPayload>> {
+        let cik = normalize_cik(cik)?;
+        let Some(issuer) = self.issuer(&cik)? else {
+            return Ok(None);
+        };
+        if issuer.facts_sha256.is_none() {
+            return Ok(None);
+        }
+        let limit = i64::try_from(MAX_FACTS_PER_CIK.saturating_add(1))
+            .map_err(|_| Error::Limit("bulk fact query limit overflow".into()))?;
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT taxonomy, concept, unit, accession, filed, end_date, start_date, form, fp, fy, val
+             FROM sec_bulk_facts WHERE cik = ?1
+             ORDER BY taxonomy ASC, concept ASC, unit ASC, row_index ASC
+             LIMIT ?2",
+        )?;
+        let mut rows = stmt.query(params![cik, limit])?;
+        let mut taxonomies = Map::<String, Value>::new();
+        let mut count = 0_usize;
+        while let Some(row) = rows.next()? {
+            if count >= MAX_FACTS_PER_CIK {
+                return Err(Error::Limit("CIK fact count exceeds query ceiling".into()));
+            }
+            count = count.saturating_add(1);
+            let taxonomy: String = row.get(0)?;
+            let concept: String = row.get(1)?;
+            let unit: String = row.get(2)?;
+            let accession: String = row.get(3)?;
+            let filed: String = row.get(4)?;
+            let end_date: String = row.get(5)?;
+            let start_date: Option<String> = row.get(6)?;
+            let form: String = row.get(7)?;
+            let fp: Option<String> = row.get(8)?;
+            let fy: Option<i64> = row.get(9)?;
+            let val_text: String = row.get(10)?;
+            let val_num = val_text
+                .parse::<serde_json::Number>()
+                .map_err(|_| Error::Integrity(format!("corrupt bulk fact number {val_text}")))?;
+            let mut fact_obj = Map::new();
+            fact_obj.insert("accn".into(), Value::String(accession));
+            fact_obj.insert("filed".into(), Value::String(filed));
+            fact_obj.insert("end".into(), Value::String(end_date));
+            if let Some(start) = start_date {
+                fact_obj.insert("start".into(), Value::String(start));
+            }
+            fact_obj.insert("form".into(), Value::String(form));
+            if let Some(fp_val) = fp {
+                fact_obj.insert("fp".into(), Value::String(fp_val));
+            }
+            if let Some(fy_val) = fy {
+                fact_obj.insert("fy".into(), Value::Number(serde_json::Number::from(fy_val)));
+            }
+            fact_obj.insert("val".into(), Value::Number(val_num));
+
+            let tax_map = taxonomies
+                .entry(taxonomy)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| Error::Integrity("taxonomy map corruption".into()))?;
+            let concept_obj = tax_map
+                .entry(concept)
+                .or_insert_with(|| {
+                    let mut m = Map::new();
+                    m.insert("units".into(), Value::Object(Map::new()));
+                    Value::Object(m)
+                })
+                .as_object_mut()
+                .ok_or_else(|| Error::Integrity("concept map corruption".into()))?;
+            let units_map = concept_obj
+                .entry("units".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| Error::Integrity("units map corruption".into()))?;
+            let unit_arr = units_map
+                .entry(unit)
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .ok_or_else(|| Error::Integrity("unit array corruption".into()))?;
+            unit_arr.push(Value::Object(fact_obj));
+        }
+        let mut root = Map::new();
+        root.insert("cik".into(), Value::String(cik.clone()));
+        root.insert("entityName".into(), Value::String(issuer.entity_name));
+        root.insert("facts".into(), Value::Object(taxonomies));
+        let bytes = serde_json::to_vec(&Value::Object(root))?;
+        let payload = crate::model::RawPayload::new(
+            &format!("sec_bulk/companyfacts/CIK{cik}.json"),
+            crate::model::Dataset::SecCompanyFacts,
+            Some(issuer_id.into()),
+            retrieved_at,
+            bytes,
+        )?;
+        Ok(Some(payload))
     }
 }
 
@@ -983,6 +1173,10 @@ fn ingest_submissions_member(
         stats.skipped_entries = stats.skipped_entries.saturating_add(1);
         return Ok(());
     };
+    if is_empty_json_object(bytes) {
+        stats.skipped_entries = stats.skipped_entries.saturating_add(1);
+        return Ok(());
+    }
     let payload = parse_submissions_payload(entry.cik(), bytes, ctx.as_of)?;
     batch.ensure_active()?;
     let inserted = persist_submissions(batch.conn, &entry, ctx, &payload)?;
@@ -994,7 +1188,7 @@ fn ingest_submissions_member(
 }
 
 fn ingest_companyfacts_member(
-    conn: &mut Connection,
+    batch: &mut BatchTx<'_>,
     name: &str,
     bytes: &[u8],
     updated_at: &str,
@@ -1004,13 +1198,25 @@ fn ingest_companyfacts_member(
         stats.skipped_entries = stats.skipped_entries.saturating_add(1);
         return Ok(());
     };
+    if is_empty_json_object(bytes) {
+        stats.skipped_entries = stats.skipped_entries.saturating_add(1);
+        return Ok(());
+    }
     let payload = parse_companyfacts_payload(&cik, bytes)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let inserted = persist_companyfacts(&tx, &cik, updated_at, &payload)?;
-    tx.commit()?;
+    batch.ensure_active()?;
+    let inserted = persist_companyfacts(batch.conn, &cik, updated_at, &payload)?;
     stats.issuers_processed = stats.issuers_processed.saturating_add(1);
     stats.facts_upserted = stats.facts_upserted.saturating_add(inserted);
-    Ok(())
+    batch.record_op()
+}
+
+fn is_empty_json_object(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect::<Vec<_>>();
+    trimmed.is_empty() || trimmed.as_slice() == b"{}"
 }
 
 enum SubmissionsEntry {
@@ -1224,7 +1430,7 @@ fn parse_single_filing(
     validate_accession(&accession)?;
     let primary_document = clean_primary_document(doc_val)?;
     let report_date = parse_optional_report_date(cols.report_dates, idx)?;
-    let amended_annual = matches!(form.as_str(), "10-K/A" | "20-F/A" | "40-F/A");
+    let amended_annual = matches!(form.as_str(), "10-K/A" | "10-KT/A" | "20-F/A" | "40-F/A");
     Ok(Some(ParsedFilingRow {
         accession,
         form,
@@ -1239,11 +1445,21 @@ fn parse_single_filing(
 
 fn clean_primary_document(doc_val: &Value) -> Result<String> {
     let primary_document = clean_text_or_empty(Some(doc_val), 256)?;
-    if primary_document.contains('/')
+    if primary_document.is_empty() {
+        return Ok(primary_document);
+    }
+    if primary_document.starts_with('/')
+        || primary_document.ends_with('/')
         || primary_document.contains('\\')
-        || primary_document.contains("..")
     {
         return Err(Error::Source("unsafe SEC primaryDocument path".into()));
+    }
+    let mut count = 0_usize;
+    for segment in primary_document.split('/') {
+        count = count.saturating_add(1);
+        if segment.is_empty() || segment == "." || segment == ".." || count > 2 {
+            return Err(Error::Source("unsafe SEC primaryDocument path".into()));
+        }
     }
     Ok(primary_document)
 }
@@ -1329,7 +1545,20 @@ fn upsert_submission_issuer(
 fn is_retained_submission_form(form: &str) -> bool {
     matches!(
         form,
-        "10-K" | "10-K/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A" | "10-Q" | "10-Q/A" | "DEF 14A"
+        "10-K"
+            | "10-K/A"
+            | "10-KT"
+            | "10-KT/A"
+            | "20-F"
+            | "20-F/A"
+            | "40-F"
+            | "40-F/A"
+            | "10-Q"
+            | "10-Q/A"
+            | "10-QT"
+            | "10-QT/A"
+            | "10"
+            | "DEF 14A"
     ) || form.starts_with("10-12B")
         || form.starts_with("10-12G")
 }
@@ -1376,7 +1605,9 @@ fn parse_items_value(value: &Value) -> Result<Option<String>> {
 
 fn parse_companyfacts_payload(cik: &str, bytes: &[u8]) -> Result<ParsedCompanyFactsPayload> {
     let value: Value = serde_json::from_slice(bytes)?;
-    if parse_json_cik(value.get("cik")).as_deref() != Some(cik) {
+    if let Some(json_cik) = value.get("cik")
+        && parse_json_cik(Some(json_cik)).as_deref() != Some(cik)
+    {
         return Err(Error::Source(
             "SEC companyfacts CIK does not match entry".into(),
         ));
@@ -1387,7 +1618,7 @@ fn parse_companyfacts_payload(cik: &str, bytes: &[u8]) -> Result<ParsedCompanyFa
         .and_then(Value::as_object)
         .ok_or_else(|| Error::Source("SEC companyfacts missing facts object".into()))?;
     let mut facts = Vec::new();
-    for taxonomy in ["us-gaap", "dei"] {
+    for taxonomy in ["us-gaap", "dei", "ifrs-full"] {
         if let Some(concepts) = facts_obj.get(taxonomy).and_then(Value::as_object) {
             parse_taxonomy_facts(taxonomy, concepts, &mut facts)?;
         }
@@ -1821,9 +2052,12 @@ fn parse_daily_index_row(
         return Ok(None);
     }
     let trigger = match form_raw.trim() {
-        "10-K" | "10-K/A" => Some(DeltaTrigger::Annual),
-        "10-Q" | "10-Q/A" => Some(DeltaTrigger::Quarterly),
+        "10-K" | "10-K/A" | "10-KT" | "10-KT/A" | "20-F" | "20-F/A" | "40-F" | "40-F/A" => {
+            Some(DeltaTrigger::Annual)
+        }
+        "10-Q" | "10-Q/A" | "10-QT" | "10-QT/A" => Some(DeltaTrigger::Quarterly),
         "8-K" | "8-K/A" => Some(DeltaTrigger::PossibleNonReliance8K),
+        "10" => Some(DeltaTrigger::CorporateEventForm10),
         f if f.starts_with("10-12B") || f.starts_with("10-12G") => {
             Some(DeltaTrigger::CorporateEventForm10)
         }
@@ -1880,12 +2114,21 @@ fn parse_sic(value: Option<&Value>) -> Option<String> {
         Value::Number(n) => n.to_string(),
         _ => return None,
     };
-    (text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())).then_some(text)
+    if (text.len() == 3 || text.len() == 4) && text.bytes().all(|b| b.is_ascii_digit()) {
+        if text.len() == 3 {
+            Some(format!("0{text}"))
+        } else {
+            Some(text)
+        }
+    } else {
+        None
+    }
 }
 
 fn parse_optional_fy(value: Option<&Value>) -> Result<Option<i32>> {
     match value {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
         Some(Value::Number(n)) => {
             let fy = n
                 .as_i64()
@@ -1894,7 +2137,7 @@ fn parse_optional_fy(value: Option<&Value>) -> Result<Option<i32>> {
                 Error::Source("SEC fact fy out of range".into())
             })?))
         }
-        Some(Value::String(s)) if !s.trim().is_empty() => {
+        Some(Value::String(s)) => {
             Ok(Some(s.trim().parse::<i32>().map_err(|_| {
                 Error::Source("SEC fact fy invalid".into())
             })?))
@@ -1989,6 +2232,7 @@ fn date_from_timestamp(ts: &str) -> Result<String> {
     Ok(date.to_owned())
 }
 
+#[cfg(test)]
 fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -2590,6 +2834,113 @@ CIK|Company Name|Form Type|Date Filed|Filename
         let parsed = parse_submissions_payload("0000000001", &sub, Some("2026-12-09"))?;
         assert_eq!(parsed.entity_name, "Bounded Corp");
         assert_eq!(parsed.filings.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_ingest_handles_real_sec_quirks_and_reconstructs_companyfacts() -> Result<()> {
+        let valid_doc = clean_primary_document(&serde_json::Value::String("ctvz..txt".into()))?;
+        assert_eq!(valid_doc, "ctvz..txt");
+        let valid_xslt =
+            clean_primary_document(&serde_json::Value::String("xslF345X03/doc.xml".into()))?;
+        assert_eq!(valid_xslt, "xslF345X03/doc.xml");
+        assert!(clean_primary_document(&serde_json::Value::String("../evil.htm".into())).is_err());
+        assert!(clean_primary_document(&serde_json::Value::String("a/../b.htm".into())).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("bulk_quirks.sqlite3");
+        let sub_zip = dir.path().join("submissions.zip");
+        let facts_zip = dir.path().join("companyfacts.zip");
+
+        let sub_json = serde_json::to_vec(&serde_json::json!({
+            "cik": "0000794929",
+            "name": "Quirk Corp.",
+            "sic": "3571",
+            "sicDescription": "ELECTRONIC COMPUTERS",
+            "filings": { "recent": {
+                "form": ["10-K"],
+                "accessionNumber": ["0000794929-26-000001"],
+                "filingDate": ["2026-02-10"],
+                "reportDate": ["2025-12-31"],
+                "primaryDocument": ["ctvz..txt"],
+                "items": [""]
+            }}
+        }))?;
+        fs::write(
+            &sub_zip,
+            build_synthetic_zip(&[
+                ZipSpec::new("CIK0000794929.json", &sub_json, EntryMode::DeflateKnown),
+                ZipSpec::new("CIK0000999999.json", b"{}", EntryMode::StoreKnown),
+            ])?,
+        )?;
+
+        let facts_json = serde_json::to_vec(&serde_json::json!({
+            "entityName": "Quirk Corp.",
+            "facts": {
+                "us-gaap": {
+                    "Revenues": { "units": { "USD": [{
+                        "accn": "0000794929-26-000001",
+                        "filed": "2026-02-10",
+                        "end": "2025-12-31",
+                        "start": "2025-01-01",
+                        "form": "10-K",
+                        "fp": "FY",
+                        "fy": 2025,
+                        "val": 1234567
+                    }] } }
+                }
+            }
+        }))?;
+        fs::write(
+            &facts_zip,
+            build_synthetic_zip(&[
+                ZipSpec::new("CIK0000794929.json", &facts_json, EntryMode::DeflateKnown),
+                ZipSpec::new("CIK0000999999.json", b"{}", EntryMode::StoreKnown),
+            ])?,
+        )?;
+
+        let mut store = SecBulkStore::open(&db_path)?;
+        let sub_stats = store.ingest_submissions_zip(
+            &sub_zip,
+            "2026-12-09",
+            "2026-12-09T12:00:00Z",
+            "sec://submissions.zip",
+        )?;
+        assert_eq!(sub_stats.issuers_processed, 1);
+        assert_eq!(sub_stats.skipped_entries, 1);
+
+        let facts_stats = store.ingest_companyfacts_zip(
+            &facts_zip,
+            "2026-12-09T12:00:00Z",
+            "sec://companyfacts.zip",
+        )?;
+        assert_eq!(facts_stats.issuers_processed, 1);
+        assert_eq!(facts_stats.skipped_entries, 1);
+        assert_eq!(facts_stats.facts_upserted, 1);
+
+        let reconstructed = store
+            .reconstruct_companyfacts_payload(
+                "0000794929",
+                "cik:0000794929",
+                "2026-12-09T12:00:00Z",
+            )?
+            .ok_or_else(|| Error::Integrity("missing reconstructed payload".into()))?;
+        let parsed = serde_json::from_slice::<Value>(&reconstructed.bytes)?;
+        assert_eq!(
+            parsed.get("cik").and_then(Value::as_str),
+            Some("0000794929")
+        );
+        assert_eq!(
+            parsed
+                .get("facts")
+                .and_then(|f| f.get("us-gaap"))
+                .and_then(|g| g.get("Revenues"))
+                .and_then(|c| c.get("units"))
+                .and_then(|u| u.get("USD"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
         Ok(())
     }
 }

@@ -383,7 +383,8 @@ impl Policy {
         }
         self.validate_ingestion()?;
         self.validate_investment_ranges()?;
-        if self.sector_groups.len() > 256 || self.circle_of_competence.len() > 15_000 {
+        self.filter4.validate()?;
+        if self.sector_groups.len() > 2_048 || self.circle_of_competence.len() > 15_000 {
             return Err(Error::Limit("policy mapping or exclusion count".into()));
         }
         for exclusion in &self.circle_of_competence {
@@ -400,11 +401,11 @@ impl Policy {
         let data = &self.data;
         if data.minimum_annual_years == 0
             || data.minimum_annual_years > data.target_annual_years
-            || data.target_annual_years >= data.requested_annual_years
+            || data.target_annual_years > data.requested_annual_years
             || data.requested_annual_years > MAX_YEARS
         {
             return Err(Error::Invalid(
-                "history bounds require 0 < minimum <= target < requested <= 40".into(),
+                "history bounds require 0 < minimum <= target <= requested <= 40".into(),
             ));
         }
         if !(1..=3).contains(&data.max_attempts)
@@ -413,7 +414,7 @@ impl Policy {
             || !(200..=10_000).contains(&data.feed_spacing_ms)
         {
             return Err(Error::Invalid(
-                "HTTP bounds: 1–3 attempts, 1–60 second timeout, 200–10000 ms spacing".into(),
+                "HTTP bounds: 1–3 attempts, 1–60 second timeout, 105–10000 ms SEC spacing, 200–10000 ms feed spacing".into(),
             ));
         }
         if data.cpi_series != "CPIAUCSL" {

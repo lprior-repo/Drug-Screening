@@ -76,6 +76,7 @@ fn annual_amendment_evidence(
         .iter()
         .filter(|filing| {
             filing.amended_annual
+                && filing.filing_date <= data.as_of
                 && annual_form_base(&filing.form) == Some(base_form)
                 && filing.report_date.as_deref() == Some(report_date)
         })
@@ -223,7 +224,7 @@ pub(super) fn pack(root: &Path, store: &Store, options: PackRequest<'_>) -> Resu
     let doc_id = |forms: &[&str]| {
         iss.filings
             .iter()
-            .filter(|f| forms.contains(&f.form.as_str()))
+            .filter(|f| forms.contains(&f.form.as_str()) && f.filing_date <= data.as_of)
             .max_by_key(|f| (&f.filing_date, &f.accession))
             .map(|f| format!("{}/{}", f.accession, f.primary_document))
     };
@@ -464,6 +465,18 @@ pub(super) fn captured_proxy<'a>(
     issuer: &model::Issuer,
 ) -> Option<(&'a model::PayloadRef, String)> {
     let payload = attachment(data, &Dataset::Proxy, &issuer.id)?;
+    let filing = proxy_filing_for_source(&payload.source, issuer.cik.as_deref(), &issuer.filings)?;
+    Some((
+        payload,
+        format!("{}/{}", filing.accession, filing.primary_document),
+    ))
+}
+
+pub(super) fn captured_proxy_with_index<'a>(
+    index: &SnapshotIndex<'a>,
+    issuer: &model::Issuer,
+) -> Option<(&'a model::PayloadRef, String)> {
+    let payload = index.attachment(&Dataset::Proxy, &issuer.id)?;
     let filing = proxy_filing_for_source(&payload.source, issuer.cik.as_deref(), &issuer.filings)?;
     Some((
         payload,

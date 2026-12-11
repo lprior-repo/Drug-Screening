@@ -142,6 +142,39 @@ fn frozen_run_replay_does_not_depend_on_project_working_directory() {
         String::from_utf8_lossy(&replay.stderr)
     );
     assert!(replay_path.exists());
+    let replay_bytes = fs::read(&replay_path);
+    assert!(replay_bytes.is_ok(), "replayed run file must be readable");
+    if let Ok(replay_bytes) = replay_bytes {
+        assert!(
+            !replay_bytes.is_empty(),
+            "replayed run output must be non-empty"
+        );
+        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&replay_bytes);
+        assert!(parsed.is_ok(), "replayed run output must be valid JSON");
+        if let Ok(parsed) = parsed {
+            assert_eq!(
+                parsed
+                    .get("snapshot_id")
+                    .and_then(serde_json::Value::as_str),
+                Some(snapshot.as_str())
+            );
+            assert!(
+                parsed
+                    .get("companies")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|companies| !companies.is_empty())
+            );
+        }
+        let replay_stdout = String::from_utf8(replay.stdout);
+        assert!(replay_stdout.is_ok(), "replay stdout must be UTF-8");
+        if let Ok(replay_stdout) = replay_stdout {
+            assert!(replay_stdout.contains(&format!("Verified offline replay {run_id}")));
+            assert!(replay_stdout.contains(&format!(
+                "Result SHA-256: {}",
+                screener::model::sha256(&replay_bytes)
+            )));
+        }
+    }
 }
 
 #[test]
@@ -214,7 +247,7 @@ fn invalid_inputs_never_create_a_store_or_overwrite_an_export() {
 }
 
 #[test]
-fn tampered_payload_is_rejected_by_replay_and_coverage() {
+fn tampered_payload_is_rejected_by_verify_and_replay() {
     let temp = TempDir::new().expect("temp");
     let root = temp.path().join("store");
     let id = seed(&root);
@@ -226,9 +259,50 @@ fn tampered_payload_is_rejected_by_replay_and_coverage() {
     let object_path = root.join("payloads").join(&payload.hash);
     fs::remove_file(&object_path).expect("replace test payload");
     fs::write(object_path, b"tampered").expect("corrupt payload");
-    let output = command(&root, &["coverage", "--snapshot", &id]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("integrity"));
+
+    let replay_out = temp.path().join("tampered-replay.json");
+    let replay_arg = replay_out.to_str();
+    assert!(replay_arg.is_some(), "temp replay path must be UTF-8");
+    if let Some(replay_arg) = replay_arg {
+        let replay_output = command(
+            &root,
+            &["replay", "--snapshot", &id, "--output", replay_arg],
+        );
+        assert!(!replay_output.status.success());
+        assert!(String::from_utf8_lossy(&replay_output.stderr).contains("integrity"));
+        assert!(
+            !replay_out.exists(),
+            "tampered replay must not write an output file"
+        );
+    }
+
+    let verify_output = command(&root, &["verify", "--snapshot", &id]);
+    assert!(!verify_output.status.success());
+    assert!(String::from_utf8_lossy(&verify_output.stderr).contains("integrity"));
+}
+
+#[test]
+fn coverage_and_explain_read_the_manifest_without_rehashing_payloads() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path().join("store");
+    let id = seed(&root);
+    let snapshot = Store::open_read_only(&root)
+        .expect("store")
+        .verify(&id)
+        .expect("verified");
+    let payload = snapshot.payloads.first().expect("raw reference");
+    let object_path = root.join("payloads").join(&payload.hash);
+    fs::remove_file(&object_path).expect("replace test payload");
+    fs::write(object_path, b"tampered").expect("corrupt payload");
+    let ticker = snapshot
+        .securities
+        .first()
+        .map(|security| security.ticker.as_str())
+        .expect("seeded security");
+    let coverage = command(&root, &["coverage", "--snapshot", &id]);
+    assert!(coverage.status.success());
+    let explain = command(&root, &["explain", "--snapshot", &id, "--ticker", ticker]);
+    assert!(explain.status.success());
 }
 
 #[test]

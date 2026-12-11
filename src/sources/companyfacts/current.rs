@@ -93,14 +93,7 @@ pub(super) fn current_balance(
         (super::CurrencyInference::Absent, Some(statement)) => statement.currency.clone(),
         (super::CurrencyInference::Absent, None) => return None,
     };
-    let scope = Scope {
-        gaap,
-        filing: &filing,
-        end: period_end,
-        currency: Some(&currency),
-        as_of,
-        documents: None,
-    };
+    let scope = Scope::new(gaap, &filing, period_end, Some(&currency), as_of, None);
     let mut fields: BTreeMap<String, SecFactValue> = BALANCE_FIELDS
         .iter()
         .filter_map(|name| {
@@ -132,6 +125,7 @@ pub(super) fn current_balance(
                 balance_html::inline_cover_shares(document, expected_cik, period_end)
             })
             .or_else(|| cover.sole_outstanding_common())
+            .or_else(|| parity_common_shares(&cover))
             .map_or((shares_as_of, share_fact), |(date, fact)| {
                 (Some(date), fact)
             })
@@ -151,6 +145,60 @@ pub(super) fn current_balance(
         cover_classes_complete: cover.complete,
         same_economic_claim: cover.parity,
     })
+}
+
+fn parity_common_shares(cover: &cover_shares::CoverEvidence) -> Option<(String, SecFactValue)> {
+    if !cover.complete {
+        return None;
+    }
+    let parity = cover.parity.as_ref()?;
+    let positive_common: Vec<_> = cover
+        .classes
+        .iter()
+        .filter(|class| class.is_common && class.shares > rust_decimal::Decimal::ZERO)
+        .collect();
+    if positive_common.len() < 2 {
+        return None;
+    }
+    let date = positive_common.first()?.shares_as_of.as_str();
+    if positive_common.iter().any(|class| {
+        class.shares_as_of != date
+            || !class.shares.fract().is_zero()
+            || !parity.members.contains(&class.member)
+    }) {
+        return None;
+    }
+    let total = positive_common
+        .iter()
+        .try_fold(rust_decimal::Decimal::ZERO, |sum, class| {
+            sum.checked_add(class.shares)
+        })?;
+    if total <= rust_decimal::Decimal::ZERO {
+        return None;
+    }
+    let mut locations: Vec<String> = cover
+        .classes
+        .iter()
+        .filter(|class| class.is_common)
+        .flat_map(|class| class.locations.iter().cloned())
+        .collect();
+    locations.push(parity.location.clone());
+    Some((
+        date.into(),
+        SecFactValue {
+            state: SecFactState::Value,
+            amount: Some(total),
+            unit: "shares".into(),
+            concepts: vec!["EntityCommonStockSharesOutstanding".into()],
+            locations,
+            start_date: None,
+            reason: None,
+            transformations: vec![format!(
+                "exact SEC cover verified economic parity across common share classes ({}); summed identical-claim common shares",
+                parity.location
+            )],
+        },
+    ))
 }
 
 fn share_cover(
@@ -264,11 +312,11 @@ mod tests {
 
     #[test]
     fn actual_quarter_end_shares_supply_a_fallback_but_conflicts_hold() {
-        let filing = FilingChoice {
-            accession: "0000000001-26-000001".into(),
-            filing_date: "2026-11-01".into(),
-            form: "10-Q".into(),
-        };
+        let filing = FilingChoice::new(
+            "2026-11-01".into(),
+            "10-Q".into(),
+            "0000000001-26-000001".into(),
+        );
         let row = |date, value| {
             json!({"end":date, "val":value, "accn":filing.accession,
                 "filed":filing.filing_date, "form":filing.form, "fp":"Q3"})

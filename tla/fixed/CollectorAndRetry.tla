@@ -5,13 +5,10 @@ EXTENDS Naturals
 \* Refinement map:
 \*   maxAttemptsInput -> Collector.max_attempts (validated in 1..=3 before HTTP loop, BUG-16)
 \*   liveCallsBurned  -> HTTP calls issued before validation error
-\*   staged           -> Collector.staging.is_some() (disk-staged keeps only latest payload in RAM
-\*                       by design per src/sources/enrich.rs:1030)
 \*   payloadCount / attemptCount -> Collector.references.len() / Collector.attempts.len()
 \*   MergeFailClean / MergeCommitAtomic -> pre-validated Collector::merge() (BUG-22, BUG-31)
 
 VARIABLES
-    staged,
     liveCallsBurned,
     maxAttemptsInput,
     preflightError,
@@ -19,11 +16,10 @@ VARIABLES
     attemptCount,
     phase               \* "init" | "fetch1" | "fetch2" | "done"
 
-vars == <<staged, liveCallsBurned, maxAttemptsInput, preflightError,
+vars == <<liveCallsBurned, maxAttemptsInput, preflightError,
           payloadCount, attemptCount, phase>>
 
 Init ==
-    /\ staged \in BOOLEAN
     /\ liveCallsBurned = 0
     /\ maxAttemptsInput \in {0, 3, 4}
     /\ preflightError = FALSE
@@ -37,7 +33,7 @@ PreflightReject ==
     /\ preflightError' = TRUE
     /\ liveCallsBurned' = 0
     /\ phase' = "done"
-    /\ UNCHANGED <<staged, maxAttemptsInput, payloadCount, attemptCount>>
+    /\ UNCHANGED <<maxAttemptsInput, payloadCount, attemptCount>>
 
 Fetch1 ==
     /\ phase = "init"
@@ -46,7 +42,7 @@ Fetch1 ==
     /\ attemptCount' = 1
     /\ liveCallsBurned' = 1
     /\ phase' = "fetch1"
-    /\ UNCHANGED <<staged, maxAttemptsInput, preflightError>>
+    /\ UNCHANGED <<maxAttemptsInput, preflightError>>
 
 Fetch2 ==
     /\ phase = "fetch1"
@@ -54,13 +50,13 @@ Fetch2 ==
     /\ attemptCount' = 2
     /\ liveCallsBurned' = 2
     /\ phase' = "fetch2"
-    /\ UNCHANGED <<staged, maxAttemptsInput, preflightError>>
+    /\ UNCHANGED <<maxAttemptsInput, preflightError>>
 
 \* Atomic merge: either fails during pre-validation (no mutation) or commits both payloads & attempts
 MergeFailClean ==
     /\ phase = "fetch2"
     /\ phase' = "done"
-    /\ UNCHANGED <<staged, liveCallsBurned, maxAttemptsInput, preflightError,
+    /\ UNCHANGED <<liveCallsBurned, maxAttemptsInput, preflightError,
                    payloadCount, attemptCount>>
 
 MergeCommitAtomic ==
@@ -68,7 +64,7 @@ MergeCommitAtomic ==
     /\ payloadCount' = payloadCount + 2
     /\ attemptCount' = attemptCount + 2
     /\ phase' = "done"
-    /\ UNCHANGED <<staged, liveCallsBurned, maxAttemptsInput, preflightError>>
+    /\ UNCHANGED <<liveCallsBurned, maxAttemptsInput, preflightError>>
 
 Done ==
     /\ phase = "done"
@@ -85,7 +81,6 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-    /\ staged \in BOOLEAN
     /\ liveCallsBurned \in 0..2
     /\ maxAttemptsInput \in {0, 3, 4}
     /\ preflightError \in BOOLEAN

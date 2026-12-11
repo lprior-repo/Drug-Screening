@@ -4,7 +4,7 @@ EXTENDS Naturals, FiniteSets, Sequences
 \* Explicit, bug-free state machine for:
 \*   - MarketEvidenceStore durable lease (src/market_evidence_store.rs)
 \*   - RequestPacing FIFO ticket queue (src/sources/request_pacing.rs)
-\*   - LiveProvider monotonic cooldown + RAII reservation release (src/sources/transport.rs)
+\*   - LiveProvider monotonic cooldown + RAII reservation release + lease-fenced HTTP (src/sources/transport.rs)
 
 CONSTANTS Workers, MaxTime
 
@@ -113,9 +113,22 @@ AbortQueuedOnCooldown ==
     /\ UNCHANGED <<now, dbCooldown, dbCooldownUntil, memCooldown, memCooldownUntil,
                    pacingCooldown, pacingLastStart>>
 
-\* FIX 4: Monotonic cooldown merge for memCooldown (never shortens or downgrades Indefinite)
+\* FIX 4: Lease renewal while an in-flight HTTP request still holds an active lease
+RenewLease(w) ==
+    /\ pc[w] = "Paced"
+    /\ dbResOwner = w
+    /\ dbResUntil > now
+    /\ dbResUntil < MaxTime
+    /\ dbResUntil' = IF now + 2 <= MaxTime THEN now + 2 ELSE MaxTime
+    /\ UNCHANGED <<now, dbResOwner, dbCooldown, dbCooldownUntil, memActiveRes,
+                   memCooldown, memCooldownUntil, pacingCooldown, pacingLastStart,
+                   waitQueue, pc>>
+
+\* FIX 5: Monotonic cooldown merge for memCooldown (never shortens or downgrades Indefinite)
 Http429(w, isIndef, untilT) ==
     /\ pc[w] = "Paced"
+    /\ dbResOwner = w
+    /\ dbResUntil > now
     /\ pacingCooldown' = IF pacingCooldown = "INDEFINITE" \/ isIndef THEN "INDEFINITE" ELSE "TIMED"
     /\ memCooldown' = [memCooldown EXCEPT ![w] =
             IF @ = "INDEFINITE" \/ isIndef THEN "INDEFINITE" ELSE "TIMED"]
@@ -133,6 +146,8 @@ Http429(w, isIndef, untilT) ==
 
 HttpOkFinish(w) ==
     /\ pc[w] = "Paced"
+    /\ dbResOwner = w
+    /\ dbResUntil > now
     /\ IF memActiveRes[w] /\ dbResOwner = w THEN
           /\ dbResOwner' = "NONE"
           /\ dbResUntil' = 0
@@ -144,20 +159,25 @@ HttpOkFinish(w) ==
     /\ UNCHANGED <<now, dbCooldown, dbCooldownUntil, memCooldown, memCooldownUntil,
                    pacingCooldown, pacingLastStart, waitQueue>>
 
-\* FIX 5: clear_cooldown does NOT remove memActiveRes unless DB reservation is also cleared
+\* FIX 6: clear_cooldown does NOT remove memActiveRes unless DB reservation is also cleared
 ClearCooldownFixed ==
     /\ dbCooldown' = "NONE"
     /\ dbCooldownUntil' = 0
     /\ UNCHANGED <<now, dbResOwner, dbResUntil, memActiveRes, memCooldown,
                    memCooldownUntil, pacingCooldown, pacingLastStart, waitQueue, pc>>
 
+\* FIX 7: Wall-clock time advances freely during Paced; lease-bound HTTP timeout cancels
+\* any in-flight HTTP request whose lease deadline is reached so no expired worker remains in HTTP.
 Tick ==
     /\ now < MaxTime
-    /\ \A w \in Workers : pc[w] = "Paced" => (dbResOwner = w /\ dbResUntil > now + 1)
-    /\ now' = now + 1
+    /\ LET nextNow == now + 1
+           expiredInHttp(w) == pc[w] = "Paced" /\ ~(dbResOwner = w /\ dbResUntil > nextNow)
+       IN /\ now' = nextNow
+          /\ pc' = [w \in Workers |-> IF expiredInHttp(w) THEN "Idle" ELSE pc[w]]
+          /\ memActiveRes' = [w \in Workers |-> IF expiredInHttp(w) THEN FALSE ELSE memActiveRes[w]]
     /\ UNCHANGED <<dbResOwner, dbResUntil, dbCooldown, dbCooldownUntil,
-                   memActiveRes, memCooldown, memCooldownUntil, pacingCooldown,
-                   pacingLastStart, waitQueue, pc>>
+                   memCooldown, memCooldownUntil, pacingCooldown,
+                   pacingLastStart, waitQueue>>
 
 StutterAtEnd ==
     /\ now = MaxTime
@@ -173,6 +193,7 @@ Next ==
         \/ ReserveDb(w)
         \/ PacingRejectReleasesDb(w)
         \/ EnqueuePacing(w)
+        \/ RenewLease(w)
         \/ \E b \in {TRUE, FALSE}, t \in 1..MaxTime : Http429(w, b, t)
         \/ HttpOkFinish(w)
 
@@ -198,6 +219,9 @@ NoLeakedReservationWhenIdle ==
 
 OwnershipSynced ==
     \A w \in Workers : (dbResOwner = w /\ dbResUntil > now) => memActiveRes[w]
+
+PacedHoldsActiveLease ==
+    \A w \in Workers : (pc[w] = "Paced") => (dbResOwner = w /\ dbResUntil > now)
 
 MutualExclusionInHttp ==
     Cardinality({w \in Workers : pc[w] = "Paced"}) <= 1

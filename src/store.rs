@@ -5,7 +5,7 @@
 //! can replace directories while this process is using them.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ use crate::model::{
 
 const MAX_ATTEMPTS: usize = MAX_PAYLOADS * 3;
 const MAX_FIELDS: usize = 128;
-const MAX_FILINGS: usize = 2_000;
+pub(crate) const MAX_FILINGS: usize = 2_000;
 const MAX_TOTAL_FILINGS: usize = 1_000_000;
 const MAX_SPLITS: usize = 1_000;
 const MAX_SERIES: usize = 32;
@@ -39,9 +39,9 @@ const MAX_TEMP_ATTEMPTS: usize = 16;
 const MAX_STAGED_PAYLOADS: usize = MAX_PAYLOADS;
 const MAX_STAGED_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_PATH_COMPONENTS: usize = 128;
-// Up to MAX_SECURITIES share classes × 40 periods × 20 mapped/source-status fields.
-const MAX_INDEXED_SEC_FACT_ROWS: usize = MAX_SECURITIES * MAX_YEARS * 20;
-const MAX_INDEXED_SPLIT_ROWS: usize = 1_000_000;
+// Aligned with validate_bounds: MAX_SECURITIES × MAX_YEARS × MAX_FIELDS and MAX_SECURITIES × MAX_SPLITS.
+const MAX_INDEXED_SEC_FACT_ROWS: usize = MAX_SECURITIES * MAX_YEARS * MAX_FIELDS;
+const MAX_INDEXED_SPLIT_ROWS: usize = MAX_SECURITIES * MAX_SPLITS;
 const DATABASE_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -232,7 +232,7 @@ impl StagingStore {
                 }
                 if metadata.permissions().readonly() {
                     match fs::hard_link(&archived, objects.join(hash.as_str())) {
-                        Ok(()) => return sync_directory(&objects, &WriteCapability),
+                        Ok(()) => return Ok(()),
                         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
                         Err(error) => return Err(error.into()),
                     }
@@ -246,7 +246,7 @@ impl StagingStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        write_object(&objects, hash, bytes, &WriteCapability)
+        write_staged_object(&objects, hash, bytes)
     }
 
     /// Associates a parsed symbol with a batch whose bytes are already staged.
@@ -548,6 +548,8 @@ impl Store {
         validate_read_only_header(&database)?;
         let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "query_only", "ON")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
         validate_database_version(&connection)?;
         Ok(Self {
             root,
@@ -634,18 +636,17 @@ impl Store {
         };
         let prepared = ValidatedStagedDraft::new(snapshot, stage)?;
         let mut previous_hash: Option<&str> = None;
+        let mut wrote_payloads = false;
         for reference in &prepared.snapshot.payloads {
             if previous_hash == Some(reference.hash.as_str()) {
                 continue;
             }
-            let bytes = stage.read_payload(&reference.hash)?;
-            write_object(
-                &self.root.join("payloads"),
-                &ContentHash::parse(&reference.hash)?,
-                &bytes,
-                capability,
-            )?;
+            let hash = ContentHash::parse(&reference.hash)?;
+            wrote_payloads |= store_staged_object(&self.root, stage, &hash, capability)?;
             previous_hash = Some(&reference.hash);
+        }
+        if wrote_payloads {
+            sync_directory(&self.root.join("payloads"), capability)?;
         }
         write_object(
             &self.root.join("manifests"),
@@ -730,9 +731,13 @@ impl Store {
                 ));
             }
         }
-        let new_hashes = supplemental
+        let unique_new_hashes: BTreeSet<&str> = supplemental
+            .iter()
+            .map(|reference| reference.hash.as_str())
+            .collect();
+        let new_hashes = unique_new_hashes
             .into_iter()
-            .map(|reference| ContentHash::parse(&reference.hash))
+            .map(ContentHash::parse)
             .collect::<Result<Vec<_>>>()?;
         snapshot.derived_from_snapshot = Some(parent_id.into());
         validate_bounds(&snapshot)?;
@@ -741,8 +746,12 @@ impl Store {
         let manifest = encode_manifest(&snapshot)?;
         validate_manifest_size(&manifest)?;
         verify_payload_files(&self.root, &parent.payloads)?;
+        let mut wrote_payloads = false;
         for hash in &new_hashes {
-            store_staged_object(&self.root, stage, hash, capability)?;
+            wrote_payloads |= store_staged_object(&self.root, stage, hash, capability)?;
+        }
+        if wrote_payloads {
+            sync_directory(&self.root.join("payloads"), capability)?;
         }
         let id = ContentHash::parse(&sha256(&manifest))?;
         write_object(&self.root.join("manifests"), &id, &manifest, capability)?;
@@ -769,7 +778,14 @@ impl Store {
         }
         let directory = self.root.join("failures");
         let destination = directory.join(format!("{}.json", prepared.id.as_str()));
-        write_immutable_at(&directory, &destination, &prepared.manifest, capability)?;
+        write_immutable_at(
+            &directory,
+            &destination,
+            &prepared.manifest,
+            capability,
+            true,
+            true,
+        )?;
         sync_directory(&self.root, capability)?;
         Ok(prepared.id.0)
     }
@@ -820,7 +836,7 @@ impl Store {
         }
         let directory = self.root.join("failures");
         let destination = directory.join(format!("{}.json", id.as_str()));
-        write_immutable_at(&directory, &destination, &manifest, capability)?;
+        write_immutable_at(&directory, &destination, &manifest, capability, true, true)?;
         sync_directory(&self.root, capability)?;
         Ok(id.0)
     }
@@ -847,9 +863,6 @@ impl Store {
         let id = ContentHash::parse(snapshot_id)?;
         let index = read_index(&self.connection, &id)?;
         let bytes = read_object(&self.root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
-        if sha256(&bytes) != id.as_str() {
-            return Err(Error::Integrity("manifest hash mismatch".into()));
-        }
         let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
         validate_bounds(&snapshot)?;
         canonicalize(&mut snapshot);
@@ -996,19 +1009,23 @@ fn store_staged_object(
     stage: &StagingStore,
     hash: &ContentHash,
     capability: &WriteCapability,
-) -> Result<()> {
+) -> Result<bool> {
     let bytes = stage.read_payload(hash.as_str())?;
     let directory = root.join("payloads");
     require_directory(&directory)?;
     let destination = directory.join(hash.as_str());
     let staged = stage.root.join("objects").join(hash.as_str());
     match fs::hard_link(staged, &destination) {
-        Ok(()) => sync_directory(&directory, capability),
+        Ok(()) => {
+            File::open(&destination)?.sync_all()?;
+            Ok(true)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            existing_object_matches(&destination, &bytes, capability)
+            existing_object_matches(&destination, &bytes)?;
+            Ok(false)
         }
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-            write_object(&directory, hash, &bytes, capability)
+            write_object_unsynced(&directory, hash, &bytes, capability)
         }
         Err(error) => Err(error.into()),
     }
@@ -1188,9 +1205,27 @@ fn canonicalize(snapshot: &mut Snapshot) {
                 normalize(observation);
             }
         }
+        issuer
+            .sec_annuals
+            .sort_unstable_by(|a, b| a.period_end.cmp(&b.period_end));
+        for sec_annual in &mut issuer.sec_annuals {
+            if let Some(balance) = &mut sec_annual.current_balance {
+                balance
+                    .cover_classes
+                    .sort_unstable_by(|a, b| a.member.cmp(&b.member));
+                if let Some(parity) = &mut balance.same_economic_claim {
+                    parity.members.sort_unstable();
+                }
+            }
+        }
     }
     for security in &mut snapshot.securities {
         normalize(&mut security.price);
+        if let Some(history) = &mut security.price_history {
+            history
+                .daily_endpoints
+                .sort_unstable_by(|a, b| a.date.cmp(&b.date));
+        }
         security.splits.sort_unstable_by(|a, b| a.date.cmp(&b.date));
         for split in &mut security.splits {
             normalize(&mut split.numerator);
@@ -1334,8 +1369,9 @@ fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
         &snapshot.attempts,
         &snapshot.policy_hash,
     )?;
+    let validation_index = SnapshotValidationIndex::new(snapshot);
     for issuer in &snapshot.issuers {
-        validate_issuer(issuer, snapshot)?;
+        validate_issuer(issuer, snapshot, &validation_index)?;
     }
     for security in &snapshot.securities {
         validate_security(security, snapshot)?;
@@ -1390,7 +1426,9 @@ fn add_payload_size(total: u64, bytes: u64) -> Result<u64> {
         .checked_add(bytes)
         .ok_or_else(|| Error::Limit("payload byte total".into()))?;
     if next > MAX_SNAPSHOT_PAYLOAD_BYTES {
-        return Err(Error::Limit("snapshot payloads exceed 512 MiB".into()));
+        return Err(Error::Limit(format!(
+            "snapshot payloads exceed {MAX_SNAPSHOT_PAYLOAD_BYTES} bytes"
+        )));
     }
     Ok(next)
 }
@@ -1401,6 +1439,47 @@ fn payload_group<'a>(payloads: &'a [PayloadRef], hash: &str) -> Result<&'a [Payl
     payloads
         .get(start..end)
         .ok_or_else(|| Error::Integrity("payload range".into()))
+}
+
+fn attempt_group<'a>(attempts: &'a [FetchAttempt], hash: &str) -> Result<&'a [FetchAttempt]> {
+    let target = Some(hash);
+    let start = attempts.partition_point(|attempt| attempt.payload_hash.as_deref() < target);
+    let end = attempts.partition_point(|attempt| attempt.payload_hash.as_deref() <= target);
+    attempts
+        .get(start..end)
+        .ok_or_else(|| Error::Integrity("attempt range".into()))
+}
+
+struct SnapshotValidationIndex<'a> {
+    provisional_gap_issuers: HashSet<&'a str>,
+    incomplete_filing_gap_issuers: HashSet<&'a str>,
+    issuers_with_securities: HashSet<&'a str>,
+}
+
+impl<'a> SnapshotValidationIndex<'a> {
+    fn new(snapshot: &'a Snapshot) -> Self {
+        let mut provisional_gap_issuers = HashSet::new();
+        let mut incomplete_filing_gap_issuers = HashSet::new();
+        for gap in &snapshot.gaps {
+            if let Some(subject) = gap.subject.as_deref() {
+                if gap.code == "provisional_issuer_identity" {
+                    provisional_gap_issuers.insert(subject);
+                } else if gap.code == "sec_filing_history_incomplete" {
+                    incomplete_filing_gap_issuers.insert(subject);
+                }
+            }
+        }
+        let issuers_with_securities = snapshot
+            .securities
+            .iter()
+            .map(|security| security.issuer_id.as_str())
+            .collect();
+        Self {
+            provisional_gap_issuers,
+            incomplete_filing_gap_issuers,
+            issuers_with_securities,
+        }
+    }
 }
 
 fn validate_attribution_graph(
@@ -1530,20 +1609,25 @@ fn validate_raw_references(snapshot: &Snapshot, raw: &[RawPayload]) -> Result<()
     Ok(())
 }
 
-fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
+fn validate_issuer(
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+    validation_index: &SnapshotValidationIndex<'_>,
+) -> Result<()> {
     identifier(&issuer.id)?;
     text(&issuer.name, 1_024, false, "issuer name")?;
     for value in [&issuer.sector, &issuer.industry].into_iter().flatten() {
         text(value, 1_024, false, "issuer classification")?;
     }
-    validate_issuer_identity(issuer, snapshot)?;
+    validate_issuer_identity(issuer, snapshot, validation_index)?;
     bounded(issuer.filings.len(), MAX_FILINGS, "issuer filings")?;
-    unique_by(
-        &issuer.filings,
-        |left, right| left.accession == right.accession,
-        "filing accession",
-    )?;
+    let mut seen_accessions = BTreeSet::new();
+    let mut filing_by_accession = HashMap::with_capacity(issuer.filings.len());
     for filing in &issuer.filings {
+        if !seen_accessions.insert(filing.accession.as_str()) {
+            return Err(Error::Invalid("duplicate filing accession".into()));
+        }
+        filing_by_accession.insert(filing.accession.as_str(), filing);
         text(&filing.form, 32, false, "filing form")?;
         identifier(&filing.accession)?;
         date(&filing.filing_date)?;
@@ -1561,10 +1645,9 @@ fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
         }
     }
     if issuer.filing_history_complete == Some(false)
-        && !snapshot.gaps.iter().any(|gap| {
-            gap.subject.as_deref() == Some(issuer.id.as_str())
-                && gap.code == "sec_filing_history_incomplete"
-        })
+        && !validation_index
+            .incomplete_filing_gap_issuers
+            .contains(issuer.id.as_str())
     {
         return Err(Error::Integrity(
             "incomplete SEC filing history must have a named gap".into(),
@@ -1584,12 +1667,11 @@ fn validate_issuer(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
         "SEC annual period end",
     )?;
     for annual in &issuer.sec_annuals {
-        validate_sec_annual(annual, issuer, snapshot)?;
+        validate_sec_annual(annual, issuer, snapshot, &filing_by_accession)?;
     }
-    if !snapshot
-        .securities
-        .iter()
-        .any(|security| security.issuer_id == issuer.id)
+    if !validation_index
+        .issuers_with_securities
+        .contains(issuer.id.as_str())
     {
         return Err(Error::Integrity("issuer has no listed security".into()));
     }
@@ -1600,6 +1682,7 @@ fn validate_sec_annual(
     annual: &crate::model::SecAnnualRecord,
     issuer: &Issuer,
     snapshot: &Snapshot,
+    filing_by_accession: &HashMap<&str, &crate::model::FilingEvidence>,
 ) -> Result<()> {
     if snapshot.financial_basis != Some(crate::model::FinancialBasis::SecCompanyFacts) {
         return Err(Error::Integrity(
@@ -1616,17 +1699,19 @@ fn validate_sec_annual(
         ));
     }
     validate_hash(&annual.payload_hash)?;
-    if !snapshot.payloads.iter().any(|payload| {
-        payload.hash == annual.payload_hash
-            && payload.dataset == Dataset::SecCompanyFacts
-            && (payload.subject.as_deref() == Some(issuer.id.as_str())
-                || (cik == crate::sources::XOM_SUCCESSOR_CIK
-                    && annual.report_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
-                    && annual.filing_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
-                    && xom_predecessor_receipt_matches(payload, snapshot)))
-            && payload.source == annual.source
-            && payload.retrieved_at == annual.retrieved_at
-    }) {
+    if !payload_group(&snapshot.payloads, &annual.payload_hash)?
+        .iter()
+        .any(|payload| {
+            payload.dataset == Dataset::SecCompanyFacts
+                && (payload.subject.as_deref() == Some(issuer.id.as_str())
+                    || (cik == crate::sources::XOM_SUCCESSOR_CIK
+                        && annual.report_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
+                        && annual.filing_date.as_str() < crate::sources::XOM_SUCCESSION_DATE
+                        && xom_predecessor_receipt_matches(payload, snapshot)))
+                && payload.source == annual.source
+                && payload.retrieved_at == annual.retrieved_at
+        })
+    {
         return Err(Error::Integrity(
             "SEC annual record payload is not attributed to its issuer Company Facts".into(),
         ));
@@ -1639,18 +1724,20 @@ fn validate_sec_annual(
     text(&annual.form, 32, false, "SEC annual form")?;
     text(&annual.source, MAX_IDENTIFIER, false, "SEC annual source")?;
     text(&annual.currency, 16, false, "SEC annual currency")?;
-    if !issuer.filings.iter().any(|filing| {
-        filing.accession == annual.accession
-            && filing.form == annual.form
-            && filing.filing_date == annual.filing_date
-            && filing.report_date.as_deref() == Some(annual.report_date.as_str())
-    }) {
+    if !filing_by_accession
+        .get(annual.accession.as_str())
+        .is_some_and(|filing| {
+            filing.form == annual.form
+                && filing.filing_date == annual.filing_date
+                && filing.report_date.as_deref() == Some(annual.report_date.as_str())
+        })
+    {
         return Err(Error::Integrity(
             "SEC annual record does not bind to an indexed filing row".into(),
         ));
     }
     validate_sec_fields(&annual.fields)?;
-    validate_current_sec_balance(annual, issuer, snapshot)?;
+    validate_current_sec_balance(annual, issuer, snapshot, filing_by_accession)?;
     validate_same_accession_share_periods(annual, issuer, snapshot)?;
     Ok(())
 }
@@ -1659,6 +1746,7 @@ fn validate_current_sec_balance(
     annual: &crate::model::SecAnnualRecord,
     issuer: &Issuer,
     snapshot: &Snapshot,
+    filing_by_accession: &HashMap<&str, &crate::model::FilingEvidence>,
 ) -> Result<()> {
     let Some(balance) = &annual.current_balance else {
         return Ok(());
@@ -1722,7 +1810,7 @@ fn validate_current_sec_balance(
         ));
     }
     validate_current_sec_classes(balance)?;
-    validate_current_inline_evidence(balance, issuer, snapshot)?;
+    validate_current_inline_evidence(balance, issuer, snapshot, filing_by_accession)?;
     validate_sec_fields(&balance.fields)
 }
 
@@ -1734,11 +1822,16 @@ fn validate_current_sec_classes(balance: &crate::model::SecCurrentBalance) -> Re
         |left, right| left.member == right.member,
         "current SEC share class member",
     )?;
-    unique_by(
-        classes,
-        |left, right| left.ticker.is_some() && left.ticker == right.ticker,
-        "current SEC share class ticker",
-    )?;
+    let mut seen_tickers = BTreeSet::new();
+    for class in classes {
+        if let Some(ticker) = class.ticker.as_deref()
+            && !seen_tickers.insert(ticker)
+        {
+            return Err(Error::Invalid(
+                "duplicate current SEC share class ticker".into(),
+            ));
+        }
+    }
     for class in classes {
         identifier(&class.member)?;
         date(&class.shares_as_of)?;
@@ -1824,6 +1917,7 @@ fn validate_current_inline_evidence(
     balance: &crate::model::SecCurrentBalance,
     issuer: &Issuer,
     snapshot: &Snapshot,
+    filing_by_accession: &HashMap<&str, &crate::model::FilingEvidence>,
 ) -> Result<()> {
     let mut hashes = std::collections::BTreeSet::new();
     for location in balance
@@ -1869,10 +1963,9 @@ fn validate_current_inline_evidence(
         .cik
         .as_deref()
         .ok_or_else(|| Error::Integrity("inline balance requires verified issuer CIK".into()))?;
-    let filing = issuer
-        .filings
-        .iter()
-        .find(|filing| filing.accession == balance.accession)
+    let filing = filing_by_accession
+        .get(balance.accession.as_str())
+        .copied()
         .ok_or_else(|| Error::Integrity("inline balance lacks an indexed filing".into()))?;
     let dataset = match filing.form.as_str() {
         "10-Q" | "10-Q/A" => Dataset::QuarterlyReport,
@@ -1886,23 +1979,25 @@ fn validate_current_inline_evidence(
         filing.primary_document
     );
     for hash in hashes {
-        if !snapshot.payloads.iter().any(|reference| {
-            reference.hash == hash
-                && reference.dataset == dataset
-                && reference.subject.as_deref() == Some(&issuer.id)
-                && reference
-                    .source
-                    .strip_prefix("synthetic:")
-                    .map_or(reference.source.as_str(), |value| value)
-                    == source
-                && snapshot.attempts.iter().any(|attempt| {
-                    attempt.state == AttemptState::Success
-                        && attempt.dataset == dataset
-                        && attempt.subject == reference.subject
-                        && attempt.source == reference.source
-                        && attempt.payload_hash.as_deref() == Some(hash)
-                })
-        }) {
+        let matching_attempts = attempt_group(&snapshot.attempts, hash)?;
+        if !payload_group(&snapshot.payloads, hash)?
+            .iter()
+            .any(|reference| {
+                reference.dataset == dataset
+                    && reference.subject.as_deref() == Some(&issuer.id)
+                    && reference
+                        .source
+                        .strip_prefix("synthetic:")
+                        .map_or(reference.source.as_str(), |value| value)
+                        == source
+                    && matching_attempts.iter().any(|attempt| {
+                        attempt.state == AttemptState::Success
+                            && attempt.dataset == dataset
+                            && attempt.subject == reference.subject
+                            && attempt.source == reference.source
+                    })
+            })
+        {
             return Err(Error::Integrity(
                 "inline balance evidence is not attributed to the exact indexed issuer filing"
                     .into(),
@@ -2101,7 +2196,11 @@ fn validate_same_accession_share_periods(
     Ok(())
 }
 
-fn validate_issuer_identity(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> {
+fn validate_issuer_identity(
+    issuer: &Issuer,
+    snapshot: &Snapshot,
+    validation_index: &SnapshotValidationIndex<'_>,
+) -> Result<()> {
     match &issuer.cik {
         Some(cik) => {
             if cik.len() != 10
@@ -2112,10 +2211,9 @@ fn validate_issuer_identity(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> 
             }
         }
         None => {
-            let gap = snapshot.gaps.iter().any(|gap| {
-                gap.subject.as_deref() == Some(issuer.id.as_str())
-                    && gap.code == "provisional_issuer_identity"
-            });
+            let gap = validation_index
+                .provisional_gap_issuers
+                .contains(issuer.id.as_str());
             if !issuer.id.starts_with("provisional:") || !gap {
                 return Err(Error::Integrity(
                     "missing CIK requires a provisional identity and gap".into(),
@@ -2131,16 +2229,16 @@ fn validate_issuer_identity(issuer: &Issuer, snapshot: &Snapshot) -> Result<()> 
             ));
         }
         let payloads = payload_group(&snapshot.payloads, &provenance.payload_hash)?;
+        let matching_attempts = attempt_group(&snapshot.attempts, &provenance.payload_hash)?;
         let attributed = payloads.iter().any(|payload| {
             payload.dataset == Dataset::SecTickerMap
                 && payload.subject.is_none()
                 && payload.source == provenance.source
                 && payload.retrieved_at == provenance.retrieved_at
-                && snapshot.attempts.iter().any(|attempt| {
+                && matching_attempts.iter().any(|attempt| {
                     attempt.dataset == Dataset::SecTickerMap
                         && attempt.subject.is_none()
                         && attempt.state == AttemptState::Success
-                        && attempt.payload_hash.as_deref() == Some(payload.hash.as_str())
                         && attempt.source == payload.source
                 })
         });
@@ -2238,18 +2336,19 @@ fn validate_security(security: &Security, snapshot: &Snapshot) -> Result<()> {
             if anchor.date > snapshot.as_of
                 || anchor.split_adjusted_close <= rust_decimal::Decimal::ZERO
                 || !history.payload_hashes.contains(&anchor.payload_hash)
-                || !snapshot.payloads.iter().any(|reference| {
-                    reference.hash == anchor.payload_hash
-                        && reference.dataset == Dataset::Prices
-                        && matches!(
-                            reference.source.as_str(),
-                            "alpaca:historical_sip" | "synthetic:alpaca:historical_sip"
-                        )
-                        && reference
-                            .subject
-                            .as_deref()
-                            .is_some_and(|subject| subject.starts_with("daily_endpoint:split:"))
-                })
+                || !payload_group(&snapshot.payloads, &anchor.payload_hash)?
+                    .iter()
+                    .any(|reference| {
+                        reference.dataset == Dataset::Prices
+                            && matches!(
+                                reference.source.as_str(),
+                                "alpaca:historical_sip" | "synthetic:alpaca:historical_sip"
+                            )
+                            && reference
+                                .subject
+                                .as_deref()
+                                .is_some_and(|subject| subject.starts_with("daily_endpoint:split:"))
+                    })
             {
                 return Err(Error::Integrity(
                     "daily timing anchor lacks attributable split-adjusted price evidence".into(),
@@ -2530,9 +2629,11 @@ fn encode_manifest<T: Serialize>(snapshot: &T) -> Result<Vec<u8>> {
     };
     match serde_json::to_writer(&mut buffer, snapshot) {
         Ok(()) => Ok(buffer.bytes),
-        Err(error) if error.is_io() => Err(Error::Limit(
-            "manifest exceeds memory or size budget".into(),
-        )),
+        Err(error) if error.is_io() => Err(Error::Limit(format!(
+            "manifest exceeds the {} byte budget after {} bytes ({error})",
+            MAX_MANIFEST_BYTES,
+            buffer.bytes.len(),
+        ))),
         Err(error) => Err(Error::Json(error)),
     }
 }
@@ -2601,8 +2702,9 @@ fn prepare_root(root: &Path, capability: &WriteCapability) -> Result<PathBuf> {
         require_directory(&directory)?;
         sync_directory(&directory, capability)?;
     }
-    for ancestor in root.ancestors().take(MAX_PATH_COMPONENTS) {
-        sync_directory(ancestor, capability)?;
+    sync_directory(&root, capability)?;
+    if let Some(parent) = root.parent() {
+        sync_directory(parent, capability)?;
     }
     Ok(root)
 }
@@ -2614,10 +2716,13 @@ fn sync_directory(directory: &Path, _capability: &WriteCapability) -> Result<()>
 }
 
 fn configure_writer(connection: &mut Connection, _capability: &WriteCapability) -> Result<()> {
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(Duration::from_secs(30))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
+    connection.pragma_update(None, "cache_size", -65536_i64)?;
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
+    connection.pragma_update(None, "mmap_size", 268_435_456_i64)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != 0 && version != 1 && version != 2 && version != DATABASE_VERSION {
@@ -2640,27 +2745,6 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
     if applied {
         return Ok(());
     }
-    let ids = {
-        let mut statement = connection.prepare("SELECT id FROM snapshots ORDER BY id")?;
-        statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-    };
-    let mut verified = Vec::with_capacity(ids.len());
-    for id_text in ids {
-        let id = ContentHash::parse(&id_text)?;
-        let bytes = read_object(&root.join("manifests"), &id, MAX_MANIFEST_BYTES)?;
-        let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
-        validate_bounds(&snapshot)?;
-        canonicalize(&mut snapshot);
-        validate_snapshot(&snapshot)?;
-        if encode_manifest(&snapshot)? != bytes {
-            return Err(Error::Integrity(
-                "manifest is not canonical during projection migration".into(),
-            ));
-        }
-        verified.push((id, snapshot, bytes));
-    }
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let already_applied: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
@@ -2671,8 +2755,26 @@ fn ensure_projection_migration(root: &Path, connection: &mut Connection) -> Resu
         tx.commit()?;
         return Ok(());
     }
-    for (id, snapshot, bytes) in &verified {
-        index_snapshot_parts_in_tx(&tx, snapshot, bytes, id)?;
+    let ids = {
+        let mut statement = tx.prepare("SELECT id FROM snapshots ORDER BY id")?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let manifests_dir = root.join("manifests");
+    for id_text in ids {
+        let id = ContentHash::parse(&id_text)?;
+        let bytes = read_object(&manifests_dir, &id, MAX_MANIFEST_BYTES)?;
+        let mut snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+        validate_bounds(&snapshot)?;
+        canonicalize(&mut snapshot);
+        validate_snapshot(&snapshot)?;
+        if encode_manifest(&snapshot)? != bytes {
+            return Err(Error::Integrity(
+                "manifest is not canonical during projection migration".into(),
+            ));
+        }
+        index_snapshot_parts_in_tx(&tx, &snapshot, &bytes, &id)?;
     }
     tx.execute(
         "INSERT OR IGNORE INTO store_migrations(version) VALUES (3)",
@@ -2801,16 +2903,12 @@ fn next_temporary_sequence() -> Result<u64> {
     ))
 }
 
-fn existing_object_matches(path: &Path, bytes: &[u8], capability: &WriteCapability) -> Result<()> {
+fn existing_object_matches(path: &Path, bytes: &[u8]) -> Result<()> {
     let limit = u64::try_from(bytes.len()).map_err(|_| Error::Limit("object length".into()))?;
     if read_regular_file(path, limit)? != bytes {
         return Err(Error::Integrity(
             "existing content-addressed object differs".into(),
         ));
-    }
-    File::open(path)?.sync_all()?;
-    if let Some(parent) = path.parent() {
-        sync_directory(parent, capability)?;
     }
     Ok(())
 }
@@ -2820,20 +2918,36 @@ fn link_object(
     temporary: &Path,
     destination: &Path,
     bytes: &[u8],
-    capability: &WriteCapability,
-) -> Result<()> {
+    sync_file: bool,
+) -> Result<bool> {
     file.write_all(bytes)?;
     let mut permissions = file.metadata()?.permissions();
     permissions.set_readonly(true);
     file.set_permissions(permissions)?;
-    file.sync_all()?;
+    if sync_file {
+        file.sync_all()?;
+    }
     match fs::hard_link(temporary, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            existing_object_matches(destination, bytes, capability)
+            existing_object_matches(destination, bytes)?;
+            Ok(false)
         }
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+fn write_staged_object(directory: &Path, hash: &ContentHash, bytes: &[u8]) -> Result<()> {
+    let destination = directory.join(hash.as_str());
+    write_immutable_at(
+        directory,
+        &destination,
+        bytes,
+        &WriteCapability,
+        false,
+        false,
+    )?;
+    Ok(())
 }
 
 fn write_object(
@@ -2843,7 +2957,18 @@ fn write_object(
     capability: &WriteCapability,
 ) -> Result<()> {
     let destination = directory.join(hash.as_str());
-    write_immutable_at(directory, &destination, bytes, capability)
+    write_immutable_at(directory, &destination, bytes, capability, true, true)?;
+    Ok(())
+}
+
+fn write_object_unsynced(
+    directory: &Path,
+    hash: &ContentHash,
+    bytes: &[u8],
+    capability: &WriteCapability,
+) -> Result<bool> {
+    let destination = directory.join(hash.as_str());
+    write_immutable_at(directory, &destination, bytes, capability, true, false)
 }
 
 fn write_immutable_at(
@@ -2851,21 +2976,31 @@ fn write_immutable_at(
     destination: &Path,
     bytes: &[u8],
     capability: &WriteCapability,
-) -> Result<()> {
+    sync_file: bool,
+    sync_dir: bool,
+) -> Result<bool> {
     require_directory(directory)?;
     match fs::symlink_metadata(destination) {
-        Ok(_) => return existing_object_matches(destination, bytes, capability),
+        Ok(_) => {
+            existing_object_matches(destination, bytes)?;
+            return Ok(false);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::Io(error)),
     }
     let (temporary, mut file) = temporary_file(directory, capability)?;
-    let result = link_object(&mut file, &temporary, destination, bytes, capability);
+    let result = link_object(&mut file, &temporary, destination, bytes, sync_file);
     drop(file);
     let cleanup = fs::remove_file(&temporary);
     match (result, cleanup) {
-        (Ok(()), Ok(())) => sync_directory(directory, capability),
+        (Ok(linked), Ok(())) => {
+            if linked && sync_dir {
+                sync_directory(directory, capability)?;
+            }
+            Ok(linked)
+        }
         (Err(error), Ok(())) => Err(error),
-        (Ok(()), Err(error)) => Err(Error::Io(error)),
+        (Ok(_), Err(error)) => Err(Error::Io(error)),
         (Err(error), Err(cleanup)) => Err(Error::Io(std::io::Error::other(format!(
             "{error}; temporary cleanup failed: {cleanup}"
         )))),
@@ -2959,12 +3094,22 @@ fn index_snapshot_parts_in_tx(
 ) -> Result<()> {
     let size =
         i64::try_from(manifest.len()).map_err(|_| Error::Limit("manifest index length".into()))?;
-    transaction.execute(
+    let inserted = transaction.execute(
         "INSERT INTO snapshots(id, as_of, captured_at, mode, policy_hash, manifest_bytes) VALUES(?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO NOTHING",
         params![id.as_str(), snapshot.as_of, snapshot.captured_at,
             mode_name(&snapshot.mode), snapshot.policy_hash, size],
     )?;
     read_index(transaction, id)?.check(snapshot, manifest.len())?;
+    if inserted == 0 {
+        let migration_v3: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM store_migrations WHERE version=3)",
+            [],
+            |row| row.get(0),
+        )?;
+        if migration_v3 {
+            return Ok(());
+        }
+    }
     transaction.execute(
         "DELETE FROM sec_financial_facts WHERE snapshot_id = ?1",
         [id.as_str()],
@@ -3114,6 +3259,7 @@ fn selected_annual_count(snapshot: &Snapshot, issuer: &Issuer) -> usize {
 fn issuer_sec_status(
     snapshot: &Snapshot,
     issuer: &Issuer,
+    sec_gap_by_issuer: &HashMap<&str, String>,
 ) -> (String, String, usize, usize, usize, usize) {
     let annual_count = issuer.sec_annuals.len();
     let (mut values, mut missing, mut conflicts) = (0_usize, 0_usize, 0_usize);
@@ -3146,14 +3292,9 @@ fn issuer_sec_status(
     let reason = if !sec_basis {
         "snapshot uses provider-normalized financial basis".to_owned()
     } else if annual_count == 0 {
-        snapshot
-            .gaps
-            .iter()
-            .find(|gap| {
-                gap.subject.as_deref() == Some(issuer.id.as_str())
-                    && gap.dataset == Dataset::SecCompanyFacts
-            })
-            .map(|gap| format!("{}: {}", gap.code, gap.detail))
+        sec_gap_by_issuer
+            .get(issuer.id.as_str())
+            .cloned()
             .unwrap_or_else(|| "no SEC annual records were mapped for this issuer".to_owned())
     } else if values == 0 {
         "SEC annual periods exist, but no usable mapped field values are available".to_owned()
@@ -3176,14 +3317,25 @@ fn security_observation_rows(
     snapshot: &Snapshot,
     id: &ContentHash,
 ) -> Result<Vec<SecurityObservationIndexRow>> {
+    let mut sec_gap_by_issuer: HashMap<&str, String> = HashMap::new();
+    for gap in &snapshot.gaps {
+        if gap.dataset == Dataset::SecCompanyFacts
+            && let Some(subject) = gap.subject.as_deref()
+        {
+            sec_gap_by_issuer
+                .entry(subject)
+                .or_insert_with(|| format!("{}: {}", gap.code, gap.detail));
+        }
+    }
     let mut rows = Vec::new();
     rows.try_reserve_exact(snapshot.securities.len())
         .map_err(|_| Error::Limit("security observation index allocation failed".into()))?;
     for security in &snapshot.securities {
         let issuer = snapshot
             .issuers
-            .iter()
-            .find(|issuer| issuer.id == security.issuer_id)
+            .binary_search_by(|issuer| issuer.id.cmp(&security.issuer_id))
+            .ok()
+            .and_then(|idx| snapshot.issuers.get(idx))
             .ok_or_else(|| Error::Integrity("indexed security has no issuer".into()))?;
         let (price_amount, price_unit) = match &security.price {
             Observation::Value { amount, provenance } => {
@@ -3224,7 +3376,7 @@ fn security_observation_rows(
             value_count,
             missing_count,
             conflict_count,
-        ) = issuer_sec_status(snapshot, issuer);
+        ) = issuer_sec_status(snapshot, issuer, &sec_gap_by_issuer);
         rows.push(SecurityObservationIndexRow {
             snapshot_id: id.as_str().to_owned(),
             ticker: security.ticker.clone(),
@@ -3468,19 +3620,24 @@ fn sec_financial_fact_rows(
     snapshot: &Snapshot,
     id: &ContentHash,
 ) -> Result<Vec<SecFinancialFactIndexRow>> {
-    let mut rows = Vec::new();
-    for issuer in &snapshot.issuers {
-        let mut tickers: Vec<&str> = snapshot
-            .securities
-            .iter()
-            .filter(|security| security.issuer_id == issuer.id)
-            .map(|security| security.ticker.as_str())
-            .collect();
+    let mut tickers_by_issuer: HashMap<&str, Vec<&str>> = HashMap::new();
+    for security in &snapshot.securities {
+        tickers_by_issuer
+            .entry(security.issuer_id.as_str())
+            .or_default()
+            .push(security.ticker.as_str());
+    }
+    for tickers in tickers_by_issuer.values_mut() {
         tickers.sort_unstable();
         tickers.dedup();
-        if tickers.is_empty() {
-            tickers.push("");
-        }
+    }
+    let mut rows = Vec::new();
+    for issuer in &snapshot.issuers {
+        let tickers: &[&str] = tickers_by_issuer
+            .get(issuer.id.as_str())
+            .map(Vec::as_slice)
+            .filter(|slice| !slice.is_empty())
+            .unwrap_or(&[""]);
         for annual in &issuer.sec_annuals {
             for (field, fact) in &annual.fields {
                 let state = match &fact.state {
@@ -3488,7 +3645,7 @@ fn sec_financial_fact_rows(
                     SecFactState::Missing => "missing",
                     SecFactState::Conflict => "conflict",
                 };
-                for ticker in &tickers {
+                for ticker in tickers {
                     if rows.len() >= MAX_INDEXED_SEC_FACT_ROWS {
                         return Err(Error::Limit("indexed SEC fact row limit exceeded".into()));
                     }

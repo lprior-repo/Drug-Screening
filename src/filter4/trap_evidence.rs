@@ -165,7 +165,7 @@ fn asset_growth_disposition(
     }
     let nonorganic_increase = add(
         *acquisition_related_increase,
-        other_nonorganic_increase.abs(),
+        *other_nonorganic_increase.max(&Decimal::ZERO),
     )?;
     let nonorganic_share = div(nonorganic_increase, actual_growth)?;
     let incremental_roic = div(

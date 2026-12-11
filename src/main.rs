@@ -424,8 +424,8 @@ enum Command {
         /// Optional Shiller workbook/CSV endpoint on img1.wsimg.com (defaults to official ie_data.xls).
         #[arg(long)]
         shiller_endpoint: Option<String>,
-        /// Maximum operating tickers to fetch live Alpaca bars for (default 10_000 for full US).
-        #[arg(long, default_value_t = 10_000)]
+        /// Maximum operating tickers to fetch live Alpaca bars for (default 15_000 for full US).
+        #[arg(long, default_value_t = 15_000)]
         max_tickers: usize,
         /// Include foreign-private 20-F/40-F ADRs in the discovered universe.
         #[arg(long)]
@@ -612,13 +612,7 @@ fn execute(cli: Cli) -> Result<()> {
             let as_of = match as_of {
                 Some(date) => date,
                 None => {
-                    let format =
-                        time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-                            .map_err(|error| Error::Invalid(error.to_string()))?;
-                    let today = time::OffsetDateTime::now_utc()
-                        .date()
-                        .format(&format)
-                        .map_err(|error| Error::Invalid(error.to_string()))?;
+                    let today = current_eastern_date()?;
                     screener::calendar::last_session_before(&today)?
                 }
             };
@@ -967,21 +961,6 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
         archive,
     } = request;
     let (roster_bytes, parsed_rows) = read_market_roster(roster_path, as_of)?;
-    let unique_equities = parsed_rows
-        .iter()
-        .filter(|row| row.equity)
-        .map(|row| row.member.symbol.clone())
-        .collect::<BTreeSet<_>>();
-    let maximum_requests = unique_equities
-        .len()
-        .checked_mul(providers.len())
-        .and_then(|count| count.checked_mul(2))
-        .ok_or_else(|| Error::Limit("market roster request estimate overflow".into()))?;
-    if request_budget < maximum_requests || (maximum_requests > 0 && request_budget == 0) {
-        return Err(Error::Invalid(format!(
-            "--request-budget must cover at least {maximum_requests} possible provider requests for this roster"
-        )));
-    }
     let members = parsed_rows
         .iter()
         .map(|row| row.member.clone())
@@ -1015,6 +994,31 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
                 (RosterRowState::Captured, Some(receipt.clone()), None),
             );
         }
+    }
+    let remaining_equities = parsed_rows
+        .iter()
+        .enumerate()
+        .filter(|(ordinal, row)| {
+            row.equity
+                && !receipt_by_symbol.contains_key(&row.member.symbol)
+                && stored.rows.get(*ordinal).is_none_or(|stored_row| {
+                    !matches!(
+                        stored_row.state,
+                        RosterRowState::Captured | RosterRowState::Excluded
+                    )
+                })
+        })
+        .map(|(_, row)| row.member.symbol.as_str())
+        .collect::<BTreeSet<_>>();
+    let maximum_requests = remaining_equities
+        .len()
+        .checked_mul(providers.len())
+        .and_then(|count| count.checked_mul(2))
+        .ok_or_else(|| Error::Limit("market roster request estimate overflow".into()))?;
+    if request_budget < maximum_requests {
+        return Err(Error::Invalid(format!(
+            "--request-budget must cover at least {maximum_requests} possible provider requests for this roster"
+        )));
     }
     for (ordinal, parsed) in parsed_rows.iter().enumerate() {
         let row_state = stored
@@ -1131,7 +1135,7 @@ fn capture_market_roster(request: MarketRosterCaptureRequest<'_>) -> Result<()> 
 
 fn read_market_roster(path: &Path, as_of: &str) -> Result<(Vec<u8>, Vec<ParsedRosterRow>)> {
     const MAX_ROSTER_BYTES: u64 = 2 * 1024 * 1024;
-    const MAX_ROSTER_ROWS: usize = 5_000;
+    const MAX_ROSTER_ROWS: usize = 15_000;
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_ROSTER_BYTES {
         return Err(Error::Limit("market roster exceeds byte limit".into()));
@@ -1516,24 +1520,21 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             && let Some(facts) = predecessor_receipt(Dataset::SecCompanyFacts)
             && let Some(submissions) = predecessor_receipt(Dataset::SecSubmissions)
         {
-            let pred_subject = format!("cik:{}", sources::XOM_PREDECESSOR_CIK);
-            let predecessor_documents = snapshot
-                .payloads
+            let predecessor_documents = predecessor
                 .iter()
+                .copied()
                 .filter(|reference| {
-                    reference.subject.as_deref() == Some(pred_subject.as_str())
-                        && matches!(
-                            reference.dataset,
-                            Dataset::AnnualReport
-                                | Dataset::AnnualReportAmendment
-                                | Dataset::QuarterlyReport
-                        )
-                        && successful.contains(&(
-                            pred_subject.as_str(),
-                            &reference.dataset,
-                            reference.source.as_str(),
-                            reference.hash.as_str(),
-                        ))
+                    matches!(
+                        reference.dataset,
+                        Dataset::AnnualReport
+                            | Dataset::AnnualReportAmendment
+                            | Dataset::QuarterlyReport
+                    ) && successful.contains(&(
+                        predecessor_subject.as_str(),
+                        &reference.dataset,
+                        reference.source.as_str(),
+                        reference.hash.as_str(),
+                    ))
                 })
                 .map(|reference| archived_payload(&store, reference))
                 .collect::<Result<Vec<_>>>()?;
@@ -1587,16 +1588,14 @@ fn derive_sec_snapshot(root: &Path, parent_id: &str, captured_at: &str) -> Resul
             Err(error) => return Err(error),
         };
         issuer.sec_annuals = mapped.sec_annuals;
-        mapping_gaps.extend(mapped.gaps.into_iter().map(|gap| Gap {
-            subject: Some(issuer.id.clone()),
-            dataset: Dataset::SecCompanyFacts,
-            code: gap.code,
-            detail: format!("{} {}: {}", gap.period_end, gap.field, gap.reason),
-        }));
+        sources::record_mapping_gaps(&mut mapping_gaps, &issuer.id, &mapped.gaps)?;
     }
     snapshot.gaps.retain(|gap| {
-        gap.dataset != Dataset::SecCompanyFacts
-            || !gap.code.starts_with("sec_companyfacts_") && !gap.code.starts_with("sec_fact_")
+        !(gap.dataset == Dataset::SecCompanyFacts
+            && (gap.code.starts_with("sec_companyfacts_")
+                || gap.code.starts_with("sec_fact_")
+                || gap.code == "sec_identity_missing"))
+            && !(gap.dataset == Dataset::Income && gap.code == "independent_feed_not_captured")
     });
     snapshot.gaps.extend(mapping_gaps);
     snapshot.gaps.sort();
@@ -1641,7 +1640,10 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
                     snapshot: Some(snapshot),
                     ..
                 },
-        } => emit(&report::summary(&snapshot, &store.verify(&snapshot)?)?),
+        } => emit(&report::summary(
+            &snapshot,
+            &store.verify_manifest(&snapshot)?,
+        )?),
         Command::Explain {
             target:
                 Target {
@@ -1651,7 +1653,7 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
             ticker,
             full,
         } => {
-            let data = store.verify(&snapshot)?;
+            let data = store.verify_manifest(&snapshot)?;
             if let Some(path) = full {
                 write_export(&path, &report::explanation_json(&snapshot, &data, &ticker)?)?;
             }
@@ -1691,7 +1693,7 @@ fn read_command(root: &Path, command: Command) -> Result<()> {
             output,
             format,
         } => {
-            let data = store.verify(&snapshot)?;
+            let data = store.verify_manifest(&snapshot)?;
             let bytes = match format {
                 ExportFormat::Json => model::canonical_bytes(&data)?,
                 ExportFormat::Csv => report::csv_bytes(&data)?,
@@ -1782,7 +1784,7 @@ fn refresh(
             snapshot.payloads.push(stage.put_payload(&raw)?);
             snapshot.attempts.push(attempt);
             let id = store.publish_staged(snapshot, &stage)?;
-            emit(&report::summary(&id, &store.verify(&id)?)?)?;
+            emit(&report::summary(&id, &store.verify_manifest(&id)?)?)?;
             Ok(id)
         }
         Err(Error::RefreshBlocked {
@@ -1800,7 +1802,7 @@ fn refresh(
     }
 }
 
-const MAX_F4_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_F4_BYTES: u64 = 256 * 1024 * 1024;
 
 fn owner_inputs(cape: Option<&str>, source: Option<String>) -> Result<OwnerInputs> {
     let cape = match cape {
@@ -1924,7 +1926,7 @@ impl SnapshotStorage {
             }
             Self::Monolithic => {
                 let store = Store::open_read_only(root)?;
-                store.verify(snapshot_id)
+                store.verify_manifest(snapshot_id)
             }
         }
     }
@@ -2001,10 +2003,10 @@ fn run_f4_stage1(req: &Stage1CliRequest<'_>) -> Result<()> {
     let result = screener::funnel::run_stage1_with_options(&inputs, options)?;
     let plan = screener::funnel::plan_stage2_filings(&result);
     std::fs::create_dir_all(req.output_dir)?;
-    std::fs::write(req.output_dir.join("stage1.json"), report_json(&result)?)?;
-    std::fs::write(
-        req.output_dir.join("stage2-filing-plan.json"),
-        report_json(&plan)?,
+    write_atomic(&req.output_dir.join("stage1.json"), &report_json(&result)?)?;
+    write_atomic(
+        &req.output_dir.join("stage2-filing-plan.json"),
+        &report_json(&plan)?,
     )?;
     emit(&format!(
         "Stage 1 funnel complete: {} survivor(s), {} rejected (of {} issuer(s)); {} Stage 2 filing target(s).\n",
@@ -2100,7 +2102,7 @@ fn run_sec_daily_delta(
 
 fn run_partition_snapshot(root: &Path, snapshot_id: &str) -> Result<()> {
     let store = Store::open_read_only(root)?;
-    let snapshot = store.verify(snapshot_id)?;
+    let snapshot = store.verify_manifest(snapshot_id)?;
     let mut pstore =
         screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
     let partitioned_id = pstore.publish_snapshot(&snapshot)?;
@@ -2145,28 +2147,19 @@ fn run_filter4(
 ) -> Result<()> {
     let (policy, policy_bytes) = policy::load(policy_path)?;
     let store = Store::open_read_only(root)?;
-    let snapshot = store.verify(snapshot_id)?;
+    let snapshot = store.verify_manifest(snapshot_id)?;
     let policy_hash = model::sha256(&policy_bytes);
-    if let Some(explicit_previous) = evidence.previous
-        && !comparable_filter4(explicit_previous, &snapshot.as_of, &policy_hash)
-    {
-        return Err(Error::Invalid(
-            "--previous Filter 4 report is not comparable to this snapshot (date or policy mismatch)".into(),
-        ));
-    }
-    let automatic = previous_week(&root.join("weekly"), &snapshot.as_of, &policy_hash)?;
-    let previous = automatic
-        .as_ref()
-        .into_iter()
-        .chain(evidence.previous)
-        .filter(|previous| comparable_filter4(previous, &snapshot.as_of, &policy_hash))
-        .fold(None, |latest: Option<&F4Run>, candidate| {
-            if latest.is_none_or(|old| candidate.as_of > old.as_of) {
-                Some(candidate)
-            } else {
-                latest
-            }
-        });
+    let automatic = if let Some(explicit_previous) = evidence.previous {
+        if !comparable_filter4(explicit_previous, &snapshot.as_of, &policy_hash) {
+            return Err(Error::Invalid(
+                "--previous Filter 4 report is not comparable to this snapshot (date or policy mismatch)".into(),
+            ));
+        }
+        None
+    } else {
+        previous_week(&root.join("weekly"), &snapshot.as_of, &policy_hash)?
+    };
+    let previous = evidence.previous.or(automatic.as_ref());
     if let Some(previous) = previous {
         let captured = store.verify_manifest(&previous.snapshot_id)?;
         if captured.as_of != previous.as_of {
@@ -2293,7 +2286,7 @@ fn run_full_us(
             value.to_owned()
         }
         None => {
-            let today = time::OffsetDateTime::now_utc().date().to_string();
+            let today = current_eastern_date()?;
             screener::calendar::last_session_before(&today)?
         }
     };
@@ -2332,12 +2325,10 @@ fn run_full_us(
         .payloads
         .push(stage.put_payload(&policy_raw)?);
     output.snapshot.attempts.push(policy_attempt(&policy_hash));
-    let archive_snapshot_id = store.publish_staged(output.snapshot.clone(), &stage)?;
-    let _ = store.verify(&archive_snapshot_id)?;
     let mut partitioned =
         screener::partitioned_store::PartitionedStore::open(&root.join("partitioned"))?;
     let snapshot_id = partitioned.publish_snapshot(&output.snapshot)?;
-    let verified = partitioned.verify_all(&snapshot_id)?;
+    let manifest = partitioned.load_manifest(&snapshot_id)?;
     let owner_inputs = screener::filter4::OwnerInputs::default();
     let stage1 = screener::funnel::run_stage1(&screener::funnel::StageInputs {
         snapshot: &output.snapshot,
@@ -2348,6 +2339,8 @@ fn run_full_us(
         context: None,
         prior: None,
     })?;
+    let archived_payload_refs = output.snapshot.payloads.len();
+    let archive_snapshot_id = store.publish_staged(output.snapshot, &stage)?;
     let mut incomplete_reasons = std::collections::BTreeMap::<String, usize>::new();
     for rejection in &stage1.rejections {
         if rejection.rejection_code == screener::funnel::Stage1RejectionCode::DataIncomplete {
@@ -2361,11 +2354,11 @@ fn run_full_us(
     let report = serde_json::json!({
         "as_of": resolved_as_of,
         "archive_snapshot_id": archive_snapshot_id,
-        "snapshot_id": verified.snapshot_id,
-        "merkle_root": verified.merkle_root,
-        "verified_issuer_objects": verified.verified_issuer_objects,
-        "verified_market_objects": verified.verified_market_objects,
-        "archived_payload_refs": output.snapshot.payloads.len(),
+        "snapshot_id": snapshot_id,
+        "merkle_root": manifest.merkle_root,
+        "verified_issuer_objects": manifest.leaves.len(),
+        "verified_market_objects": manifest.leaves.len(),
+        "archived_payload_refs": archived_payload_refs,
         "discovered_operating_equities": output.discovery.listings.len(),
         "excluded_non_operating": output.discovery.excluded.len(),
         "post_enrichment_excluded": output.post_enrichment_excluded,
@@ -2410,10 +2403,104 @@ fn emit(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn current_eastern_date() -> Result<String> {
+    eastern_date_for(time::OffsetDateTime::now_utc())
+}
+
+fn eastern_date_for(now_utc: time::OffsetDateTime) -> Result<String> {
+    let year = now_utc.year();
+    let dst_start_date = nth_sunday_of_month(year, time::Month::March, 2)?;
+    let dst_end_date = nth_sunday_of_month(year, time::Month::November, 1)?;
+    let dst_start_time =
+        time::Time::from_hms(7, 0, 0).map_err(|error| Error::Invalid(error.to_string()))?;
+    let dst_end_time =
+        time::Time::from_hms(6, 0, 0).map_err(|error| Error::Invalid(error.to_string()))?;
+    let dst_start_utc = time::PrimitiveDateTime::new(dst_start_date, dst_start_time).assume_utc();
+    let dst_end_utc = time::PrimitiveDateTime::new(dst_end_date, dst_end_time).assume_utc();
+    let offset_hours: i8 = if now_utc >= dst_start_utc && now_utc < dst_end_utc {
+        -4
+    } else {
+        -5
+    };
+    let offset = time::UtcOffset::from_hms(offset_hours, 0, 0)
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    now_utc
+        .to_offset(offset)
+        .date()
+        .format(&format)
+        .map_err(|error| Error::Invalid(error.to_string()))
+}
+
+fn nth_sunday_of_month(year: i32, month: time::Month, nth: u8) -> Result<time::Date> {
+    let first = time::Date::from_calendar_date(year, month, 1)
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    let days_to_sunday: u8 = match first.weekday() {
+        time::Weekday::Sunday => 0,
+        time::Weekday::Monday => 6,
+        time::Weekday::Tuesday => 5,
+        time::Weekday::Wednesday => 4,
+        time::Weekday::Thursday => 3,
+        time::Weekday::Friday => 2,
+        time::Weekday::Saturday => 1,
+    };
+    let base: u8 = match nth {
+        1 => 1,
+        2 => 8,
+        _ => return Err(Error::Invalid("unsupported Sunday ordinal".into())),
+    };
+    let day = base.saturating_add(days_to_sunday);
+    time::Date::from_calendar_date(year, month, day)
+        .map_err(|error| Error::Invalid(error.to_string()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Invalid("atomic output path requires a file name".into()))?;
+    let temp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temp_path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(cleanup_error) = std::fs::remove_file(&temp_path) {
+            return Err(Error::Invalid(format!(
+                "could not finish {} ({error}) or remove temporary file ({cleanup_error})",
+                path.display()
+            )));
+        }
+        return Err(Error::Io(error));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        if let Err(cleanup_error) = std::fs::remove_file(&temp_path) {
+            return Err(Error::Invalid(format!(
+                "could not publish {} ({error}) or remove temporary file ({cleanup_error})",
+                path.display()
+            )));
+        }
+        return Err(Error::Io(error));
+    }
+    Ok(())
+}
+
 fn write_export(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(cleanup_error) = std::fs::remove_file(path) {
+            return Err(Error::Invalid(format!(
+                "could not finish export {} ({error}) or remove partial output ({cleanup_error})",
+                path.display()
+            )));
+        }
+        return Err(Error::Io(error));
+    }
     Ok(())
 }
 

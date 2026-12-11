@@ -109,9 +109,13 @@ pub(super) fn constituents(payload: &RawPayload) -> Result<Vec<Member>> {
 /// optional as_of column. Sponsor-specific preambles and cash lines require an
 /// explicit conversion; they are never silently skipped.
 pub(super) fn holdings(payload: &RawPayload) -> Result<Holdings> {
+    let bytes = payload
+        .bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(payload.bytes.as_slice());
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
-        .from_reader(payload.bytes.as_slice());
+        .from_reader(bytes);
     let headers = reader.headers()?.clone();
     if headers.len() > 64 {
         return Err(Error::Limit("holdings column count".into()));
@@ -402,6 +406,7 @@ pub(super) fn price(
     as_of: &str,
     gaps: &mut Vec<Gap>,
 ) -> Result<(Observation, Option<String>)> {
+    validate_date(as_of)?;
     let value = parse::json(payload)?;
     let rows = parse::rows(&value, MAX_PRICE_ROWS)?;
     let mut latest: Option<(usize, &Value, String)> = None;
@@ -462,7 +467,8 @@ pub(super) fn price(
             reason: "non-positive closing price".into(),
         };
     }
-    Ok((price, Some(date)))
+    let price_date = price.amount().map(|_| date);
+    Ok((price, price_date))
 }
 
 pub(super) fn splits(
@@ -471,21 +477,15 @@ pub(super) fn splits(
     as_of: &str,
     gaps: &mut Vec<Gap>,
 ) -> Result<Vec<Split>> {
+    validate_date(as_of)?;
     let value = parse::json(payload)?;
     let rows = parse::rows(&value, MAX_SPLITS)?;
-    let mut splits = Vec::new();
-    let mut dates = BTreeSet::new();
-    splits
-        .try_reserve(rows.len())
-        .map_err(|_| Error::Limit("split allocation".into()))?;
+    let mut by_date: BTreeMap<String, Split> = BTreeMap::new();
     for (index, row) in rows.iter().enumerate() {
         ensure_symbol(row, ticker)?;
         let date = parse::date(row, "date")?;
         if date.as_str() > as_of {
             continue;
-        }
-        if !dates.insert(date.clone()) {
-            return Err(Error::Source("duplicate split date".into()));
         }
         let location = format!("/{index}");
         let context = NumericContext {
@@ -497,14 +497,26 @@ pub(super) fn splits(
         };
         let numerator = positive_split(row.get("numerator"), "numerator", &context, gaps)?;
         let denominator = positive_split(row.get("denominator"), "denominator", &context, gaps)?;
-        splits.push(Split {
-            date,
-            numerator,
-            denominator,
-        });
+        if let Some(existing) = by_date.get(&date) {
+            if existing.numerator.amount().is_some()
+                && existing.numerator.amount() == numerator.amount()
+                && existing.denominator.amount().is_some()
+                && existing.denominator.amount() == denominator.amount()
+            {
+                continue;
+            }
+            return Err(Error::Source("duplicate split date".into()));
+        }
+        by_date.insert(
+            date.clone(),
+            Split {
+                date,
+                numerator,
+                denominator,
+            },
+        );
     }
-    splits.sort_by(|left, right| left.date.cmp(&right.date));
-    Ok(splits)
+    Ok(by_date.into_values().collect())
 }
 
 fn positive_split(

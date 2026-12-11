@@ -151,11 +151,21 @@ pub const fn meets_investable_floor_usd(market_cap_usd: i64, min_floor_usd: i64)
 )]
 #[allow(clippy::arithmetic_side_effects)] // Overflow-freedom proved by Verus (--no-cheating), Flux RS, and Kani
 pub const fn hurdle_rate_bps(ig_yield_bps: i64, spread_bps: i64, min_hurdle_bps: i64) -> i64 {
-    let spread_total = ig_yield_bps + spread_bps;
-    if spread_total >= min_hurdle_bps {
-        spread_total
+    let ig = if ig_yield_bps < 0 { 0 } else { ig_yield_bps };
+    let spread = if spread_bps < 0 { 0 } else { spread_bps };
+    let floor = if min_hurdle_bps < 0 {
+        0
     } else {
         min_hurdle_bps
+    };
+    #[cfg(any(verus_keep_ghost, flux))]
+    let spread_total = ig + spread;
+    #[cfg(not(any(verus_keep_ghost, flux)))]
+    let spread_total = ig.saturating_add(spread);
+    if spread_total >= floor {
+        spread_total
+    } else {
+        floor
     }
 }
 
@@ -214,10 +224,25 @@ pub const fn defensive_market_state(cape_state: u8, ey_state: u8) -> u8 {
 )]
 #[allow(clippy::arithmetic_side_effects)] // Overflow-freedom proved by Verus (--no-cheating), Flux RS, and Kani
 pub const fn stress_test_price_margin_ok(price_scaled: i64, intrinsic_scaled: i64) -> bool {
-    if intrinsic_scaled <= 0 {
-        false
-    } else {
+    if price_scaled < 0 || intrinsic_scaled <= 0 {
+        return false;
+    }
+    #[cfg(any(verus_keep_ghost, flux))]
+    {
         price_scaled * 4 <= intrinsic_scaled * 3
+    }
+    #[cfg(not(any(verus_keep_ghost, flux)))]
+    {
+        match (price_scaled.checked_mul(4), intrinsic_scaled.checked_mul(3)) {
+            (Some(lhs), Some(rhs)) => lhs <= rhs,
+            (None, Some(_)) => false,
+            (Some(_), None) => true,
+            (None, None) => {
+                let q = intrinsic_scaled / 4;
+                let r = intrinsic_scaled % 4;
+                price_scaled <= q * 3 + (r * 3) / 4
+            }
+        }
     }
 }
 

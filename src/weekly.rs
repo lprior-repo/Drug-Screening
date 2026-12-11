@@ -16,7 +16,7 @@ use crate::{
 pub const ANSWERS_SCHEMA_VERSION: u32 = 1;
 const MAX_ANSWER_WORDS: usize = 120;
 const MAX_ANSWER_BYTES: usize = 2_000;
-const MAX_ANSWERS: usize = 5_000;
+const MAX_ANSWERS: usize = 50_000;
 const WATCHLIST_ROWS: usize = 25;
 const TRAP_ROWS: usize = 15;
 
@@ -121,9 +121,13 @@ fn money(value: Option<Decimal>) -> String {
 }
 
 fn percent(value: Option<Decimal>) -> String {
-    value
-        .and_then(|v| v.checked_mul(Decimal::ONE_HUNDRED))
-        .map_or_else(|| "–".into(), |v| format!("{:.1}%", v.round_dp(1)))
+    match value {
+        None => "–".into(),
+        Some(v) => match v.checked_mul(Decimal::ONE_HUNDRED) {
+            Some(pct) => format!("{:.1}%", pct.round_dp(1)),
+            None => "overflow".into(),
+        },
+    }
 }
 
 fn plain(value: Option<Decimal>, places: u32) -> String {
@@ -147,7 +151,14 @@ fn label<'a>(value: Option<&'a str>, absent: &'a str) -> &'a str {
 }
 
 fn cell(text: &str) -> String {
-    text.replace('|', "/").replace(['\n', '\r'], " ")
+    text.chars()
+        .filter_map(|c| match c {
+            '|' => Some('/'),
+            '\n' | '\r' => Some(' '),
+            c if c.is_ascii_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 /// Distance above trigger as a fraction (0.10 = price is 10% above trigger).
@@ -471,7 +482,7 @@ pub fn render(
                 &mut out,
                 format!(
                     "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                    item.ticker,
+                    cell(&item.ticker),
                     cell(&item.name),
                     money(item.price),
                     money(item.valuation.trigger_price),
@@ -492,19 +503,19 @@ pub fn render(
         w(&mut out, "\n".into())?;
     }
 
-    let mut watch: Vec<&SecurityResult> = run
+    let mut watch: Vec<(&SecurityResult, Decimal)> = run
         .securities
         .iter()
-        .filter(|item| {
-            matches!(item.status, F4Status::WatchPrice | F4Status::WatchTrend)
-                && above_trigger(item).is_some()
+        .filter_map(|item| {
+            if matches!(item.status, F4Status::WatchPrice | F4Status::WatchTrend) {
+                above_trigger(item).map(|distance| (item, distance))
+            } else {
+                None
+            }
         })
         .collect();
-    watch.sort_by(|a, b| {
-        above_trigger(a)
-            .map(|distance| distance.abs())
-            .cmp(&above_trigger(b).map(|distance| distance.abs()))
-            .then_with(|| a.ticker.cmp(&b.ticker))
+    watch.sort_by(|(a, dist_a), (b, dist_b)| {
+        dist_a.cmp(dist_b).then_with(|| a.ticker.cmp(&b.ticker))
     });
     if !watch.is_empty() {
         w(
@@ -514,16 +525,16 @@ pub fn render(
                 watch.len()
             ),
         )?;
-        for item in watch.iter().take(WATCHLIST_ROWS) {
+        for &(item, distance) in watch.iter().take(WATCHLIST_ROWS) {
             w(
                 &mut out,
                 format!(
                     "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                    item.ticker,
+                    cell(&item.ticker),
                     cell(&item.name),
                     money(item.price),
                     money(item.valuation.trigger_price),
-                    percent(above_trigger(item)),
+                    percent(Some(distance)),
                     percent(item.metrics.normalized_fcf_yield),
                     percent(item.trend.twelve_month_return),
                     item.status.label(),
@@ -538,7 +549,7 @@ pub fn render(
             )?;
         }
         w(&mut out, "\n".into())?;
-        for item in watch.iter().take(WATCHLIST_ROWS) {
+        for &(item, _) in watch.iter().take(WATCHLIST_ROWS) {
             let open = blockers
                 .get(item.ticker.as_str())
                 .map_or(&[][..], Vec::as_slice);
@@ -668,7 +679,8 @@ pub fn render(
     traps.sort_by(|a, b| {
         a.ranking
             .position
-            .cmp(&b.ranking.position)
+            .unwrap_or(usize::MAX)
+            .cmp(&b.ranking.position.unwrap_or(usize::MAX))
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
     if !traps.is_empty() {
@@ -684,7 +696,7 @@ pub fn render(
                 &mut out,
                 format!(
                     "| {} | {} | {} | {} |\n",
-                    item.ticker,
+                    cell(&item.ticker),
                     item.ranking
                         .position
                         .map_or_else(|| "–".into(), |p| p.to_string()),

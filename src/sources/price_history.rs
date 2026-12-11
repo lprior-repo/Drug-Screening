@@ -15,7 +15,8 @@ use serde_json::Value;
 use crate::{
     error::{Error, Result},
     model::{
-        DailyPriceAnchor, Dataset, MonthlyClose, PriceHistory, validate_date, validate_timestamp,
+        DailyPriceAnchor, Dataset, Gap, MonthlyClose, PriceHistory, validate_date,
+        validate_timestamp,
     },
 };
 
@@ -34,7 +35,7 @@ const PAGE_LIMIT: usize = 10_000;
 const MAX_PAGES: usize = 64;
 const MAX_TOKEN_BYTES: usize = 512;
 const MAX_MONTHS_PER_SYMBOL: usize = 400;
-const MAX_TICKERS: usize = 10_000;
+const MAX_TICKERS: usize = 15_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Adjustment {
@@ -81,7 +82,8 @@ pub(super) fn acquire_monthly_history(
         .collect();
     let mut raw = BTreeMap::<String, SeriesWork>::new();
     let mut adjusted = BTreeMap::<String, SeriesWork>::new();
-    let [current_window, prior_window] = endpoint_windows(as_of)?;
+    let price_end = crate::calendar::last_session_before(as_of)?;
+    let [current_window, prior_window] = endpoint_windows(&price_end)?;
     let jobs = tickers.chunks(SYMBOLS_PER_QUERY).flat_map(|chunk| {
         [
             (PriceWindow::Monthly(Adjustment::Raw), chunk),
@@ -101,9 +103,19 @@ pub(super) fn acquire_monthly_history(
                 .iter()
                 .map(|ticker| (ticker.clone(), SeriesWork::default()))
                 .collect::<BTreeMap<_, _>>();
-            let outcome = fetch_pages(provider, collector, chunk, as_of, &window, &mut target)?;
+            let outcome = fetch_pages(
+                provider,
+                collector,
+                chunk,
+                as_of,
+                &price_end,
+                &window,
+                &mut target,
+            )?;
             target.values_mut().for_each(|work| {
-                work.failed = outcome != PageOutcome::Complete;
+                if outcome != PageOutcome::Complete {
+                    work.failed = true;
+                }
                 if work.failed {
                     work.dates.clear();
                 }
@@ -245,6 +257,7 @@ fn fetch_pages(
     collector: &mut Collector,
     symbols: &[String],
     as_of: &str,
+    price_end: &str,
     window: &PriceWindow,
     target: &mut BTreeMap<String, SeriesWork>,
 ) -> Result<PageOutcome> {
@@ -255,7 +268,7 @@ fn fetch_pages(
                     "as-of date precedes Alpaca history start".into(),
                 ));
             }
-            ("1Month", HISTORY_START, as_of, *adjustment)
+            ("1Month", HISTORY_START, price_end, *adjustment)
         }
         PriceWindow::Daily(daily) => (
             "1Day",
@@ -299,16 +312,29 @@ fn fetch_pages(
         let Some(index) = collector.fetch(provider, &request)? else {
             return Ok(PageOutcome::Refused);
         };
-        let payload = collector.payload(index)?.clone();
-        let body: Value = match serde_json::from_slice(&payload.bytes) {
+        let (body_result, payload_hash) = {
+            let payload = collector.payload(index)?;
+            (
+                serde_json::from_slice::<Value>(&payload.bytes),
+                payload.reference.hash.clone(),
+            )
+        };
+        let body: Value = match body_result {
             Ok(body) => body,
             Err(_) => {
                 collector.parse_gap(&request, &Error::Source("invalid Alpaca JSON".into()))?;
                 return Ok(PageOutcome::Partial);
             }
         };
-        if let Err(error) = parse_page(&body, symbols, end, &payload.reference.hash, window, target)
-        {
+        if let Err(error) = parse_page_with_gaps(
+            &body,
+            symbols,
+            as_of,
+            &payload_hash,
+            window,
+            target,
+            &mut collector.gaps,
+        ) {
             collector.parse_gap(&request, &error)?;
             return Ok(PageOutcome::Partial);
         }
@@ -355,6 +381,7 @@ fn fetch_pages(
     Ok(PageOutcome::Partial)
 }
 
+#[cfg(test)]
 fn parse_page(
     body: &Value,
     symbols: &[String],
@@ -362,6 +389,132 @@ fn parse_page(
     hash: &str,
     window: &PriceWindow,
     target: &mut BTreeMap<String, SeriesWork>,
+) -> Result<()> {
+    let mut gaps = Vec::new();
+    parse_page_with_gaps(body, symbols, as_of, hash, window, target, &mut gaps)
+}
+
+fn canonical_symbol_key(symbol: &str) -> String {
+    symbol.trim().to_ascii_uppercase().replace(['-', '/'], ".")
+}
+
+fn parse_bar_decimal(value: Option<&Value>) -> Option<Decimal> {
+    let text = match value? {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        _ => return None,
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    Decimal::from_str_exact(trimmed).ok().or_else(|| {
+        trimmed
+            .contains(['e', 'E'])
+            .then(|| Decimal::from_scientific(trimmed).ok())
+            .flatten()
+    })
+}
+
+fn resolve_requested_symbol(
+    returned: &str,
+    symbols: &[String],
+    by_canonical: &BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    let trimmed = returned.trim().to_ascii_uppercase();
+    if symbols.iter().any(|requested| requested == &trimmed) {
+        return Some(trimmed);
+    }
+    let matches = by_canonical.get(&canonical_symbol_key(&trimmed))?;
+    if matches.len() == 1 {
+        matches.first().cloned()
+    } else {
+        None
+    }
+}
+
+fn parse_symbol_bars(
+    rows: &Value,
+    as_of_month: &str,
+    hash: &str,
+    window: &PriceWindow,
+    work: &mut SeriesWork,
+) -> Result<()> {
+    let rows = rows
+        .as_array()
+        .ok_or_else(|| Error::Source("Alpaca bars for symbol are not an array".into()))?;
+    for row in rows {
+        let timestamp = row
+            .get("t")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
+        validate_timestamp(timestamp)?;
+        let parsed_ts =
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
+        let utc_date = parsed_ts.to_offset(time::UtcOffset::UTC).date().to_string();
+        let date = utc_date.as_str();
+        validate_date(date)?;
+        let month = date
+            .get(..7)
+            .ok_or_else(|| Error::Source("Alpaca bar date too short".into()))?
+            .to_owned();
+        let eligible = match window {
+            // The monthly timestamp identifies the start of the period,
+            // not the final included trade date.
+            PriceWindow::Monthly(_) => month.as_str() < as_of_month,
+            PriceWindow::Daily(daily) => date >= daily.start.as_str() && date <= daily.end.as_str(),
+        };
+        if !eligible {
+            continue;
+        }
+        let close = parse_bar_decimal(row.get("c"))
+            .ok_or_else(|| Error::Source("Alpaca close is absent or not decimal".into()))?;
+        if close <= Decimal::ZERO {
+            return Err(Error::Source(format!(
+                "Alpaca bar close on {date} is not positive"
+            )));
+        }
+        if let PriceWindow::Daily(_) = window {
+            let anchor = DailyPriceAnchor {
+                date: date.into(),
+                split_adjusted_close: close,
+                payload_hash: hash.into(),
+            };
+            if work
+                .dates
+                .insert(date.into(), anchor)
+                .is_some_and(|prior| prior.split_adjusted_close != close)
+            {
+                return Err(Error::Source(
+                    "conflicting Alpaca daily closes for one symbol and date".into(),
+                ));
+            }
+            continue;
+        }
+        if let Some(prior) = work.months.insert(month, close)
+            && prior != close
+        {
+            return Err(Error::Source(
+                "conflicting Alpaca monthly closes for one symbol and month".into(),
+            ));
+        }
+        if work.months.len() > MAX_MONTHS_PER_SYMBOL {
+            return Err(Error::Limit("monthly closes per symbol".into()));
+        }
+    }
+    work.hashes.insert(hash.to_owned());
+    Ok(())
+}
+
+fn parse_page_with_gaps(
+    body: &Value,
+    symbols: &[String],
+    as_of: &str,
+    hash: &str,
+    window: &PriceWindow,
+    target: &mut BTreeMap<String, SeriesWork>,
+    gaps: &mut Vec<Gap>,
 ) -> Result<()> {
     if body.get("message").is_some() || body.get("error").is_some() {
         return Err(Error::Source("Alpaca error object in monthly bars".into()));
@@ -374,83 +527,34 @@ fn parse_page(
     let as_of_month = as_of
         .get(..7)
         .ok_or_else(|| Error::Invalid("as-of date has no month".into()))?;
+    let mut by_canonical: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for requested in symbols {
+        by_canonical
+            .entry(canonical_symbol_key(requested))
+            .or_default()
+            .push(requested.clone());
+    }
     for (symbol, rows) in bars {
-        if !symbols.iter().any(|requested| requested == symbol) {
+        let Some(requested_symbol) = resolve_requested_symbol(symbol, symbols, &by_canonical)
+        else {
             return Err(Error::Source(
                 "Alpaca returned an unrequested symbol".into(),
             ));
-        }
-        let rows = rows
-            .as_array()
-            .ok_or_else(|| Error::Source("Alpaca bars for symbol are not an array".into()))?;
+        };
         let work = target
-            .get_mut(symbol)
+            .get_mut(&requested_symbol)
             .ok_or_else(|| Error::Integrity("monthly history work missing".into()))?;
-        for row in rows {
-            let timestamp = row
-                .get("t")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::Source("Alpaca bar timestamp missing".into()))?;
-            validate_timestamp(timestamp)?;
-            let parsed_ts = time::OffsetDateTime::parse(
-                timestamp,
-                &time::format_description::well_known::Rfc3339,
-            )
-            .map_err(|_| Error::Source("Alpaca bar timestamp is not RFC3339".into()))?;
-            let utc_date = parsed_ts.to_offset(time::UtcOffset::UTC).date().to_string();
-            let date = utc_date.as_str();
-            validate_date(date)?;
-            let month = date
-                .get(..7)
-                .ok_or_else(|| Error::Source("Alpaca bar date too short".into()))?
-                .to_owned();
-            let eligible = match window {
-                // The monthly timestamp identifies the start of the period,
-                // not the final included trade date.
-                PriceWindow::Monthly(_) => month.as_str() < as_of_month,
-                PriceWindow::Daily(daily) => {
-                    date >= daily.start.as_str() && date <= daily.end.as_str()
-                }
-            };
-            if !eligible {
-                continue;
-            }
-            let close = row
-                .get("c")
-                .and_then(|value| Decimal::from_str_exact(&value.to_string()).ok())
-                .ok_or_else(|| Error::Source("Alpaca close is absent or not decimal".into()))?;
-            if close <= Decimal::ZERO {
-                continue;
-            }
-            if let PriceWindow::Daily(_) = window {
-                let anchor = DailyPriceAnchor {
-                    date: date.into(),
-                    split_adjusted_close: close,
-                    payload_hash: hash.into(),
-                };
-                if work
-                    .dates
-                    .insert(date.into(), anchor)
-                    .is_some_and(|prior| prior.split_adjusted_close != close)
-                {
-                    return Err(Error::Source(
-                        "conflicting Alpaca daily closes for one symbol and date".into(),
-                    ));
-                }
-                continue;
-            }
-            if let Some(prior) = work.months.insert(month, close)
-                && prior != close
-            {
-                return Err(Error::Source(
-                    "conflicting Alpaca monthly closes for one symbol and month".into(),
-                ));
-            }
-            if work.months.len() > MAX_MONTHS_PER_SYMBOL {
-                return Err(Error::Limit("monthly closes per symbol".into()));
-            }
+        if let Err(error) = parse_symbol_bars(rows, as_of_month, hash, window, work) {
+            work.failed = true;
+            work.dates.clear();
+            add_gap(
+                gaps,
+                Some(&requested_symbol),
+                Dataset::Prices,
+                "invalid_price_history_bar",
+                error.to_string(),
+            )?;
         }
-        work.hashes.insert(hash.to_owned());
     }
     Ok(())
 }
@@ -516,6 +620,7 @@ mod tests {
             &mut collector,
             &["ABC".into()],
             "2026-02-01",
+            "2026-01-30",
             &PriceWindow::Monthly(Adjustment::Raw),
             &mut target,
         )?;

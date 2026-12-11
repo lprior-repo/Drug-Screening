@@ -24,6 +24,7 @@ use screener::model::{
     MacroSeries, MarketCapTier, Observation, PayloadRef, Provenance, RawPayload, SCHEMA_VERSION,
     SecFilerType, Security, Snapshot, SnapshotDraft, SnapshotMode, Universe, sha256,
 };
+use screener::partitioned_store::PartitionedStore;
 use screener::policy::{self, Policy};
 use screener::sources::grouped_prices::plan_alpaca_batches;
 use screener::sources::load_grouped_daily_prices;
@@ -608,7 +609,9 @@ fn area2_cli_sec_bulk_ingest_and_daily_delta() -> Result<()> {
             "1002|Beta Quarterly Corp|10-Q|20261204|edgar/data/1002/10q.txt\n",
             "1003|Gamma Current Corp|8-K|20261204|edgar/data/1003/8k.txt\n",
             "1004|Delta SpinCo|10-12B|20261204|edgar/data/1004/1012b.txt\n",
-            "1005|Epsilon Insider|4|20261204|edgar/data/1005/form4.txt\n"
+            "1005|Epsilon Insider|4|20261204|edgar/data/1005/form4.txt\n",
+            "1006|Zeta Foreign 20F|20-F|20261204|edgar/data/1006/20f.txt\n",
+            "1007|Eta Canadian 40F|40-F|20261204|edgar/data/1007/40f.txt\n"
         ),
     )?;
     let idx_str = idx_path
@@ -630,12 +633,14 @@ fn area2_cli_sec_bulk_ingest_and_daily_delta() -> Result<()> {
     )?;
     let delta: DailyDelta = serde_json::from_str(&stdout_utf8(&delta_out, "sec-daily-delta")?)?;
     assert_eq!(delta.index_date, AS_OF);
-    assert_eq!(delta.total_rows, 6);
+    assert_eq!(delta.total_rows, 8);
     for (cik, trigger) in [
         ("0000001001", DeltaTrigger::Annual),
         ("0000001002", DeltaTrigger::Quarterly),
         ("0000001003", DeltaTrigger::PossibleNonReliance8K),
         ("0000001004", DeltaTrigger::CorporateEventForm10),
+        ("0000001006", DeltaTrigger::Annual),
+        ("0000001007", DeltaTrigger::Annual),
     ] {
         assert_eq!(
             delta.affected_ciks.get(cik).map(|s| s.contains(&trigger)),
@@ -858,7 +863,7 @@ fn area4_partitioned_store_and_two_stage_funnel_end_to_end() -> Result<()> {
         temp.path().join("stage2_out"),
     );
 
-    let (_, policy_bytes) = load_repo_policy()?;
+    let (policy, policy_bytes) = load_repo_policy()?;
     let policy_hash = sha256(&policy_bytes);
     let (mut draft_payloads, mut snap_payloads, mut attempts) =
         (Vec::new(), Vec::new(), Vec::new());
@@ -983,7 +988,7 @@ fn area4_partitioned_store_and_two_stage_funnel_end_to_end() -> Result<()> {
         as_of: AS_OF.to_owned(),
         captured_at: CAPTURED_AT.to_owned(),
         mode: SnapshotMode::Fixture,
-        policy_hash,
+        policy_hash: policy_hash.clone(),
         financial_basis: None,
         derived_from_snapshot: None,
         universe: Universe {
@@ -1010,6 +1015,7 @@ fn area4_partitioned_store_and_two_stage_funnel_end_to_end() -> Result<()> {
         gaps: Vec::new(),
     };
 
+    let snapshot_for_oracle = snapshot.clone();
     let mut store = Store::open(&store_root)?;
     let snapshot_id = store.publish(SnapshotDraft {
         snapshot,
@@ -1146,6 +1152,27 @@ fn area4_partitioned_store_and_two_stage_funnel_end_to_end() -> Result<()> {
             .iter()
             .all(|s| survivor_tickers.contains(&s.ticker) && !rejected_tickers.contains(&s.ticker))
     );
+    let full_oracle = filter4::evaluate_weekly(
+        &snapshot_for_oracle,
+        &partitioned_id,
+        &policy,
+        &policy_hash,
+        &OwnerInputs::default(),
+        None,
+        None,
+    )?;
+    for survivor in &f4_run.securities {
+        let expected = full_oracle
+            .securities
+            .iter()
+            .find(|s| s.ticker == survivor.ticker)
+            .ok_or_else(|| Error::Invalid(format!("missing oracle row for {}", survivor.ticker)))?;
+        assert_eq!(survivor.status, expected.status);
+        assert_eq!(survivor.ranking, expected.ranking);
+        assert_eq!(survivor.metrics, expected.metrics);
+        assert_eq!(survivor.valuation, expected.valuation);
+        assert_eq!(survivor.gates, expected.gates);
+    }
     let review_items: Vec<ReviewItem> = serde_json::from_slice(&fs::read(&review_path)?)?;
     assert!(!review_items.is_empty());
     assert!(
@@ -1385,7 +1412,18 @@ fn area5_filter4_determinism_wired_into_evaluate_weekly() -> Result<()> {
 
     assert_eq!(util.market_cap_tier, Some(MarketCapTier::Micro));
     assert_eq!(util.exchange.as_deref(), Some("NYSE"));
-    assert!(util.valuation.estimated_maintenance_capex.is_some());
+    let est_capex = util
+        .valuation
+        .estimated_maintenance_capex
+        .ok_or_else(|| Error::Invalid("estimated_maintenance_capex missing".into()))?;
+    let capex_diff = est_capex
+        .checked_sub(Decimal::from(8_200_000_i64))
+        .ok_or_else(|| Error::Limit("maintenance capex diff overflow".into()))?
+        .abs();
+    assert!(
+        capex_diff <= Decimal::new(1, 15),
+        "estimated_maintenance_capex={est_capex} expected=8200000"
+    );
     assert!(
         run.review_items
             .iter()
@@ -1395,13 +1433,147 @@ fn area5_filter4_determinism_wired_into_evaluate_weekly() -> Result<()> {
     );
     assert_eq!(util.valuation.stress_test_25pct, Some(true));
     assert!(util.anchors.pb_ranking_enabled);
-    assert!(util.anchors.pe_times_pb_exemption.is_some());
+    assert_eq!(
+        util.anchors.pe_times_pb_exemption.as_deref(),
+        Some("heavy buybacks (>50% of FCF) distort book equity")
+    );
     assert!(util.mispricing_tags.contains(&MispricingCause::Complexity));
     assert!(util.mispricing_tags.contains(&MispricingCause::Neglect));
     assert!(
         util.mispricing_tags
             .contains(&MispricingCause::TemporaryEarningsDepression)
     );
-    assert_ne!(util.status, F4Status::DataIncomplete);
+    assert_eq!(util.status, F4Status::ReviewRequired);
+    Ok(())
+}
+
+#[test]
+fn area4_partitioned_store_rejects_tampered_sqlite_leaf_and_cas_object() -> Result<()> {
+    let temp = TempDir::new()?;
+    let part_root = temp.path().join("partitioned");
+    let (_, policy_bytes) = load_repo_policy()?;
+    let policy_hash = sha256(&policy_bytes);
+    let zero_hash = "0".repeat(64);
+    let issuer_id = "cik:0000002001".to_owned();
+    let annuals = (2016_i32..=2025_i32)
+        .map(|y| {
+            build_annual(
+                y,
+                &AnnualParams::filler(1_100),
+                &zero_hash,
+                "synthetic:test",
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let snapshot = Snapshot {
+        schema_version: SCHEMA_VERSION,
+        producer_version: screener::ENGINE_VERSION.to_owned(),
+        as_of: AS_OF.to_owned(),
+        captured_at: CAPTURED_AT.to_owned(),
+        mode: SnapshotMode::Fixture,
+        policy_hash,
+        financial_basis: None,
+        derived_from_snapshot: None,
+        universe: Universe {
+            source: "synthetic:tamper".to_owned(),
+            membership_complete: true,
+            cross_check: "synthetic".to_owned(),
+            etf_only: Vec::new(),
+            feed_only: Vec::new(),
+            sponsor_position_count: None,
+            non_equity_positions: Vec::new(),
+        },
+        issuers: vec![Issuer {
+            id: issuer_id.clone(),
+            cik: Some("0000002001".to_owned()),
+            cik_provenance: None,
+            name: "Tamper Test Corp.".to_owned(),
+            sector: None,
+            industry: Some("SIC 3571 Electronic Computers".to_owned()),
+            annuals,
+            sec_annuals: Vec::new(),
+            filings: Vec::new(),
+            filing_history_complete: None,
+        }],
+        securities: vec![Security {
+            ticker: "TMPR".to_owned(),
+            issuer_id: issuer_id.clone(),
+            exchange: Some("NASDAQ".to_owned()),
+            price: obs(
+                Decimal::from(10_i64),
+                "USD_per_share",
+                &zero_hash,
+                "synthetic:test",
+                AS_OF,
+            ),
+            price_date: Some(AS_OF.to_owned()),
+            splits: Vec::new(),
+            split_history_coverage: None,
+            share_basis: None,
+            share_basis_override: None,
+            price_history: None,
+        }],
+        macro_series: standard_macro_series(
+            Decimal::from(5_i64),
+            &zero_hash,
+            &zero_hash,
+            &zero_hash,
+            &zero_hash,
+            "synthetic:test",
+        ),
+        payloads: Vec::new(),
+        attempts: Vec::new(),
+        gaps: Vec::new(),
+    };
+
+    let mut pstore = PartitionedStore::open(&part_root)?;
+    let snapshot_id = pstore.publish_snapshot(&snapshot)?;
+    let manifest = pstore.load_manifest(&snapshot_id)?;
+    let leaf = manifest
+        .leaves
+        .first()
+        .ok_or_else(|| Error::Invalid("missing manifest leaf".into()))?;
+    let original_issuer_hash = leaf.issuer_hash.clone();
+    let subset = BTreeSet::from([issuer_id.clone()]);
+
+    // 1. Tamper with SQLite leaf row: both load_issuer_bundle and materialize_subset must reject.
+    let db = rusqlite::Connection::open(part_root.join("partitioned.sqlite3"))?;
+    let forged_hash = "f".repeat(64);
+    db.execute(
+        "UPDATE snapshot_issuer_partitions SET issuer_hash = ?1 WHERE snapshot_id = ?2 AND issuer_id = ?3",
+        rusqlite::params![&forged_hash, &snapshot_id, &issuer_id],
+    )?;
+    assert!(matches!(
+        pstore.load_issuer_bundle(&snapshot_id, &issuer_id),
+        Err(Error::Integrity(_))
+    ));
+    assert!(matches!(
+        pstore.materialize_subset(&snapshot_id, &subset),
+        Err(Error::Integrity(_))
+    ));
+
+    // Restore SQLite leaf row so we can test CAS file tampering independently.
+    db.execute(
+        "UPDATE snapshot_issuer_partitions SET issuer_hash = ?1 WHERE snapshot_id = ?2 AND issuer_id = ?3",
+        rusqlite::params![&original_issuer_hash, &snapshot_id, &issuer_id],
+    )?;
+    assert!(pstore.load_issuer_bundle(&snapshot_id, &issuer_id).is_ok());
+
+    // 2. Tamper with CAS issuer object bytes: both load_issuer_bundle and materialize_subset must reject.
+    let cas_path = part_root.join("issuers").join(&original_issuer_hash);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cas_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(&cas_path, br#"{"tampered":true}"#)?;
+    assert!(matches!(
+        pstore.load_issuer_bundle(&snapshot_id, &issuer_id),
+        Err(Error::Integrity(_))
+    ));
+    assert!(matches!(
+        pstore.materialize_subset(&snapshot_id, &subset),
+        Err(Error::Integrity(_))
+    ));
     Ok(())
 }

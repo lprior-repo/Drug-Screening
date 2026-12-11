@@ -8,7 +8,7 @@ EXTENDS Naturals
 \*   Aggregate             -> src/workflow/engine.rs:aggregate (prefers audit group's own Part::Light hash
 \*                            when present, falls back to regular light_answer_hash for blind deep audits
 \*                            per tests/acceptance.rs:776-792)
-\*   ownerDecisionPassed   -> target design invariant for BUG-06 (owner_filters wiring in engine.rs:570)
+\*   ownerDecisionPassed   -> src/workflow/engine.rs:aggregate (owner_filters implemented and wired in src/workflow/engine.rs:544-581)
 
 VARIABLES
     phase,               \* "Init", "Aggregated", "PreviewDone", "FinalDone"

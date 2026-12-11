@@ -23,6 +23,9 @@ use super::{
 };
 
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+const MAX_RATE_LIMIT_BODY_BYTES: usize = 16 * 1024;
+const MAX_CONSECUTIVE_EINTR: usize = 16;
 const MAX_READ_STEPS: u64 = MAX_PAYLOAD_BYTES.saturating_add(1);
 const BUFFER_BYTES: usize = 8192;
 const DEFAULT_429_COOLDOWN: Duration = Duration::from_secs(60);
@@ -99,6 +102,7 @@ pub(super) fn read_bounded(mut reader: impl Read, limit: u64) -> Result<ReadBody
     }
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; BUFFER_BYTES];
+    let mut eintr_count: usize = 0;
     for _ in 0..MAX_READ_STEPS {
         let used = u64::try_from(bytes.len()).map_err(|_| Error::Limit("body length".into()))?;
         let remaining = limit
@@ -106,11 +110,24 @@ pub(super) fn read_bounded(mut reader: impl Read, limit: u64) -> Result<ReadBody
             .ok_or_else(|| Error::Limit("body length".into()))?;
         if remaining == 0 {
             let mut extra = [0_u8; 1];
-            let state = match reader.read(&mut extra) {
-                Ok(0) => ReadState::Complete,
-                Ok(_) => ReadState::Truncated,
-                Err(_) => ReadState::Interrupted,
-            };
+            let mut state = ReadState::Interrupted;
+            for _ in 0..=MAX_CONSECUTIVE_EINTR {
+                match reader.read(&mut extra) {
+                    Ok(0) => {
+                        state = ReadState::Complete;
+                        break;
+                    }
+                    Ok(_) => {
+                        state = ReadState::Truncated;
+                        break;
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        state = ReadState::Interrupted;
+                        break;
+                    }
+                }
+            }
             return Ok(ReadBody { bytes, state });
         }
         let count =
@@ -126,6 +143,7 @@ pub(super) fn read_bounded(mut reader: impl Read, limit: u64) -> Result<ReadBody
                 });
             }
             Ok(received) => {
+                eintr_count = 0;
                 let chunk = target
                     .get(..received)
                     .ok_or_else(|| Error::Limit("reader returned invalid length".into()))?;
@@ -133,6 +151,13 @@ pub(super) fn read_bounded(mut reader: impl Read, limit: u64) -> Result<ReadBody
                     .try_reserve(chunk.len())
                     .map_err(|_| Error::Limit("body allocation".into()))?;
                 bytes.extend_from_slice(chunk);
+            }
+            Err(ref err)
+                if err.kind() == std::io::ErrorKind::Interrupted
+                    && eintr_count < MAX_CONSECUTIVE_EINTR =>
+            {
+                eintr_count = eintr_count.saturating_add(1);
+                continue;
             }
             Err(_) => {
                 return Ok(ReadBody {
@@ -629,19 +654,52 @@ mod keys_file_tests {
     }
 }
 
+struct FinishGuard<'a> {
+    control: &'a mut dyn DurableRequestControl,
+    provider: MarketProvider,
+    active: bool,
+}
+
+impl FinishGuard<'_> {
+    fn control_mut(&mut self) -> &mut dyn DurableRequestControl {
+        self.control
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        self.control.finish_request(self.provider)
+    }
+}
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            drop(self.control.finish_request(self.provider));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LiveProvider {
     agent: ureq::Agent,
     credentials: Credentials,
-    feed_spacing: Duration,
-    sec_pacing: Arc<RequestPacing>,
-    filing_cache: Option<Arc<FilingCache>>,
-    alpaca_pacing: Arc<RequestPacing>,
+    fmp_pacing: Arc<RequestPacing>,
+    twelve_data_pacing: Arc<RequestPacing>,
+    eodhd_pacing: Arc<RequestPacing>,
     fred_pacing: Arc<RequestPacing>,
-    last_feed: Option<Instant>,
-    last_twelve_data: Option<Instant>,
-    last_eodhd: Option<Instant>,
-    cooldowns: BTreeMap<Service, Option<Instant>>,
+    sec_pacing: Arc<RequestPacing>,
+    sponsor_pacing: Arc<RequestPacing>,
+    alpaca_pacing: Arc<RequestPacing>,
+    nasdaq_trader_pacing: Arc<RequestPacing>,
+    shiller_pacing: Arc<RequestPacing>,
+    filing_cache: Option<Arc<FilingCache>>,
     allow_demo: bool,
     selected_market: Option<BTreeSet<MarketProvider>>,
 }
@@ -687,24 +745,26 @@ impl LiveProvider {
             .max_redirects_will_error(false)
             .timeout_global(Some(Duration::from_secs(policy.data.timeout_seconds)))
             .build();
+        let feed_spacing = Duration::from_millis(policy.data.feed_spacing_ms);
         Self {
             agent: config.into(),
             credentials,
-            feed_spacing: Duration::from_millis(policy.data.feed_spacing_ms),
-            sec_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
-                policy.data.sec_spacing_ms,
-            ))),
-            filing_cache: None,
-            alpaca_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
-                policy.data.feed_spacing_ms.max(305),
-            ))),
+            fmp_pacing: Arc::new(RequestPacing::new(feed_spacing.max(Duration::from_secs(1)))),
+            twelve_data_pacing: Arc::new(RequestPacing::new(TWELVE_DATA_FREE_SPACING)),
+            eodhd_pacing: Arc::new(RequestPacing::new(EODHD_FREE_SPACING)),
             fred_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
                 policy.data.feed_spacing_ms.max(505),
             ))),
-            last_feed: None,
-            last_twelve_data: None,
-            last_eodhd: None,
-            cooldowns: BTreeMap::new(),
+            sec_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
+                policy.data.sec_spacing_ms,
+            ))),
+            sponsor_pacing: Arc::new(RequestPacing::new(feed_spacing)),
+            alpaca_pacing: Arc::new(RequestPacing::new(Duration::from_millis(
+                policy.data.feed_spacing_ms.max(305),
+            ))),
+            nasdaq_trader_pacing: Arc::new(RequestPacing::new(feed_spacing)),
+            shiller_pacing: Arc::new(RequestPacing::new(feed_spacing)),
+            filing_cache: None,
             allow_demo,
             selected_market,
         }
@@ -713,8 +773,13 @@ impl LiveProvider {
     fn fetch(
         &mut self,
         request: &Request,
-        mut durable_control: Option<&mut dyn DurableRequestControl>,
+        durable_control: Option<&mut dyn DurableRequestControl>,
     ) -> Result<Delivery> {
+        if matches!(request.service, Service::LocalEtf | Service::GroupedDaily) {
+            return Ok(Delivery::NotConfigured {
+                detail: "local-only dataset does not use live HTTP transport".into(),
+            });
+        }
         if let Some(cache) = &self.filing_cache
             && let Some(body) = cache.find(request)?
         {
@@ -724,23 +789,6 @@ impl LiveProvider {
             && let Some(detail) = pacing.active_cooldown()?
         {
             return Ok(Delivery::Throttled { detail });
-        }
-        if let Some(cooldown) = self.cooldowns.get(&request.service).copied() {
-            let detail = match cooldown {
-                None => Some("provider disabled for the remainder of this refresh after an unrepresentable Retry-After".into()),
-                Some(until) => until
-                    .checked_duration_since(Instant::now())
-                    .filter(|duration| !duration.is_zero())
-                    .map(|remaining| {
-                        let seconds = remaining
-                            .as_secs()
-                            .saturating_add(u64::from(remaining.subsec_nanos() > 0));
-                        format!("provider cooldown active; request skipped for at least {seconds} seconds")
-                    }),
-            };
-            if let Some(detail) = detail {
-                return Ok(Delivery::Throttled { detail });
-            }
         }
         if let Some(provider) = market_provider(request.service)
             && self
@@ -782,65 +830,43 @@ impl LiveProvider {
             };
             return Ok(Delivery::NotConfigured { detail });
         }
-        let reserved_provider = if let (Some(provider), Some(control)) = (
-            market_provider(request.service),
-            durable_control.as_deref_mut(),
-        ) {
+        let mut finish_guard = if let (Some(provider), Some(control)) =
+            (market_provider(request.service), durable_control)
+        {
             let now = utc_now()?;
             if !control.reserve_request(provider, &now)? {
                 return Ok(Delivery::Throttled {
                     detail: "persistent provider cooldown active; request skipped without network access".into(),
                 });
             }
-            Some(provider)
+            Some(FinishGuard {
+                control,
+                provider,
+                active: true,
+            })
         } else {
             None
         };
-        if let Some(pacing) = self.pacing(request.service) {
-            match pacing.reserve() {
-                Ok(Some(detail)) => {
-                    if let (Some(provider), Some(control)) =
-                        (reserved_provider, durable_control.as_deref_mut())
-                    {
-                        control.finish_request(provider)?;
-                    }
-                    return Ok(Delivery::Throttled { detail });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    if let (Some(provider), Some(control)) =
-                        (reserved_provider, durable_control.as_deref_mut())
-                    {
-                        drop(control.finish_request(provider));
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
-            self.throttle(request.service);
-        }
-        if let (Some(provider), Some(control)) = (reserved_provider, durable_control.as_deref_mut())
+        // When `finish_guard` is active, durable control already paced and reserved the request.
+        if finish_guard.is_none()
+            && let Some(pacing) = self.pacing(request.service)
+            && let Some(detail) = pacing.reserve()?
         {
-            let confirm_now = match utc_now() {
-                Ok(now) => now,
-                Err(error) => {
-                    drop(control.finish_request(provider));
-                    return Err(error);
-                }
-            };
-            match control.confirm_request(provider, &confirm_now) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Ok(Delivery::Throttled {
-                        detail:
-                            "durable request reservation expired or was superseded before HTTP send"
-                                .into(),
-                    });
-                }
-                Err(error) => {
-                    drop(control.finish_request(provider));
-                    return Err(error);
-                }
+            return Ok(Delivery::Throttled { detail });
+        }
+        if let Some(guard) = finish_guard.as_mut() {
+            let confirm_now = utc_now()?;
+            let provider = guard.provider;
+            if !guard
+                .control_mut()
+                .confirm_request(provider, &confirm_now)?
+            {
+                guard.disarm();
+                return Ok(Delivery::Throttled {
+                    detail:
+                        "durable request reservation expired or was superseded before HTTP send"
+                            .into(),
+                });
             }
         }
         let response = self.call(request);
@@ -856,19 +882,40 @@ impl LiveProvider {
                         .get("retry-after")
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_owned);
-                    let mut cooldown = if status == 429 {
+                    let is_gzip = response
+                        .headers()
+                        .get("content-encoding")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| {
+                            value
+                                .split(',')
+                                .any(|part| part.trim().eq_ignore_ascii_case("gzip"))
+                        });
+                    let mut cooldown = if status == 429 || (status == 503 && retry_after.is_some())
+                    {
                         let cooldown =
                             self.register_cooldown(request.service, retry_after.as_deref())?;
-                        if let (Some(provider), Some(control)) =
-                            (reserved_provider, durable_control.as_deref_mut())
-                        {
-                            persist_market_cooldown(control, provider, cooldown)?;
+                        if let Some(guard) = finish_guard.as_mut() {
+                            let provider = guard.provider;
+                            persist_market_cooldown(guard.control_mut(), provider, cooldown)?;
                         }
                         Some(cooldown)
                     } else {
                         None
                     };
-                    let read = read_bounded(response.body_mut().as_reader(), MAX_PAYLOAD_BYTES)?;
+                    let read_limit = if (200..=299).contains(&status) {
+                        MAX_PAYLOAD_BYTES
+                    } else {
+                        MAX_ERROR_BODY_BYTES
+                    };
+                    let read = if is_gzip {
+                        read_bounded(
+                            flate2::read::GzDecoder::new(response.body_mut().as_reader()),
+                            read_limit,
+                        )?
+                    } else {
+                        read_bounded(response.body_mut().as_reader(), read_limit)?
+                    };
                     let api_rate_limited = status == 200
                         && market_provider(request.service).is_some()
                         && provider_body_is_rate_limited(request.service, &read.bytes);
@@ -877,10 +924,9 @@ impl LiveProvider {
                     if (api_rate_limited || sec_rate_limited) && cooldown.is_none() {
                         let retry_after = retry_after.as_deref();
                         let duration = self.register_cooldown(request.service, retry_after)?;
-                        if let (Some(provider), Some(control)) =
-                            (reserved_provider, durable_control.as_deref_mut())
-                        {
-                            persist_market_cooldown(control, provider, duration)?;
+                        if let Some(guard) = finish_guard.as_mut() {
+                            let provider = guard.provider;
+                            persist_market_cooldown(guard.control_mut(), provider, duration)?;
                         }
                         cooldown = Some(duration);
                     }
@@ -945,14 +991,19 @@ impl LiveProvider {
                 }),
             }
         })();
-        if let (Some(provider), Some(control)) = (reserved_provider, durable_control) {
-            control.finish_request(provider)?;
+        if let Some(guard) = finish_guard
+            && let Err(finish_err) = guard.finish()
+        {
+            return match result {
+                Err(orig_err) => Err(orig_err),
+                Ok(_) => Err(finish_err),
+            };
         }
         result
     }
 
     fn register_cooldown(
-        &mut self,
+        &self,
         service: Service,
         retry_after: Option<&str>,
     ) -> Result<Option<Duration>> {
@@ -960,14 +1011,6 @@ impl LiveProvider {
         let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
         if let Some(pacing) = self.pacing(service) {
             pacing.apply_cooldown(until)?;
-        } else {
-            // Monotonic cooldown: never shorten an existing deadline or clear an indefinite hold (None).
-            let merged = match (self.cooldowns.get(&service).copied(), until) {
-                (Some(None), _) | (_, None) => None,
-                (Some(Some(existing)), Some(candidate)) => Some(existing.max(candidate)),
-                (None, Some(candidate)) => Some(candidate),
-            };
-            self.cooldowns.insert(service, merged);
         }
         Ok(cooldown)
     }
@@ -1008,7 +1051,7 @@ impl LiveProvider {
                 "Accept",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json, text/html, text/plain",
             )
-            .header("Accept-Encoding", "identity");
+            .header("Accept-Encoding", "gzip");
         if let Some(secret) = self.credentials.get(request.service) {
             builder = match request.service {
                 Service::Fmp => builder.query("apikey", secret),
@@ -1040,32 +1083,17 @@ impl LiveProvider {
 
     fn pacing(&self, service: Service) -> Option<&RequestPacing> {
         match service {
-            Service::Sec => Some(&self.sec_pacing),
-            Service::Alpaca => Some(&self.alpaca_pacing),
+            Service::Fmp => Some(&self.fmp_pacing),
+            Service::TwelveData => Some(&self.twelve_data_pacing),
+            Service::Eodhd => Some(&self.eodhd_pacing),
             Service::Fred => Some(&self.fred_pacing),
-            _ => None,
+            Service::Sec => Some(&self.sec_pacing),
+            Service::Sponsor => Some(&self.sponsor_pacing),
+            Service::Alpaca => Some(&self.alpaca_pacing),
+            Service::NasdaqTrader => Some(&self.nasdaq_trader_pacing),
+            Service::Shiller => Some(&self.shiller_pacing),
+            Service::LocalEtf | Service::GroupedDaily => None,
         }
-    }
-
-    fn throttle(&mut self, service: Service) {
-        let (last, spacing) = if service == Service::TwelveData {
-            (&mut self.last_twelve_data, TWELVE_DATA_FREE_SPACING)
-        } else if service == Service::Eodhd {
-            (&mut self.last_eodhd, EODHD_FREE_SPACING)
-        } else if service == Service::Fmp {
-            (
-                &mut self.last_feed,
-                self.feed_spacing.max(Duration::from_secs(1)),
-            )
-        } else {
-            (&mut self.last_feed, self.feed_spacing)
-        };
-        if let Some(previous) = last
-            && let Some(remaining) = spacing.checked_sub(previous.elapsed())
-        {
-            std::thread::sleep(remaining);
-        }
-        *last = Some(Instant::now());
     }
 }
 
@@ -1087,7 +1115,17 @@ fn demo_request_allowed(request: &Request) -> bool {
 }
 
 fn provider_body_is_rate_limited(service: Service, body: &[u8]) -> bool {
-    if !matches!(service, Service::Fmp | Service::TwelveData | Service::Eodhd) {
+    if !matches!(service, Service::Fmp | Service::TwelveData | Service::Eodhd)
+        || body.len() > MAX_RATE_LIMIT_BODY_BYTES
+    {
+        return false;
+    }
+    if body
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
         return false;
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1187,9 +1225,7 @@ fn classify_body(
             } else {
                 format!("HTTP {status}; fixture response body retained")
             },
-            retry: if status == 429 {
-                Retry::Stop
-            } else if status >= 500 {
+            retry: if matches!(status, 500 | 502 | 503 | 504) {
                 retry
             } else {
                 Retry::Stop
@@ -1525,15 +1561,16 @@ mod tests {
                 alpaca_key_id: None,
                 alpaca_secret: None,
             },
-            feed_spacing: Duration::ZERO,
-            sec_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
-            filing_cache: None,
-            alpaca_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            fmp_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            twelve_data_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            eodhd_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
             fred_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
-            last_feed: None,
-            last_twelve_data: None,
-            last_eodhd: None,
-            cooldowns: std::collections::BTreeMap::new(),
+            sec_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            sponsor_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            alpaca_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            nasdaq_trader_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            shiller_pacing: std::sync::Arc::new(super::RequestPacing::new(Duration::ZERO)),
+            filing_cache: None,
             allow_demo: false,
             selected_market: None,
         }
@@ -1698,7 +1735,7 @@ mod tests {
     #[test]
     fn alpaca_cooldown_blocks_bars_and_actions_through_one_service()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut provider = offline_live_provider();
+        let provider = offline_live_provider();
         let mut worker = provider.clone();
         assert_eq!(
             provider.register_cooldown(Service::Alpaca, Some("90"))?,
@@ -1724,25 +1761,22 @@ mod tests {
     }
 
     #[test]
-    fn live_provider_cooldown_is_monotonic_for_non_paced_services()
+    fn live_provider_cooldown_is_monotonic_and_shared_across_workers()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut provider = offline_live_provider();
+        let provider = offline_live_provider();
+        let worker = provider.clone();
         assert_eq!(
             provider.register_cooldown(Service::Fmp, Some("300"))?,
             Some(Duration::from_secs(300))
         );
-        let first_deadline = provider
-            .cooldowns
-            .get(&Service::Fmp)
-            .copied()
-            .flatten()
+        let first_deadline = worker
+            .fmp_pacing
+            .cooldown_until()?
             .ok_or("missing FMP timed cooldown")?;
         provider.register_cooldown(Service::Fmp, Some("5"))?;
-        let after_short = provider
-            .cooldowns
-            .get(&Service::Fmp)
-            .copied()
-            .flatten()
+        let after_short = worker
+            .fmp_pacing
+            .cooldown_until()?
             .ok_or("missing FMP timed cooldown after short")?;
         assert!(after_short >= first_deadline);
         // Oversized Retry-After produces indefinite hold (None), which must not be downgraded.
@@ -1750,9 +1784,9 @@ mod tests {
             provider.register_cooldown(Service::Fmp, Some("86400"))?,
             None
         );
-        assert_eq!(provider.cooldowns.get(&Service::Fmp), Some(&None));
+        assert!(worker.fmp_pacing.has_indefinite_cooldown()?);
         provider.register_cooldown(Service::Fmp, Some("5"))?;
-        assert_eq!(provider.cooldowns.get(&Service::Fmp), Some(&None));
+        assert!(worker.fmp_pacing.has_indefinite_cooldown()?);
         Ok(())
     }
 

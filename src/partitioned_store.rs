@@ -320,22 +320,58 @@ impl PartitionedStore {
         Ok(part)
     }
 
-    /// O(1) single-issuer load + leaf hash + CAS SHA-256 verification.
+    /// Single-issuer load verified against the snapshot manifest's Merkle-authenticated leaf.
     pub fn load_issuer_bundle(
         &self,
         snapshot_id: &str,
         issuer_id: &str,
     ) -> Result<(IssuerPartition, MarketPartition)> {
-        validate_hash(snapshot_id)?;
-        let indexed = self.lookup_issuer_index(snapshot_id, issuer_id)?;
+        let manifest = self.load_manifest(snapshot_id)?;
+        self.load_issuer_bundle_with_manifest(snapshot_id, &manifest, issuer_id)
+    }
+
+    fn load_issuer_bundle_with_manifest(
+        &self,
+        snapshot_id: &str,
+        manifest: &PartitionedSnapshotManifest,
+        issuer_id: &str,
+    ) -> Result<(IssuerPartition, MarketPartition)> {
+        let manifest_leaf = manifest
+            .leaves
+            .binary_search_by(|leaf| leaf.issuer_id.as_str().cmp(issuer_id))
+            .ok()
+            .and_then(|idx| manifest.leaves.get(idx));
+        let indexed = match self.lookup_issuer_index(snapshot_id, issuer_id) {
+            Ok(indexed) => indexed,
+            Err(Error::NotFound(_)) if manifest_leaf.is_some() => {
+                return Err(Error::Integrity(format!(
+                    "issuer {issuer_id} present in verified manifest {snapshot_id} is missing from SQLite index"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        let leaf = manifest_leaf.ok_or_else(|| {
+            Error::Integrity(format!(
+                "SQLite issuer {issuer_id} is absent from verified snapshot manifest {snapshot_id}"
+            ))
+        })?;
+        if leaf.cik != indexed.cik
+            || leaf.issuer_hash != indexed.issuer_hash
+            || leaf.market_hash != indexed.market_hash
+            || leaf.macro_hash != manifest.macro_hash
+        {
+            return Err(Error::Integrity(format!(
+                "SQLite partition entry for issuer {issuer_id} disagrees with verified manifest leaf"
+            )));
+        }
         let issuer_part = load_issuer_partition(
             &self.root.join("issuers"),
-            &indexed.issuer_hash,
+            &leaf.issuer_hash,
             issuer_id,
-            indexed.cik.as_deref(),
+            leaf.cik.as_deref(),
         )?;
         let market_part =
-            load_market_partition(&self.root.join("markets"), &indexed.market_hash, issuer_id)?;
+            load_market_partition(&self.root.join("markets"), &leaf.market_hash, issuer_id)?;
         Ok((issuer_part, market_part))
     }
 
@@ -428,7 +464,8 @@ impl PartitionedStore {
         let macro_part = self.load_macro_partition(&manifest.macro_hash)?;
         let mut acc = SnapshotAccumulator::new(macro_part, issuer_ids.len())?;
         for issuer_id in issuer_ids {
-            let (issuer_part, market_part) = self.load_issuer_bundle(snapshot_id, issuer_id)?;
+            let (issuer_part, market_part) =
+                self.load_issuer_bundle_with_manifest(snapshot_id, &manifest, issuer_id)?;
             acc.push_pair(issuer_part, market_part)?;
         }
         acc.into_snapshot(&manifest)
@@ -491,8 +528,7 @@ impl PartitionedStore {
 
     fn write_macro_partition(&self, macro_part: &MacroPartition) -> Result<String> {
         let macro_bytes = serialize_bounded(macro_part)?;
-        let macro_hash = sha256(&macro_bytes);
-        write_cas_object(&self.root.join("macros"), &macro_hash, &macro_bytes)?;
+        let (macro_hash, _) = write_cas_object(&self.root.join("macros"), &macro_bytes, true)?;
         Ok(macro_hash)
     }
 
@@ -505,12 +541,24 @@ impl PartitionedStore {
         leaves
             .try_reserve_exact(data.issuers.len())
             .map_err(|_| Error::Limit("merkle leaf vector allocation failed".into()))?;
+        let mut wrote_issuers = false;
+        let mut wrote_markets = false;
         for (issuer_id, issuer_part) in data.issuers {
             let market_part = data
                 .markets
                 .remove(&issuer_id)
                 .ok_or_else(|| Error::Integrity("missing market partition for issuer".into()))?;
-            leaves.push(self.write_leaf_pair(&issuer_part, &market_part, macro_hash)?);
+            let (leaf, wrote_issuer, wrote_market) =
+                self.write_leaf_pair(&issuer_part, &market_part, macro_hash)?;
+            wrote_issuers |= wrote_issuer;
+            wrote_markets |= wrote_market;
+            leaves.push(leaf);
+        }
+        if wrote_issuers {
+            sync_directory(&self.root.join("issuers"))?;
+        }
+        if wrote_markets {
+            sync_directory(&self.root.join("markets"))?;
         }
         Ok(leaves)
     }
@@ -520,14 +568,14 @@ impl PartitionedStore {
         issuer_part: &IssuerPartition,
         market_part: &MarketPartition,
         macro_hash: &str,
-    ) -> Result<IssuerMerkleLeaf> {
+    ) -> Result<(IssuerMerkleLeaf, bool, bool)> {
         let issuer_bytes = serialize_bounded(issuer_part)?;
-        let issuer_hash = sha256(&issuer_bytes);
-        write_cas_object(&self.root.join("issuers"), &issuer_hash, &issuer_bytes)?;
+        let (issuer_hash, wrote_issuer) =
+            write_cas_object(&self.root.join("issuers"), &issuer_bytes, false)?;
 
         let market_bytes = serialize_bounded(market_part)?;
-        let market_hash = sha256(&market_bytes);
-        write_cas_object(&self.root.join("markets"), &market_hash, &market_bytes)?;
+        let (market_hash, wrote_market) =
+            write_cas_object(&self.root.join("markets"), &market_bytes, false)?;
 
         let issuer_id = issuer_part.issuer.id.clone();
         let cik = issuer_part.issuer.cik.clone();
@@ -538,14 +586,18 @@ impl PartitionedStore {
             &market_hash,
             macro_hash,
         );
-        Ok(IssuerMerkleLeaf {
-            issuer_id,
-            cik,
-            issuer_hash,
-            market_hash,
-            macro_hash: macro_hash.to_string(),
-            leaf_hash,
-        })
+        Ok((
+            IssuerMerkleLeaf {
+                issuer_id,
+                cik,
+                issuer_hash,
+                market_hash,
+                macro_hash: macro_hash.to_string(),
+                leaf_hash,
+            },
+            wrote_issuer,
+            wrote_market,
+        ))
     }
 
     fn apply_supplement_updates(
@@ -557,16 +609,22 @@ impl PartitionedStore {
         new_leaves
             .try_reserve_exact(parent_manifest.leaves.len())
             .map_err(|_| Error::Limit("supplement leaf allocation failed".into()))?;
+        let mut wrote_issuers = false;
         for parent_leaf in &parent_manifest.leaves {
             if let Some(mut updated) = updates.remove(&parent_leaf.issuer_id) {
-                new_leaves.push(self.write_supplement_leaf(
+                let (leaf, wrote) = self.write_supplement_leaf(
                     parent_leaf,
                     &mut updated,
                     &parent_manifest.macro_hash,
-                )?);
+                )?;
+                wrote_issuers |= wrote;
+                new_leaves.push(leaf);
             } else {
                 new_leaves.push(parent_leaf.clone());
             }
+        }
+        if wrote_issuers {
+            sync_directory(&self.root.join("issuers"))?;
         }
         Ok(new_leaves)
     }
@@ -576,11 +634,11 @@ impl PartitionedStore {
         parent_leaf: &IssuerMerkleLeaf,
         updated: &mut IssuerPartition,
         macro_hash: &str,
-    ) -> Result<IssuerMerkleLeaf> {
+    ) -> Result<(IssuerMerkleLeaf, bool)> {
         canonicalize_issuer_partition(updated);
         let issuer_bytes = serialize_bounded(updated)?;
-        let new_issuer_hash = sha256(&issuer_bytes);
-        write_cas_object(&self.root.join("issuers"), &new_issuer_hash, &issuer_bytes)?;
+        let (new_issuer_hash, wrote) =
+            write_cas_object(&self.root.join("issuers"), &issuer_bytes, false)?;
         let cik = updated.issuer.cik.clone();
         let leaf_hash = compute_leaf_hash(
             &parent_leaf.issuer_id,
@@ -589,14 +647,17 @@ impl PartitionedStore {
             &parent_leaf.market_hash,
             macro_hash,
         );
-        Ok(IssuerMerkleLeaf {
-            issuer_id: parent_leaf.issuer_id.clone(),
-            cik,
-            issuer_hash: new_issuer_hash,
-            market_hash: parent_leaf.market_hash.clone(),
-            macro_hash: macro_hash.to_string(),
-            leaf_hash,
-        })
+        Ok((
+            IssuerMerkleLeaf {
+                issuer_id: parent_leaf.issuer_id.clone(),
+                cik,
+                issuer_hash: new_issuer_hash,
+                market_hash: parent_leaf.market_hash.clone(),
+                macro_hash: macro_hash.to_string(),
+                leaf_hash,
+            },
+            wrote,
+        ))
     }
 
     fn verify_sqlite_snapshot_header(
@@ -714,8 +775,8 @@ impl PartitionedStore {
     fn commit_manifest(&mut self, manifest: &PartitionedSnapshotManifest) -> Result<String> {
         validate_manifest_struct(manifest)?;
         let manifest_bytes = serialize_bounded(manifest)?;
-        let snapshot_id = sha256(&manifest_bytes);
-        write_cas_object(&self.root.join("manifests"), &snapshot_id, &manifest_bytes)?;
+        let (snapshot_id, _) =
+            write_cas_object(&self.root.join("manifests"), &manifest_bytes, true)?;
         self.index_manifest(&snapshot_id, manifest, manifest_bytes.len())?;
         Ok(snapshot_id)
     }
@@ -1919,10 +1980,13 @@ fn prepare_root(root: &Path) -> Result<PathBuf> {
 }
 
 fn configure_database(connection: &mut Connection) -> Result<()> {
-    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.busy_timeout(Duration::from_secs(30))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     connection.pragma_update(None, "synchronous", "EXTRA")?;
+    connection.pragma_update(None, "cache_size", -65536_i64)?;
+    connection.pragma_update(None, "temp_store", "MEMORY")?;
+    connection.pragma_update(None, "mmap_size", 268_435_456_i64)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != 0 && version != DATABASE_VERSION {
@@ -2022,10 +2086,6 @@ fn existing_object_matches(path: &Path, bytes: &[u8]) -> Result<()> {
             "existing content-addressed object differs".into(),
         ));
     }
-    File::open(path)?.sync_all()?;
-    if let Some(parent) = path.parent() {
-        sync_directory(parent)?;
-    }
     Ok(())
 }
 
@@ -2050,17 +2110,16 @@ fn link_cas_object(
     }
 }
 
-fn write_cas_object(directory: &Path, expected_hash: &str, bytes: &[u8]) -> Result<()> {
-    validate_hash(expected_hash)?;
+fn write_cas_object(directory: &Path, bytes: &[u8], sync_dir: bool) -> Result<(String, bool)> {
+    let hash = sha256(bytes);
+    validate_hash(&hash)?;
     require_directory(directory)?;
-    if sha256(bytes) != expected_hash {
-        return Err(Error::Integrity(
-            "CAS object bytes do not match expected SHA-256".into(),
-        ));
-    }
-    let destination = directory.join(expected_hash);
+    let destination = directory.join(&hash);
     match fs::symlink_metadata(&destination) {
-        Ok(_) => return existing_object_matches(&destination, bytes),
+        Ok(_) => {
+            existing_object_matches(&destination, bytes)?;
+            return Ok((hash, false));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(Error::Io(e)),
     }
@@ -2068,7 +2127,12 @@ fn write_cas_object(directory: &Path, expected_hash: &str, bytes: &[u8]) -> Resu
     let result = link_cas_object(file, &temporary, &destination, bytes);
     let cleanup = fs::remove_file(&temporary);
     match (result, cleanup) {
-        (Ok(()), Ok(())) => sync_directory(directory),
+        (Ok(()), Ok(())) => {
+            if sync_dir {
+                sync_directory(directory)?;
+            }
+            Ok((hash, true))
+        }
         (Err(e), Ok(())) => Err(e),
         (Ok(()), Err(e)) => Err(Error::Io(e)),
         (Err(e), Err(ce)) => Err(Error::Io(std::io::Error::other(format!(

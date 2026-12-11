@@ -1,6 +1,6 @@
 //! Offline operational qualification for source extraction and hand-reference coverage.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     io::Read,
     path::Path,
@@ -192,6 +192,8 @@ pub fn qualify(
         include_str!("../docs/FRAMEWORK.txt"),
     )?;
     let registry_authoritative = registry_hash == shipped_registry.canonical_hash()?;
+    let index = SnapshotIndex::new(data);
+    let mut doc_cache: HashMap<&str, CachedIssuerDocs> = HashMap::new();
     let mut groups = Vec::new();
     let mut failures = Vec::new();
     let mut outcomes = Vec::new();
@@ -227,10 +229,10 @@ pub fn qualify(
         };
         if document_sources.is_empty() {
             for security in &data.securities {
-                let Some(issuer) = data
-                    .issuers
-                    .iter()
-                    .find(|issuer| issuer.id == security.issuer_id)
+                let Some(issuer) = index
+                    .issuers_by_id
+                    .get(security.issuer_id.as_str())
+                    .copied()
                 else {
                     return Err(Error::Integrity(format!(
                         "security {} has no issuer",
@@ -269,10 +271,10 @@ pub fn qualify(
             continue;
         }
         for security in &data.securities {
-            let Some(issuer) = data
-                .issuers
-                .iter()
-                .find(|issuer| issuer.id == security.issuer_id)
+            let Some(issuer) = index
+                .issuers_by_id
+                .get(security.issuer_id.as_str())
+                .copied()
             else {
                 return Err(Error::Integrity(format!(
                     "security {} has no issuer",
@@ -280,7 +282,23 @@ pub fn qualify(
                 )));
             };
             group.attempts = group.attempts.saturating_add(1);
-            let docs = load_documents(store, data, issuer)?;
+            if !doc_cache.contains_key(issuer.id.as_str()) {
+                let docs = load_documents(store, data, issuer, &index)?;
+                doc_cache.insert(
+                    issuer.id.as_str(),
+                    CachedIssuerDocs {
+                        docs,
+                        amendments: None,
+                    },
+                );
+            }
+            let Some(cached) = doc_cache.get_mut(issuer.id.as_str()) else {
+                return Err(Error::Integrity(format!(
+                    "cached documents unavailable for {}",
+                    issuer.id
+                )));
+            };
+            let docs = &cached.docs;
             let filing = docs.annual.as_ref().and_then(|doc| {
                 annual_filing_for_source(&doc.source, &issuer.filings, issuer.cik.as_deref())
             });
@@ -304,20 +322,32 @@ pub fn qualify(
             let mut amendment_failure = None;
             let amendments = if requires_annual {
                 match filing {
-                    Some(filing) => match load_annual_amendments(
-                        store,
-                        data,
-                        issuer,
-                        filing,
-                        docs.annual.as_ref().map(|doc| doc.source.as_str()),
-                    ) {
-                        Ok(amendments) => amendments,
-                        Err(Error::Integrity(detail)) => return Err(Error::Integrity(detail)),
-                        Err(error) => {
-                            amendment_failure = Some(error.to_string());
-                            Vec::new()
+                    Some(filing) => {
+                        if cached.amendments.is_none() {
+                            match load_annual_amendments(
+                                store,
+                                data,
+                                issuer,
+                                filing,
+                                docs.annual.as_ref().map(|doc| doc.source.as_str()),
+                                &index,
+                            ) {
+                                Ok(amendments) => cached.amendments = Some(Ok(amendments)),
+                                Err(Error::Integrity(detail)) => {
+                                    return Err(Error::Integrity(detail));
+                                }
+                                Err(error) => cached.amendments = Some(Err(error.to_string())),
+                            }
                         }
-                    },
+                        match cached.amendments.as_ref() {
+                            Some(Ok(amendments)) => amendments.clone(),
+                            Some(Err(detail)) => {
+                                amendment_failure = Some(detail.clone());
+                                Vec::new()
+                            }
+                            None => Vec::new(),
+                        }
+                    }
                     None => Vec::new(),
                 }
             } else {
@@ -441,9 +471,15 @@ pub fn qualify(
                     })
                     .map(|source| (*source).to_string())
                     .collect();
+                let has_base_annual = pack
+                    .sections
+                    .iter()
+                    .any(|section| section.source == "annual_report");
                 let amendment_unresolved = pack.extraction_gaps.iter().any(|gap| {
-                    gap.starts_with("annual_report_amendment_without_requested_section:")
-                        || gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                    gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                        || (!has_base_annual
+                            && gap
+                                .starts_with("annual_report_amendment_without_requested_section:"))
                 });
                 let acceptable = crate::research::group_source_evidence_acceptable(pack);
                 if amendment_unresolved || !acceptable {
@@ -471,10 +507,17 @@ pub fn qualify(
                 (Vec::new(), Vec::new(), 0)
             };
             let is_success = result.as_ref().is_ok_and(|pack| {
+                let has_base_annual = pack
+                    .sections
+                    .iter()
+                    .any(|section| section.source == "annual_report");
                 crate::research::group_source_evidence_acceptable(pack)
                     && pack.extraction_gaps.iter().all(|gap| {
-                        !gap.starts_with("annual_report_amendment_without_requested_section:")
-                            && !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                        !gap.starts_with("annual_report_amendment_chronology_ambiguous:")
+                            && (has_base_annual
+                                || !gap.starts_with(
+                                    "annual_report_amendment_without_requested_section:",
+                                ))
                     })
                     && document_sources.iter().all(|source| {
                         pack.source_refs
@@ -621,7 +664,7 @@ pub fn qualify(
             .checked_div(Decimal::from(members_attempted))
     };
     let (reference_entries, reference_set_hash) = match references {
-        Some(path) => check_references(store, data, path, reference_tolerance)?,
+        Some(path) => check_references(store, data, path, reference_tolerance, &index)?,
         None => (Vec::new(), None),
     };
     let reference_roles_complete =
@@ -764,6 +807,106 @@ mod membership_qualification_tests {
     }
 }
 
+type SuccessfulAttempts<'a> = BTreeMap<Dataset, HashMap<&'a str, Vec<(&'a str, &'a str)>>>;
+
+struct SnapshotIndex<'a> {
+    issuers_by_id: HashMap<&'a str, &'a crate::model::Issuer>,
+    successful_attempts: SuccessfulAttempts<'a>,
+    payloads_by_key: BTreeMap<Dataset, HashMap<&'a str, Vec<&'a crate::model::PayloadRef>>>,
+    unresolved_annual_period: HashSet<&'a str>,
+    amendment_attempt_sources: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> SnapshotIndex<'a> {
+    fn new(data: &'a Snapshot) -> Self {
+        let mut issuers_by_id = HashMap::with_capacity(data.issuers.len());
+        for issuer in &data.issuers {
+            issuers_by_id.entry(issuer.id.as_str()).or_insert(issuer);
+        }
+        let mut successful_attempts = SuccessfulAttempts::new();
+        let mut amendment_attempt_sources: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for attempt in &data.attempts {
+            if let Some(subject) = attempt.subject.as_deref() {
+                if attempt.state == AttemptState::Success
+                    && let Some(hash) = attempt.payload_hash.as_deref()
+                {
+                    successful_attempts
+                        .entry(attempt.dataset.clone())
+                        .or_default()
+                        .entry(subject)
+                        .or_default()
+                        .push((hash, attempt.source.as_str()));
+                }
+                if attempt.dataset == Dataset::AnnualReportAmendment {
+                    amendment_attempt_sources
+                        .entry(subject)
+                        .or_default()
+                        .push(attempt.source.as_str());
+                }
+            }
+        }
+        let mut payloads_by_key: BTreeMap<
+            Dataset,
+            HashMap<&'a str, Vec<&'a crate::model::PayloadRef>>,
+        > = BTreeMap::new();
+        for payload in &data.payloads {
+            if let Some(subject) = payload.subject.as_deref() {
+                payloads_by_key
+                    .entry(payload.dataset.clone())
+                    .or_default()
+                    .entry(subject)
+                    .or_default()
+                    .push(payload);
+            }
+        }
+        let mut unresolved_annual_period = HashSet::new();
+        for gap in &data.gaps {
+            if gap.dataset == Dataset::SecSubmissions
+                && gap.code == "annual_filing_period_unresolved"
+                && let Some(subject) = gap.subject.as_deref()
+            {
+                unresolved_annual_period.insert(subject);
+            }
+        }
+        Self {
+            issuers_by_id,
+            successful_attempts,
+            payloads_by_key,
+            unresolved_annual_period,
+            amendment_attempt_sources,
+        }
+    }
+
+    fn successful_attribution(
+        &self,
+        dataset: &Dataset,
+        subject: &str,
+        hash: &str,
+        source: &str,
+    ) -> bool {
+        self.successful_attempts
+            .get(dataset)
+            .and_then(|by_subject| by_subject.get(subject))
+            .is_some_and(|entries| {
+                entries.iter().any(|(attempt_hash, attempt_source)| {
+                    *attempt_hash == hash && *attempt_source == source
+                })
+            })
+    }
+
+    fn payloads(&self, dataset: &Dataset, subject: &str) -> &[&'a crate::model::PayloadRef] {
+        self.payloads_by_key
+            .get(dataset)
+            .and_then(|by_subject| by_subject.get(subject))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+struct CachedIssuerDocs {
+    docs: Documents,
+    amendments: Option<std::result::Result<Vec<AnnualReportAmendmentEvidence>, String>>,
+}
+
 #[derive(Clone)]
 struct Document {
     hash: String,
@@ -779,6 +922,7 @@ fn load_documents(
     store: &Store,
     data: &Snapshot,
     issuer: &crate::model::Issuer,
+    index: &SnapshotIndex<'_>,
 ) -> Result<Documents> {
     let mut docs = Documents::default();
     let latest_annual_period = issuer
@@ -792,30 +936,27 @@ fn load_documents(
         .filter_map(|filing| filing.report_date.as_deref())
         .max();
     for dataset in [Dataset::AnnualReport, Dataset::Proxy] {
-        let reference = data
-            .payloads
+        let reference = index
+            .payloads(&dataset, &issuer.id)
             .iter()
+            .copied()
             .filter(|payload| {
-                payload.dataset == dataset
-                    && payload.subject.as_deref() == Some(issuer.id.as_str())
-                    && successful_attribution(
-                        data,
-                        payload.dataset.clone(),
-                        &issuer.id,
-                        &payload.hash,
+                index.successful_attribution(
+                    &payload.dataset,
+                    &issuer.id,
+                    &payload.hash,
+                    &payload.source,
+                ) && (dataset != Dataset::AnnualReport
+                    || annual_filing_for_source(
                         &payload.source,
+                        &issuer.filings,
+                        issuer.cik.as_deref(),
                     )
-                    && (dataset != Dataset::AnnualReport
-                        || annual_filing_for_source(
-                            &payload.source,
-                            &issuer.filings,
-                            issuer.cik.as_deref(),
-                        )
-                        .is_some_and(|filing| {
-                            !filing.amended_annual
-                                && latest_annual_period.is_some()
-                                && filing.report_date.as_deref() == latest_annual_period
-                        }))
+                    .is_some_and(|filing| {
+                        !filing.amended_annual
+                            && latest_annual_period.is_some()
+                            && filing.report_date.as_deref() == latest_annual_period
+                    }))
             })
             .max_by(|a, b| a.retrieved_at.cmp(&b.retrieved_at));
         if let Some(reference) = reference {
@@ -834,21 +975,6 @@ fn load_documents(
     }
     Ok(docs)
 }
-fn successful_attribution(
-    data: &Snapshot,
-    dataset: Dataset,
-    subject: &str,
-    hash: &str,
-    source: &str,
-) -> bool {
-    data.attempts.iter().any(|attempt| {
-        attempt.dataset == dataset
-            && attempt.subject.as_deref() == Some(subject)
-            && attempt.state == AttemptState::Success
-            && attempt.payload_hash.as_deref() == Some(hash)
-            && attempt.source == source
-    })
-}
 
 fn load_annual_amendments(
     store: &Store,
@@ -856,12 +982,9 @@ fn load_annual_amendments(
     issuer: &crate::model::Issuer,
     original: &FilingEvidence,
     selected_source: Option<&str>,
+    index: &SnapshotIndex<'_>,
 ) -> Result<Vec<AnnualReportAmendmentEvidence>> {
-    if data.gaps.iter().any(|gap| {
-        gap.subject.as_deref() == Some(issuer.id.as_str())
-            && gap.dataset == Dataset::SecSubmissions
-            && gap.code == "annual_filing_period_unresolved"
-    }) {
+    if index.unresolved_annual_period.contains(issuer.id.as_str()) {
         return Err(Error::NotFound(
             "latest indexed annual period is unresolved; no annual source can be advanced".into(),
         ));
@@ -876,16 +999,14 @@ fn load_annual_amendments(
             "selected original annual body is absent".into(),
         ));
     };
-    let selected_payloads: Vec<_> = data
-        .payloads
+    let selected_payloads: Vec<_> = index
+        .payloads(&Dataset::AnnualReport, &issuer.id)
         .iter()
+        .copied()
         .filter(|payload| {
-            payload.dataset == Dataset::AnnualReport
-                && payload.subject.as_deref() == Some(issuer.id.as_str())
-                && payload.source == selected_source
-                && successful_attribution(
-                    data,
-                    Dataset::AnnualReport,
+            payload.source == selected_source
+                && index.successful_attribution(
+                    &Dataset::AnnualReport,
                     &issuer.id,
                     &payload.hash,
                     &payload.source,
@@ -917,15 +1038,18 @@ fn load_annual_amendments(
             "selected annual body has a nonannual form".into(),
         ));
     };
-    let unindexed_attempt = data.attempts.iter().any(|attempt| {
-        attempt.dataset == Dataset::AnnualReportAmendment
-            && attempt.subject.as_deref() == Some(issuer.id.as_str())
-            && !issuer.filings.iter().any(|filing| {
-                filing.amended_annual
-                    && filing.filing_date <= data.as_of
-                    && archive_source_matches(&attempt.source, cik, filing)
+    let unindexed_attempt = index
+        .amendment_attempt_sources
+        .get(issuer.id.as_str())
+        .is_some_and(|sources| {
+            sources.iter().any(|attempt_source| {
+                !issuer.filings.iter().any(|filing| {
+                    filing.amended_annual
+                        && filing.filing_date <= data.as_of
+                        && archive_source_matches(attempt_source, cik, filing)
+                })
             })
-    });
+        });
     if unindexed_attempt {
         return Err(Error::Integrity(format!(
             "annual amendment attempt for {} has no indexed amendment source",
@@ -956,21 +1080,18 @@ fn load_annual_amendments(
             .is_some_and(|(left, right)| left.filing_date == right.filing_date)
     });
     let mut amendments = Vec::new();
+    let amendment_payloads = index.payloads(&Dataset::AnnualReportAmendment, &issuer.id);
     for filing in applicable {
-        let matches: Vec<_> = data
-            .payloads
+        let matches: Vec<_> = amendment_payloads
             .iter()
+            .copied()
             .filter(|payload| {
-                payload.dataset == Dataset::AnnualReportAmendment
-                    && payload.subject.as_deref() == Some(issuer.id.as_str())
-                    && successful_attribution(
-                        data,
-                        Dataset::AnnualReportAmendment,
-                        &issuer.id,
-                        &payload.hash,
-                        &payload.source,
-                    )
-                    && archive_source_matches(&payload.source, cik, filing)
+                index.successful_attribution(
+                    &Dataset::AnnualReportAmendment,
+                    &issuer.id,
+                    &payload.hash,
+                    &payload.source,
+                ) && archive_source_matches(&payload.source, cik, filing)
             })
             .collect();
         if matches.len() != 1 {
@@ -1150,6 +1271,7 @@ fn check_references(
     data: &Snapshot,
     path: &Path,
     tolerance: Decimal,
+    index: &SnapshotIndex<'_>,
 ) -> Result<(Vec<ReferenceEntryResult>, Option<String>)> {
     let bytes = read_reference_file(path)?;
     let reference_set_hash = sha256(&bytes);
@@ -1180,11 +1302,7 @@ fn check_references(
             continue;
         };
         let _ = security;
-        let Some(issuer) = data
-            .issuers
-            .iter()
-            .find(|issuer| issuer.id == entry.issuer_id)
-        else {
+        let Some(issuer) = index.issuers_by_id.get(entry.issuer_id.as_str()).copied() else {
             result.passed = false;
             result
                 .findings
@@ -1220,18 +1338,19 @@ fn check_references(
             results.push(result);
             continue;
         }
-        let source = data.payloads.iter().find(|payload| {
-            payload.dataset == Dataset::SecCompanyFacts
-                && payload.subject.as_deref() == Some(entry.issuer_id.as_str())
-                && payload.hash == entry.source_payload_hash
-                && successful_attribution(
-                    data,
-                    Dataset::SecCompanyFacts,
-                    &entry.issuer_id,
-                    &payload.hash,
-                    &payload.source,
-                )
-        });
+        let source = index
+            .payloads(&Dataset::SecCompanyFacts, &entry.issuer_id)
+            .iter()
+            .copied()
+            .find(|payload| {
+                payload.hash == entry.source_payload_hash
+                    && index.successful_attribution(
+                        &Dataset::SecCompanyFacts,
+                        &entry.issuer_id,
+                        &payload.hash,
+                        &payload.source,
+                    )
+            });
         let Some(source) = source else {
             result.passed = false;
             result.findings.push(reference_failure(

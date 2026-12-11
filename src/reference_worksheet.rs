@@ -173,6 +173,10 @@ pub fn parse_worksheet<R: Read>(input: R) -> Result<(ReferenceSet, String)> {
         validate_date(period_end).map_err(|_| row_error(ticker, "invalid filing period"))?;
         validate_date(comparison_period_end)
             .map_err(|_| row_error(ticker, "invalid comparison period"))?;
+        validate_date(value(row, &columns, "reviewed_on")?)
+            .map_err(|_| row_error(ticker, "invalid reviewed_on date"))?;
+        validate_date(value(row, &columns, "comparison_binding_verified_on")?)
+            .map_err(|_| row_error(ticker, "invalid comparison_binding_verified_on date"))?;
         comparison_ids.insert(comparison_snapshot_id.to_string());
 
         let mut checks = Vec::with_capacity(FIELDS.len());

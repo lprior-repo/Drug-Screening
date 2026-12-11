@@ -60,7 +60,7 @@ pub(super) fn parse_market_data(
         PriceEvidence::Unavailable(UnavailableReason::MissingProviderMetadata)
     } else if meta
         .and_then(|meta| maybe_text(meta.get("type")))
-        .is_some_and(|instrument| !instrument.eq_ignore_ascii_case("common stock"))
+        .is_some_and(|instrument| !supported_instrument_type(&instrument))
     {
         PriceEvidence::Unavailable(UnavailableReason::UnsupportedInstrument)
     } else if meta
@@ -345,6 +345,14 @@ fn parse_split_rows(
         SplitEvidenceStatus::EventsObserved
     };
     Ok((events.into_values().collect(), status, coverage))
+}
+
+fn supported_instrument_type(instrument: &str) -> bool {
+    instrument.eq_ignore_ascii_case("common stock")
+        || instrument.eq_ignore_ascii_case("reit")
+        || instrument.eq_ignore_ascii_case("real estate investment trust")
+        || instrument.eq_ignore_ascii_case("depositary receipt")
+        || instrument.eq_ignore_ascii_case("american depositary receipt")
 }
 
 fn coverage(split_start: Option<&str>, as_of: &str) -> SplitCoverageClaim {

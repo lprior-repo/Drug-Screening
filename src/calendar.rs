@@ -16,7 +16,7 @@ fn sessions() -> &'static [&'static str] {
 /// trading day when `date` is today).
 pub fn last_session_before(date: &str) -> Result<String> {
     validate_date(date)?;
-    if date <= "1990-01-02" || date > "2035-12-31" {
+    if date <= "1990-01-02" || date > "2036-01-01" {
         return Err(Error::Invalid(
             "date outside exchange calendar range".into(),
         ));
@@ -39,8 +39,7 @@ pub fn price_age(price_date: &str, as_of: &str) -> Result<u32> {
             "price or run date outside exchange calendar range".into(),
         ));
     }
-    static INDEX: OnceLock<Vec<&'static str>> = OnceLock::new();
-    let days = INDEX.get_or_init(|| SESSIONS.lines().collect());
+    let days = sessions();
     let price = days
         .binary_search(&price_date)
         .map_err(|_| Error::Invalid("closing price date is not an exchange session".into()))?;

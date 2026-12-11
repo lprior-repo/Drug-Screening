@@ -241,6 +241,7 @@ impl Archive {
             ));
         }
         let path = self.object_path(&reference.hash)?;
+        require_file(&path)?;
         let file = File::open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file()

@@ -21,27 +21,42 @@ pub(super) fn entities(
     collector: &mut Collector,
     entities: &mut Entities,
 ) -> Result<()> {
-    for work in entities.issuers.values_mut() {
-        annuals(
-            &mut work.issuer,
-            &work.representative,
-            &options.as_of,
-            policy,
-            provider,
-            collector,
-        )?;
-        let _ = sec_sources(
-            &mut work.issuer,
-            options,
-            policy.quality.restatement_years,
-            provider,
-            collector,
-        )?;
-    }
-    for work in &mut entities.securities {
-        security(work, options, provider, collector)?;
-    }
-    Ok(())
+    const WORKERS: usize = 8;
+    parallel::collect(
+        provider,
+        collector,
+        WORKERS,
+        policy.data.max_attempts,
+        entities.issuers.values_mut(),
+        |work, provider, collector| {
+            annuals(
+                &mut work.issuer,
+                &work.representative,
+                &options.as_of,
+                policy,
+                provider,
+                collector,
+            )?;
+            let _ = sec_sources(
+                &mut work.issuer,
+                options,
+                policy.quality.restatement_years,
+                provider,
+                collector,
+            )?;
+            Ok(())
+        },
+    )
+    .map(|_| ())?;
+    parallel::collect(
+        provider,
+        collector,
+        WORKERS,
+        policy.data.max_attempts,
+        entities.securities.iter_mut(),
+        |work, provider, collector| security(work, options, provider, collector),
+    )
+    .map(|_| ())
 }
 
 /// Free route: capture SEC filing indexes first, then map the exact Company
@@ -102,16 +117,36 @@ fn free_issuer(
         match result {
             Ok(mapped) => {
                 issuer.sec_annuals = mapped.sec_annuals;
+                let mut critical_gaps: BTreeMap<String, (usize, String)> = BTreeMap::new();
                 for mapping_gap in mapped.gaps {
-                    let detail = format!(
-                        "{} field {}: {}",
-                        mapping_gap.period_end, mapping_gap.field, mapping_gap.reason,
-                    );
+                    if !is_critical_mapping_gap(&mapping_gap.code) {
+                        continue;
+                    }
+                    let entry = critical_gaps.entry(mapping_gap.code).or_insert_with(|| {
+                        (
+                            0_usize,
+                            format!(
+                                "{} field {}: {}",
+                                mapping_gap.period_end, mapping_gap.field, mapping_gap.reason,
+                            ),
+                        )
+                    });
+                    entry.0 = entry.0.saturating_add(1);
+                }
+                for (code, (count, first_detail)) in critical_gaps {
+                    let detail = if count > 1 {
+                        format!(
+                            "{first_detail} (+{} additional occurrences)",
+                            count.saturating_sub(1)
+                        )
+                    } else {
+                        first_detail
+                    };
                     add_gap(
                         &mut collector.gaps,
                         Some(&issuer.id),
                         Dataset::SecCompanyFacts,
-                        &mapping_gap.code,
+                        &code,
                         detail,
                     )?;
                 }
@@ -176,6 +211,19 @@ fn free_issuer(
         }
     }
     Ok(())
+}
+
+fn is_critical_mapping_gap(code: &str) -> bool {
+    matches!(
+        code,
+        "sec_companyfacts_annual_filing_ambiguous"
+            | "sec_companyfacts_non_reliance_scope_unresolved"
+            | "sec_companyfacts_fiscal_year_ambiguous"
+            | "sec_companyfacts_fiscal_year_missing"
+            | "sec_companyfacts_amendment_scope_unavailable"
+            | "sec_companyfacts_fact_ambiguous"
+            | "sec_companyfacts_fact_invalid"
+    )
 }
 
 fn annuals(
@@ -800,6 +848,7 @@ pub(super) fn macro_series(
 ) -> Result<Vec<MacroSeries>> {
     macro_series_for(
         options,
+        policy.data.max_attempts,
         provider,
         collector,
         &[
@@ -810,7 +859,8 @@ pub(super) fn macro_series(
 }
 
 /// Free-route macro set: the normal series plus the 10-year Treasury and the
-/// 3-month T-bill used by the Filter 4 defensive-market and cash checks.
+/// 3-month T-bill (`DGS3MO` and `DTB3` fallback) used by the Filter 4
+/// defensive-market and cash checks.
 pub(super) fn free_macro_series(
     options: &RefreshOptions,
     policy: &Policy,
@@ -822,28 +872,32 @@ pub(super) fn free_macro_series(
         (Dataset::Cpi, policy.data.cpi_series.as_str(), 5_200_i64),
         (Dataset::TreasuryYield, "DGS10", 400_i64),
         (Dataset::TreasuryYield, "DGS3MO", 400_i64),
+        (Dataset::TreasuryYield, "DTB3", 400_i64),
     ];
-    parallel::collect(
+    macro_series_for(
+        options,
+        policy.data.max_attempts,
         provider,
         collector,
-        requested.len(),
-        policy.data.max_attempts,
-        requested.into_iter(),
-        |series, provider, collector| fetch_macro_series(options, provider, collector, series),
+        &requested,
     )
 }
 
 fn macro_series_for(
     options: &RefreshOptions,
+    max_attempts: u32,
     provider: &mut Provider,
     collector: &mut Collector,
     requested: &[(Dataset, &str, i64)],
 ) -> Result<Vec<MacroSeries>> {
-    requested
-        .iter()
-        .cloned()
-        .map(|series| fetch_macro_series(options, provider, collector, series))
-        .collect()
+    parallel::collect(
+        provider,
+        collector,
+        requested.len(),
+        max_attempts,
+        requested.iter().cloned(),
+        |series, provider, collector| fetch_macro_series(options, provider, collector, series),
+    )
 }
 
 fn fetch_macro_series(

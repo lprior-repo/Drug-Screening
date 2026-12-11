@@ -495,24 +495,51 @@ pub fn extract_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSec
 }
 
 fn extract_raw_business_body(html: &str, max_bytes: usize) -> Result<EvidenceSection> {
+    const MAX_FALLBACK_BUSINESS_WINDOW_BYTES: usize = 512 * 1024;
     let headings = business_headings(html)?;
     for start in headings
         .iter()
         .filter(|heading| is_item_one_business_title(&heading.title))
     {
-        let Some(end) = headings
+        let end_offset = headings
             .iter()
-            .find(|heading| heading.start > start.end && is_item_one_a_title(&heading.title))
-        else {
-            continue;
-        };
+            .find(|heading| heading.start >= start.end && is_item_one_a_title(&heading.title))
+            .or_else(|| {
+                headings.iter().find(|heading| {
+                    heading.start >= start.end && is_item_one_fallback_end_title(&heading.title)
+                })
+            })
+            .map(|heading| heading.start)
+            .unwrap_or_else(|| {
+                let mut limit = start
+                    .end
+                    .saturating_add(MAX_FALLBACK_BUSINESS_WINDOW_BYTES)
+                    .min(html.len());
+                while limit > start.end && !html.is_char_boundary(limit) {
+                    limit = limit.saturating_sub(1);
+                }
+                if limit < html.len()
+                    && let Some(last_gt) = html
+                        .as_bytes()
+                        .get(start.end..limit)
+                        .and_then(|slice| slice.iter().rposition(|byte| *byte == b'>'))
+                {
+                    start.end.saturating_add(last_gt).saturating_add(1)
+                } else {
+                    limit
+                }
+            });
         let body_html = html
-            .get(start.end..end.start)
+            .get(start.end..end_offset)
             .ok_or_else(|| Error::Invalid("business section source range changed".into()))?;
         if body_html.len() > 8 * 1024 * 1024 {
             continue;
         }
-        let body = normalize_business_text(&business_visible_text(body_html)?);
+        let body = match business_visible_text(body_html) {
+            Ok(visible) => normalize_business_text(&visible),
+            Err(Error::NotFound(_)) => continue,
+            Err(error) => return Err(error),
+        };
         if body.trim().is_empty() {
             continue;
         }
@@ -691,14 +718,14 @@ fn business_headings(html: &str) -> Result<Vec<BusinessHeading>> {
                         && !contains_fragment_link(inner)
                         && let Some(title) = structural_business_title(inner)
                     {
+                        if headings.len() >= MAX_CANDIDATES {
+                            break;
+                        }
                         headings.push(BusinessHeading {
                             title,
                             start: open.start,
                             end: tag_end.saturating_add(1),
                         });
-                        if headings.len() > MAX_CANDIDATES {
-                            return Err(Error::Limit("too many filing headings".into()));
-                        }
                     }
                 }
             }
@@ -749,7 +776,10 @@ fn structural_business_title(inner: &str) -> Option<String> {
     if title.len() > 160 || title.split_whitespace().count() > 15 {
         return None;
     }
-    (is_item_one_business_title(&title) || is_item_one_a_title(&title)).then_some(title)
+    (is_item_one_business_title(&title)
+        || is_item_one_a_title(&title)
+        || is_item_one_fallback_end_title(&title))
+    .then_some(title)
 }
 
 fn contains_fragment_link(html: &str) -> bool {
@@ -979,6 +1009,91 @@ fn is_item_one_a_title(title: &str) -> bool {
         && words.iter().take(8).any(|word| *word == "factors")
 }
 
+fn is_item_one_fallback_end_title(title: &str) -> bool {
+    let normalized = normalize_heading(title);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    (words.first() == Some(&"item") || words.first() == Some(&"items"))
+        && words
+            .get(1)
+            .is_some_and(|word| matches!(*word, "1b" | "1c" | "2"))
+}
+
+fn tag_has_fragment_href(lower_tag: &str) -> bool {
+    let bytes = lower_tag.as_bytes();
+    let mut cursor = 1usize;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/')
+    {
+        cursor = cursor.saturating_add(1);
+    }
+    while cursor < bytes.len() {
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'/')
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if bytes.get(cursor).is_none_or(|byte| *byte == b'>') {
+            break;
+        }
+        let name_start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b':'))
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if cursor == name_start {
+            cursor = cursor.saturating_add(1);
+            continue;
+        }
+        let attr_name = lower_tag.get(name_start..cursor).unwrap_or("");
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            continue;
+        }
+        cursor = cursor.saturating_add(1);
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
+            cursor = cursor.saturating_add(1);
+        }
+        let quote = bytes
+            .get(cursor)
+            .copied()
+            .filter(|byte| matches!(*byte, b'"' | b'\''));
+        if quote.is_some() {
+            cursor = cursor.saturating_add(1);
+        }
+        let value_start = cursor;
+        while let Some(byte) = bytes.get(cursor).copied() {
+            if let Some(delim) = quote {
+                if byte == delim {
+                    break;
+                }
+            } else if byte.is_ascii_whitespace() || byte == b'>' || byte == b'/' {
+                break;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        let value = lower_tag.get(value_start..cursor).unwrap_or("");
+        if quote.is_some() {
+            cursor = cursor.saturating_add(1);
+        }
+        if attr_name == "href" {
+            return value.trim_start().starts_with('#');
+        }
+    }
+    false
+}
+
 fn extract_html_sections_legacy(
     html: &str,
     terms: &[&str],
@@ -1043,7 +1158,7 @@ fn extract_html_sections_legacy(
                 }
                 if html_tag_is(&lower, "a", true) {
                     anchor_depth = anchor_depth.saturating_sub(1);
-                } else if html_tag_is(&lower, "a", false) {
+                } else if html_tag_is(&lower, "a", false) && !html_tag_is_self_closing(&lower) {
                     anchor_depth = anchor_depth.saturating_add(1);
                 }
             }
@@ -1056,8 +1171,8 @@ fn extract_html_sections_legacy(
                     skip_link = false;
                 }
             } else if html_tag_is(&lower, "a", false)
-                && lower.contains("href")
-                && lower.contains('#')
+                && !html_tag_is_self_closing(&lower)
+                && tag_has_fragment_href(&lower)
             {
                 // SEC tables of contents link to a later in-document target;
                 // their link labels are not filing body evidence.
@@ -2088,6 +2203,13 @@ fn proxy_filter6_sentence_is_relevant(sentence: &str) -> bool {
 
 /// Extract visible paragraph-like blocks without treating navigation links,
 /// scripts, styles, or comments as prose. The source line is retained for audit.
+struct ProxyDivFrame {
+    start: usize,
+    text: String,
+    has_child_block: bool,
+    capture: bool,
+}
+
 fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
     if html.len() > 32 * 1024 * 1024 {
         return Vec::new();
@@ -2095,8 +2217,9 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
     let bytes = html.as_bytes();
     let mut cursor = 0usize;
     let mut active: Option<(String, usize, String)> = None;
+    let mut div_stack: Vec<ProxyDivFrame> = Vec::new();
     let mut suppressed = 0usize;
-    let mut hidden_tags: Vec<String> = Vec::new();
+    let mut hidden_tags: Vec<(String, usize)> = Vec::new();
     let mut anchor_skip = 0usize;
     let mut out = Vec::new();
     let line_starts = std::iter::once(0usize)
@@ -2107,6 +2230,7 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                 .filter_map(|(index, byte)| (*byte == b'\n').then_some(index.saturating_add(1))),
         )
         .collect::<Vec<_>>();
+    let line_at = |offset: usize| line_starts.partition_point(|line_start| *line_start <= offset);
     while cursor < bytes.len() {
         if bytes.get(cursor..cursor.saturating_add(4)) == Some(b"<!--") {
             let Some(end) = html_comment_end(bytes, cursor) else {
@@ -2124,6 +2248,21 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
             };
             let lower = tag.to_ascii_lowercase();
             let closing = lower.starts_with("</");
+            let self_closing = html_tag_is_self_closing(&lower);
+            let tag_name = if closing {
+                lower
+                    .trim_start_matches("</")
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
+                    .next()
+                    .unwrap_or("")
+            } else {
+                lower
+                    .trim_start_matches('<')
+                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
+                    .next()
+                    .unwrap_or("")
+            };
+            let is_void = is_html_void_name(tag_name.as_bytes());
             let is_hidden = !closing
                 && (html_tag_is(&lower, "script", false)
                     || html_tag_is(&lower, "style", false)
@@ -2131,26 +2270,27 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                     || div_style_is_hidden(&lower)
                     || lower.contains(" hidden")
                     || lower.contains("aria-hidden=\"true\""));
-            if is_hidden {
-                let name = lower
-                    .trim_start_matches('<')
-                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                hidden_tags.push(name);
-            }
-            if closing {
-                let name = lower
-                    .trim_start_matches("</")
-                    .split(|ch: char| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
-                    .next()
-                    .unwrap_or("");
-                if hidden_tags.last().is_some_and(|hidden| hidden == name) {
+            if !closing && !self_closing && !is_void && !tag_name.is_empty() {
+                if is_hidden {
+                    hidden_tags.push((tag_name.to_string(), 1));
+                } else if let Some((_, depth)) = hidden_tags
+                    .last_mut()
+                    .filter(|(hidden, _)| hidden == tag_name)
+                {
+                    *depth = depth.saturating_add(1);
+                }
+            } else if closing
+                && let Some((_, depth)) = hidden_tags
+                    .last_mut()
+                    .filter(|(hidden, _)| hidden == tag_name)
+            {
+                if *depth > 1 {
+                    *depth = depth.saturating_sub(1);
+                } else {
                     hidden_tags.pop();
                 }
             }
-            if html_tag_is(&lower, "a", false) && lower.contains("href") && lower.contains('#') {
+            if html_tag_is(&lower, "a", false) && !self_closing && tag_has_fragment_href(&lower) {
                 suppressed = suppressed.saturating_add(1);
                 anchor_skip = anchor_skip.saturating_add(1);
             }
@@ -2158,7 +2298,7 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                 anchor_skip = anchor_skip.saturating_sub(1);
                 suppressed = suppressed.saturating_sub(1);
             }
-            let block_tag = if html_tag_is_self_closing(&lower) {
+            let block_tag = if self_closing {
                 None
             } else {
                 ["p", "li", "td", "div"]
@@ -2166,24 +2306,40 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
                     .find(|name| html_tag_is(&lower, name, closing))
             };
             if let Some(name) = block_tag {
-                let nested_div =
-                    !closing && *name == "div" && div_has_nested_block(html, end.saturating_add(1));
-                if !closing
-                    && !nested_div
-                    && (active.is_none() || *name != "div")
-                    && hidden_tags.is_empty()
-                    && suppressed == 0
-                {
-                    active = Some(((*name).to_string(), cursor, String::new()));
-                } else if closing
-                    && active.as_ref().is_some_and(|(tag, _, _)| tag == *name)
+                if *name == "div" {
+                    if !closing {
+                        if let Some(parent) = div_stack.last_mut() {
+                            parent.has_child_block = true;
+                            parent.text.clear();
+                        }
+                        div_stack.push(ProxyDivFrame {
+                            start: cursor,
+                            text: String::new(),
+                            has_child_block: false,
+                            capture: active.is_none() && hidden_tags.is_empty() && suppressed == 0,
+                        });
+                    } else if let Some(frame) = div_stack.pop()
+                        && frame.capture
+                        && !frame.has_child_block
+                    {
+                        let clean = frame.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !clean.is_empty() {
+                            out.push((line_at(frame.start), line_at(cursor), clean));
+                        }
+                    }
+                } else if !closing {
+                    if let Some(parent) = div_stack.last_mut() {
+                        parent.has_child_block = true;
+                        parent.text.clear();
+                    }
+                    if hidden_tags.is_empty() && suppressed == 0 {
+                        active = Some(((*name).to_string(), cursor, String::new()));
+                    }
+                } else if active.as_ref().is_some_and(|(tag, _, _)| tag == *name)
                     && let Some((_, start, text)) = active.take()
                 {
                     let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     if !clean.is_empty() {
-                        let line_at = |offset: usize| {
-                            line_starts.partition_point(|line_start| *line_start <= offset)
-                        };
                         out.push((line_at(start), line_at(cursor), clean));
                     }
                 }
@@ -2198,66 +2354,36 @@ fn proxy_filter6_paragraphs(html: &str) -> Vec<(usize, usize, String)> {
             .position(|byte| *byte == b'<')
             .map(|n| cursor.saturating_add(n))
             .unwrap_or(bytes.len());
-        if hidden_tags.is_empty()
-            && suppressed == 0
-            && let Some((_, _, text)) = active.as_mut()
-        {
-            let raw = html.get(cursor..next).unwrap_or("");
-            let mut index = 0usize;
-            while index < raw.len() {
-                if raw.as_bytes().get(index) == Some(&b'&')
-                    && let Some((ch, size)) = raw.get(index..).and_then(html_entity)
-                {
-                    text.push(ch);
-                    index = index.saturating_add(size);
-                } else if let Some(ch) = raw.get(index..).and_then(|tail| tail.chars().next()) {
-                    text.push(ch);
-                    index = index.saturating_add(ch.len_utf8());
-                } else {
-                    break;
+        if hidden_tags.is_empty() && suppressed == 0 {
+            let target = if let Some((_, _, text)) = active.as_mut() {
+                Some(text)
+            } else {
+                div_stack
+                    .last_mut()
+                    .filter(|frame| frame.capture && !frame.has_child_block)
+                    .map(|frame| &mut frame.text)
+            };
+            if let Some(text) = target {
+                let raw = html.get(cursor..next).unwrap_or("");
+                let mut index = 0usize;
+                while index < raw.len() {
+                    if raw.as_bytes().get(index) == Some(&b'&')
+                        && let Some((ch, size)) = raw.get(index..).and_then(html_entity)
+                    {
+                        text.push(ch);
+                        index = index.saturating_add(size);
+                    } else if let Some(ch) = raw.get(index..).and_then(|tail| tail.chars().next()) {
+                        text.push(ch);
+                        index = index.saturating_add(ch.len_utf8());
+                    } else {
+                        break;
+                    }
                 }
             }
         }
         cursor = next;
     }
     out
-}
-
-fn div_has_nested_block(html: &str, mut cursor: usize) -> bool {
-    let bytes = html.as_bytes();
-    let mut depth = 1usize;
-    while cursor < bytes.len() {
-        let Some(relative) = bytes
-            .get(cursor..)
-            .unwrap_or_default()
-            .iter()
-            .position(|byte| *byte == b'<')
-        else {
-            return false;
-        };
-        cursor = cursor.saturating_add(relative);
-        let Some(end) = find_html_tag_end(bytes, cursor, 16_384) else {
-            return false;
-        };
-        let tag = html.get(cursor..=end).unwrap_or("").to_ascii_lowercase();
-        if html_tag_is(&tag, "p", false)
-            || html_tag_is(&tag, "li", false)
-            || html_tag_is(&tag, "td", false)
-        {
-            return true;
-        }
-        if html_tag_is(&tag, "div", false) {
-            depth = depth.saturating_add(1);
-        }
-        if html_tag_is(&tag, "div", true) {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return false;
-            }
-        }
-        cursor = end.saturating_add(1);
-    }
-    false
 }
 
 fn proxy_filter6_topic(title: &str) -> Option<&'static str> {
@@ -5032,11 +5158,20 @@ fn verify_answers_with_semantics(
         .filter(|source| source.kind == "annual_report_amendment")
         .map(|source| source.reference.as_str())
         .collect();
-    let latest_annual_amendment = annual_amendment_refs.last().copied();
-    let annual_amendment_unresolved = pack.extraction_gaps.iter().any(|gap| {
-        gap.starts_with("annual_report_amendment_without_requested_section:")
-            || gap.starts_with("annual_report_amendment_chronology_ambiguous:")
-    });
+    let annual_amendment_chronology_ambiguous = pack
+        .extraction_gaps
+        .iter()
+        .any(|gap| gap.starts_with("annual_report_amendment_chronology_ambiguous:"));
+    let latest_applicable_amendment = annual_amendment_refs
+        .iter()
+        .rev()
+        .find(|reference| {
+            !pack.extraction_gaps.iter().any(|gap| {
+                gap.strip_prefix("annual_report_amendment_without_requested_section:")
+                    .is_some_and(|missing| missing == **reference)
+            })
+        })
+        .copied();
     for a in &mut answers {
         if !expected.contains(&a.question_id) || !seen.insert(a.question_id.clone()) {
             return Err(Error::Invalid(format!(
@@ -5117,10 +5252,10 @@ fn verify_answers_with_semantics(
             ));
         }
         if question.source == "annual_report"
-            && latest_annual_amendment.is_some()
             && a.assessment != Assessment::Unknown
-            && (annual_amendment_unresolved
-                || section_reference(pack, &a.location) != latest_annual_amendment)
+            && (annual_amendment_chronology_ambiguous
+                || (latest_applicable_amendment.is_some()
+                    && section_reference(pack, &a.location) != latest_applicable_amendment))
         {
             a.assessment = Assessment::Unknown;
             a.quote.clear();
@@ -5241,7 +5376,7 @@ fn verify_answers_with_semantics(
             }
         }
         if f.verdict == Verdict::Pass
-            && latest_annual_amendment.is_some()
+            && latest_applicable_amendment.is_some()
             && pack.questions.iter().any(|question| {
                 question.filter == f.filter
                     && question.source == "annual_report"

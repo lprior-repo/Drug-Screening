@@ -9,8 +9,8 @@ use crate::{
 
 use super::review::{balance_date_current, net_claims};
 use super::{
-    CertaintyTier, EpvYearEvidence, RiskReview, Valuation, ValuationReview, VerifiedSecurity, Work,
-    Year, add, cpi_factor, date_days, div, mean, mul, roic, sub, use_continuing,
+    CertaintyTier, CpiTable, EpvYearEvidence, RiskReview, Valuation, ValuationReview,
+    VerifiedSecurity, Work, Year, add, date_days, div, mean, mul, roic, sub, use_continuing,
 };
 
 impl Year {
@@ -79,6 +79,7 @@ pub(super) fn standard_value(
     policy: &Policy,
     reviews: &VerifiedSecurity,
     approved: &ValuationReview,
+    cpi_table: &CpiTable,
 ) {
     let Some(latest) = item.years.last() else {
         return;
@@ -105,7 +106,7 @@ pub(super) fn standard_value(
     );
     v.reproduction_cost_per_share = per_share(approved.reproduction_cost);
     v.roic = roic(latest, policy.normalization.tax_rate);
-    let cycle = epv_cycle(&item.years, snapshot, policy, approved);
+    let cycle = epv_cycle(&item.years, policy, approved, cpi_table);
     let eligible_years = cycle.len();
     v.epv_years = eligible_years;
     let operations = if eligible_years >= policy.filter4.epv_min_years {
@@ -188,9 +189,9 @@ pub(super) fn standard_value(
 /// cash interest or maintenance amount cannot substitute for a reported zero.
 fn epv_cycle(
     years: &[Year],
-    snapshot: &Snapshot,
     policy: &Policy,
     review: &ValuationReview,
+    cpi_table: &CpiTable,
 ) -> Vec<EpvYearEvidence> {
     let Some(after_tax) = sub(Decimal::ONE, policy.normalization.tax_rate) else {
         return Vec::new();
@@ -221,7 +222,7 @@ fn epv_cycle(
                 review,
                 continuing,
                 after_tax,
-                cpi_factor(snapshot, &policy.data.cpi_series, &year.period_end)?,
+                cpi_table.factor(&year.period_end)?,
             )
         })
         .collect()

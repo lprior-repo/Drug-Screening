@@ -52,11 +52,7 @@ pub(super) fn exact_decimal(value: Option<&Value>) -> Option<Decimal> {
         Value::Number(value) => Cow::Owned(value.to_string()),
         _ => return None,
     };
-    let text = text.trim();
-    if text.is_empty() || text.len() > 64 {
-        return None;
-    }
-    Decimal::from_str_exact(text).ok()
+    exact_decimal_text(&text)
 }
 
 pub(super) fn exact_decimal_text(value: &str) -> Option<Decimal> {
@@ -64,7 +60,12 @@ pub(super) fn exact_decimal_text(value: &str) -> Option<Decimal> {
     if value.is_empty() || value.len() > 64 {
         return None;
     }
-    Decimal::from_str_exact(value).ok()
+    Decimal::from_str_exact(value).ok().or_else(|| {
+        value
+            .contains(['e', 'E'])
+            .then(|| Decimal::from_scientific(value).ok())
+            .flatten()
+    })
 }
 
 pub(super) fn maybe_text(value: Option<&Value>) -> Option<String> {

@@ -34,9 +34,9 @@ use std::{fs::File, path::Path};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, RawPayload,
-    SCHEMA_VERSION, Snapshot, SnapshotDraft, SnapshotMode, validate_date, validate_hash,
-    validate_timestamp,
+    AttemptState, Dataset, FailedRefresh, FetchAttempt, Gap, MAX_PAYLOAD_BYTES, MAX_PAYLOADS,
+    MAX_SECURITIES, RawPayload, SCHEMA_VERSION, Snapshot, SnapshotDraft, SnapshotMode,
+    validate_date, validate_hash, validate_timestamp,
 };
 use crate::policy::Policy;
 use crate::store::StagingStore;
@@ -64,7 +64,7 @@ pub fn market_capture_not_requested(
 
 pub use companyfacts::{
     CompanyFactsAnnualMappings, CompanyFactsMappingGap, map_companyfacts_annual,
-    map_companyfacts_annual_with_documents,
+    map_companyfacts_annual_with_documents, record_mapping_gaps,
 };
 pub use companyfacts::{
     XOM_PREDECESSOR_CIK, XOM_SUCCESSION_DATE, XOM_SUCCESSOR_CIK, XOM_SUCCESSOR_QUARTER_PATH,
@@ -249,22 +249,45 @@ fn capture_sec_documents(
         }),
         |request, provider, collector| collector.fetch(provider, &request).map(|_| ()),
     )?;
+    let mut seen_attempts: std::collections::BTreeSet<_> =
+        snapshot.attempts.iter().map(attempt_dedup_key).collect();
     for attempt in collector.attempts {
-        if !snapshot.attempts.contains(&attempt) {
+        if seen_attempts.insert(attempt_dedup_key(&attempt)) {
             snapshot.attempts.push(attempt);
         }
     }
+    let mut seen_gaps: std::collections::BTreeSet<_> = snapshot.gaps.iter().cloned().collect();
     for gap in collector.gaps {
-        if !snapshot.gaps.contains(&gap) {
+        if seen_gaps.insert(gap.clone()) {
             snapshot.gaps.push(gap);
         }
     }
+    let mut seen_payloads: std::collections::BTreeSet<_> =
+        snapshot.payloads.iter().cloned().collect();
     for reference in collector.references {
-        if !snapshot.payloads.contains(&reference) {
+        if seen_payloads.insert(reference.clone()) {
             snapshot.payloads.push(reference);
         }
     }
     Ok(())
+}
+
+fn attempt_dedup_key(
+    attempt: &FetchAttempt,
+) -> (String, Dataset, Option<String>, u8, Option<String>, String) {
+    let state = match attempt.state {
+        AttemptState::Success => 0_u8,
+        AttemptState::Failed => 1_u8,
+        AttemptState::NotConfigured => 2_u8,
+    };
+    (
+        attempt.source.clone(),
+        attempt.dataset.clone(),
+        attempt.subject.clone(),
+        state,
+        attempt.payload_hash.clone(),
+        attempt.detail.clone(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,15 +387,24 @@ pub fn refresh_with_share_basis(
             error,
         ));
     }
+    if draft.snapshot.payloads.len() >= MAX_PAYLOADS {
+        return Err(Error::Limit("snapshot payload attribution count".into()));
+    }
+    draft
+        .snapshot
+        .payloads
+        .try_reserve(1)
+        .map_err(|_| Error::Limit("share-basis payload reference allocation".into()))?;
+    draft
+        .payloads
+        .try_reserve(1)
+        .map_err(|_| Error::Limit("share-basis payload allocation".into()))?;
     draft.snapshot.attempts.push(user_input_attempt(
         &payload,
         AttemptState::Success,
         "owner share-basis metadata validated and captured",
     ));
-    draft
-        .payloads
-        .try_reserve(1)
-        .map_err(|_| Error::Limit("share-basis payload allocation".into()))?;
+    draft.snapshot.payloads.push(payload.reference.clone());
     draft.payloads.push(payload);
     Ok(draft)
 }
@@ -445,6 +477,67 @@ mod membership_count_tests {
         securities.extend(companies.iter().take(50).map(String::as_str));
         assert_eq!(securities.len(), 500);
         assert_eq!(distinct_validated_issuer_count(securities.into_iter()), 450);
+    }
+}
+
+#[cfg(test)]
+mod full_us_entity_tests {
+    use super::build_full_us_entities;
+    use crate::model::{SecFilerType, Universe};
+    use crate::sources::us_universe::{UsEquityListing, UsUniverseDiscovery};
+
+    fn listing(ticker: &str, cik: Option<&str>) -> UsEquityListing {
+        UsEquityListing {
+            ticker: ticker.into(),
+            canonical_ticker: ticker.into(),
+            name: ticker.into(),
+            exchange: "NASDAQ".into(),
+            cik: cik.map(Into::into),
+            sic_code: None,
+            filer_type: SecFilerType::Unknown,
+        }
+    }
+
+    fn discovery(listings: Vec<UsEquityListing>) -> UsUniverseDiscovery {
+        UsUniverseDiscovery {
+            as_of: "2026-12-04".into(),
+            universe: Universe {
+                source: "test".into(),
+                membership_complete: true,
+                cross_check: "test".into(),
+                etf_only: Vec::new(),
+                feed_only: Vec::new(),
+                sponsor_position_count: None,
+                non_equity_positions: Vec::new(),
+            },
+            listings,
+            groups: Vec::new(),
+            excluded: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cik_less_listings_are_reported_for_a_provisional_identity_gap() {
+        let mut universe = discovery(vec![
+            listing("NOCIK", None),
+            listing("WITHCIK", Some("0000320193")),
+            listing("BRK-B", None),
+        ]);
+        let (issuers, securities, provisional_ids) = build_full_us_entities(&mut universe, 10_000);
+        assert_eq!(
+            provisional_ids,
+            vec![
+                "provisional:NOCIK".to_owned(),
+                "provisional:BRK-B".to_owned()
+            ]
+        );
+        assert_eq!(issuers.len(), 3);
+        assert_eq!(securities.len(), 3);
+        assert!(
+            issuers
+                .iter()
+                .all(|issuer| issuer.cik.is_none() == issuer.id.starts_with("provisional:"))
+        );
     }
 }
 
@@ -530,6 +623,11 @@ fn refresh_internal(
         Some(path) => Provider::fixture(path)?,
         None => Provider::live(policy),
     };
+    if let Some(stage) = staging.as_deref()
+        && !provider.synthetic()
+    {
+        provider.use_filing_cache(filing_cache::FilingCache::open(stage.archive_root())?);
+    }
     let mut collector = Collector::new(policy.data.max_attempts, staging);
     let result = acquire(options, policy, policy_hash, &mut provider, &mut collector);
     match result {
@@ -822,11 +920,18 @@ pub fn acquire_full_us_live_staged(
     validate_hash(config.policy_hash)?;
     policy.validate()?;
     policy.validate_filter4()?;
-    let bulk_metadata = match config.sec_bulk_db {
-        Some(path) if path.exists() => sec_bulk::SecBulkStore::open(path)?.load_cik_metadata()?,
-        _ => std::collections::BTreeMap::new(),
+    let bulk_store = match config.sec_bulk_db {
+        Some(path) if path.exists() => Some(sec_bulk::SecBulkStore::open(path)?),
+        _ => None,
+    };
+    let bulk_metadata = match &bulk_store {
+        Some(store) => store.load_cik_metadata()?,
+        None => std::collections::BTreeMap::new(),
     };
     let mut provider = Provider::live_free(policy);
+    if let Some(stage) = staging.as_deref() {
+        provider.use_filing_cache(filing_cache::FilingCache::open(stage.archive_root())?);
+    }
     let mut collector = Collector::new(policy.data.max_attempts, staging);
     let mut discovery = us_universe::collect_full_us_with_metadata(
         config.as_of,
@@ -842,31 +947,30 @@ pub fn acquire_full_us_live_staged(
         etf_holdings: None,
         sec_text: SecTextMode::IndexOnly,
     };
-    let mut macro_series =
-        enrich::free_macro_series(&options, policy, &mut provider, &mut collector)?;
-    let shiller_series = collect_macro_valuation_series(
-        Some(config.shiller_endpoint),
-        None,
-        config.as_of,
-        &mut provider,
-        &mut collector,
-    )?;
-    macro_series.extend(shiller_series);
-    let macro_summary = macro_valuation::evaluate_macro_triggers(
-        &macro_series,
-        config.as_of,
-        &policy.filter4,
-        policy.data.oldest_price_trading_days,
-        90,
-    )?;
-    let (issuers, securities, _) = build_full_us_entities(&discovery, config.max_tickers);
+    let (issuers, securities, provisional_ids) =
+        build_full_us_entities(&mut discovery, config.max_tickers);
+    for issuer_id in &provisional_ids {
+        add_gap(
+            &mut collector.gaps,
+            Some(issuer_id),
+            Dataset::Profile,
+            "provisional_issuer_identity",
+            "no unambiguous SEC CIK match; issuer identity is provisional and never inferred from a company name",
+        )?;
+    }
+    let mut first_ticker_by_issuer: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for security in &securities {
+        first_ticker_by_issuer
+            .entry(security.issuer_id.clone())
+            .or_insert_with(|| security.ticker.clone());
+    }
     let mut issuer_work = issuers
         .into_iter()
         .map(|issuer| {
-            let representative = securities
-                .iter()
-                .find(|security| security.issuer_id == issuer.id)
-                .map(|security| security.ticker.clone())
+            let representative = first_ticker_by_issuer
+                .get(&issuer.id)
+                .cloned()
                 .unwrap_or_default();
             (
                 issuer.id.clone(),
@@ -874,13 +978,109 @@ pub fn acquire_full_us_live_staged(
             )
         })
         .collect::<std::collections::BTreeMap<_, _>>();
-    enrich::free_entities(
-        &options,
-        policy,
-        &mut provider,
-        &mut collector,
-        &mut issuer_work,
+    let mut unhydrated_work = match &bulk_store {
+        Some(store) => {
+            hydrate_from_sec_bulk(store, &options, policy, &mut collector, &mut issuer_work)?
+        }
+        None => std::mem::take(&mut issuer_work),
+    };
+    let mut security_work: Vec<entities::SecurityWork> = securities
+        .into_iter()
+        .map(entities::SecurityWork::new)
+        .collect();
+    let macro_series = if let (Some(mut prices_provider), Some(mut macro_provider)) =
+        (provider.worker(), provider.worker())
+    {
+        let (prices, macro_data, sec) = std::thread::scope(|scope| {
+            let securities_slice = security_work.as_mut_slice();
+            let options_ref = &options;
+            let prices = std::thread::Builder::new()
+                .name("alpaca".into())
+                .spawn_scoped(scope, move || {
+                    let mut evidence = Collector::new(policy.data.max_attempts, None);
+                    let result = free::acquire_market_data(
+                        options_ref,
+                        policy,
+                        &mut prices_provider,
+                        &mut evidence,
+                        securities_slice,
+                    );
+                    (evidence, result)
+                });
+            let shiller_endpoint = config.shiller_endpoint;
+            let as_of = config.as_of;
+            let macro_data = std::thread::Builder::new()
+                .name("macro".into())
+                .spawn_scoped(scope, move || {
+                    let mut evidence = Collector::new(policy.data.max_attempts, None);
+                    let result = enrich::free_macro_series(
+                        options_ref,
+                        policy,
+                        &mut macro_provider,
+                        &mut evidence,
+                    )
+                    .and_then(|mut series| {
+                        let shiller = collect_macro_valuation_series(
+                            Some(shiller_endpoint),
+                            None,
+                            as_of,
+                            &mut macro_provider,
+                            &mut evidence,
+                        )?;
+                        series.extend(shiller);
+                        Ok(series)
+                    });
+                    (evidence, result)
+                });
+            let sec = enrich::free_entities(
+                &options,
+                policy,
+                &mut provider,
+                &mut collector,
+                &mut unhydrated_work,
+            );
+            (parallel::join(prices), parallel::join(macro_data), sec)
+        });
+        let (price_evidence, price_result) = prices?;
+        let (macro_evidence, macro_result) = macro_data?;
+        collector.merge(price_evidence)?;
+        collector.merge(macro_evidence)?;
+        sec.and(price_result).and(macro_result)?
+    } else {
+        let mut series =
+            enrich::free_macro_series(&options, policy, &mut provider, &mut collector)?;
+        let shiller = collect_macro_valuation_series(
+            Some(config.shiller_endpoint),
+            None,
+            config.as_of,
+            &mut provider,
+            &mut collector,
+        )?;
+        series.extend(shiller);
+        enrich::free_entities(
+            &options,
+            policy,
+            &mut provider,
+            &mut collector,
+            &mut unhydrated_work,
+        )?;
+        free::acquire_market_data(
+            &options,
+            policy,
+            &mut provider,
+            &mut collector,
+            &mut security_work,
+        )?;
+        series
+    };
+    let macro_summary = macro_valuation::evaluate_macro_triggers(
+        &macro_series,
+        config.as_of,
+        &policy.filter4,
+        policy.data.oldest_price_trading_days,
+        90,
     )?;
+    issuer_work.extend(unhydrated_work);
     let mut excluded_issuer_ids = std::collections::BTreeSet::new();
     let mut post_enrichment_excluded = 0_usize;
     for (issuer_id, work) in &issuer_work {
@@ -889,30 +1089,19 @@ pub fn acquire_full_us_live_staged(
         {
             excluded_issuer_ids.insert(issuer_id.clone());
             post_enrichment_excluded = post_enrichment_excluded.saturating_add(1);
-            discovery
-                .excluded
-                .push(crate::model::ExcludedSponsorPosition {
-                    row_id: format!("sec_post:{issuer_id}"),
-                    ticker: Some(work.representative.clone()),
-                    name: work.issuer.name.clone(),
-                    reason: reason.into(),
-                });
+            let exclusion = crate::model::ExcludedSponsorPosition {
+                row_id: format!("sec_post:{issuer_id}"),
+                ticker: Some(work.representative.clone()),
+                name: work.issuer.name.clone(),
+                reason: reason.into(),
+            };
+            discovery.excluded.push(exclusion.clone());
+            discovery.universe.non_equity_positions.push(exclusion);
         }
     }
     issuer_work.retain(|id, _| !excluded_issuer_ids.contains(id));
-    let mut security_work: Vec<entities::SecurityWork> = securities
-        .into_iter()
-        .filter(|security| !excluded_issuer_ids.contains(&security.issuer_id))
-        .map(entities::SecurityWork::new)
-        .collect();
+    security_work.retain(|work| !excluded_issuer_ids.contains(&work.security.issuer_id));
     let requested_tickers = security_work.len();
-    free::acquire_market_data(
-        &options,
-        policy,
-        &mut provider,
-        &mut collector,
-        &mut security_work,
-    )?;
     let mut issuers: Vec<crate::model::Issuer> =
         issuer_work.into_values().map(|work| work.issuer).collect();
     let securities: Vec<crate::model::Security> = security_work
@@ -954,33 +1143,56 @@ pub fn acquire_full_us_live_staged(
 }
 
 fn build_full_us_entities(
-    discovery: &us_universe::UsUniverseDiscovery,
+    discovery: &mut us_universe::UsUniverseDiscovery,
     max_tickers: usize,
 ) -> (
     Vec<crate::model::Issuer>,
     Vec<crate::model::Security>,
     Vec<String>,
 ) {
-    let cap = max_tickers.min(10_000);
+    let cap = max_tickers.min(MAX_SECURITIES);
     let mut issuers = Vec::new();
     let mut securities = Vec::new();
-    let mut tickers = Vec::new();
+    let mut provisional_ids = Vec::new();
     let mut seen_issuers = std::collections::BTreeSet::new();
-    for entry in discovery
-        .listings
-        .iter()
-        .filter(|entry| alpaca_symbol_is_valid(&entry.ticker))
-    {
+    for entry in &discovery.listings {
+        if !alpaca_symbol_is_valid(&entry.ticker) {
+            discovery
+                .universe
+                .non_equity_positions
+                .push(crate::model::ExcludedSponsorPosition {
+                    row_id: format!("alpaca_symbol:{}", entry.ticker),
+                    ticker: Some(entry.ticker.clone()),
+                    name: entry.name.clone(),
+                    reason: "ticker contains characters unsupported by Alpaca batch market queries"
+                        .into(),
+                });
+            continue;
+        }
         let issuer_id = match &entry.cik {
             Some(cik) => format!("cik:{cik}"),
             None => format!("provisional:{}", entry.ticker),
         };
         // `max_tickers` bounds distinct issuers so multi-class share classes of
         // an admitted issuer are never split across the cutoff.
-        if !seen_issuers.contains(&issuer_id) && seen_issuers.len() >= cap {
+        if (!seen_issuers.contains(&issuer_id) && seen_issuers.len() >= cap)
+            || securities.len() >= MAX_SECURITIES
+        {
+            discovery
+                .universe
+                .non_equity_positions
+                .push(crate::model::ExcludedSponsorPosition {
+                    row_id: format!("universe_cap:{}", entry.ticker),
+                    ticker: Some(entry.ticker.clone()),
+                    name: entry.name.clone(),
+                    reason: format!("exceeds full-US entity cap ({cap})"),
+                });
             continue;
         }
         if seen_issuers.insert(issuer_id.clone()) {
+            if entry.cik.is_none() {
+                provisional_ids.push(issuer_id.clone());
+            }
             issuers.push(crate::model::Issuer {
                 id: issuer_id.clone(),
                 cik: entry.cik.clone(),
@@ -994,7 +1206,6 @@ fn build_full_us_entities(
                 filing_history_complete: None,
             });
         }
-        tickers.push(entry.ticker.clone());
         securities.push(crate::model::Security {
             ticker: entry.ticker.clone(),
             issuer_id,
@@ -1010,7 +1221,160 @@ fn build_full_us_entities(
             price_history: None,
         });
     }
-    (issuers, securities, tickers)
+    (issuers, securities, provisional_ids)
+}
+
+fn hydrate_from_sec_bulk(
+    bulk_store: &sec_bulk::SecBulkStore,
+    options: &RefreshOptions,
+    policy: &Policy,
+    collector: &mut Collector<'_>,
+    issuer_work: &mut std::collections::BTreeMap<String, entities::IssuerWork>,
+) -> Result<std::collections::BTreeMap<String, entities::IssuerWork>> {
+    let history_years = u32::try_from(policy.data.target_annual_years)
+        .map_err(|_| Error::Limit("annual filing history range".into()))?
+        .saturating_add(2)
+        .max(policy.quality.restatement_years);
+    let history_days = i64::from(history_years)
+        .checked_mul(366)
+        .ok_or_else(|| Error::Limit("SEC filing-history range".into()))?;
+    let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
+        .map_err(|_| Error::Invalid("ISO date format".into()))?;
+    let as_of_date = time::Date::parse(&options.as_of, &format)
+        .map_err(|_| Error::Invalid(format!("invalid as_of date {}", options.as_of)))?;
+    let history_start = as_of_date
+        .checked_sub(time::Duration::days(history_days))
+        .ok_or_else(|| Error::Limit("SEC filing-history start underflow".into()))?
+        .format(&format)
+        .map_err(|_| Error::Invalid("ISO date formatting".into()))?;
+
+    let mut unhydrated = std::collections::BTreeMap::new();
+    let all_keys: Vec<String> = issuer_work.keys().cloned().collect();
+    for key in all_keys {
+        let Some(mut work) = issuer_work.remove(&key) else {
+            continue;
+        };
+        let Some(cik) = work.issuer.cik.clone() else {
+            unhydrated.insert(key, work);
+            continue;
+        };
+        let Some(bulk_issuer) = bulk_store.issuer(&cik)? else {
+            unhydrated.insert(key, work);
+            continue;
+        };
+        if let Some(industry) = format_bulk_sic_industry(&bulk_issuer) {
+            work.issuer.industry = Some(industry);
+        }
+        let mut filings = filter_bulk_filings(
+            bulk_store.filings_for_cik(&cik)?,
+            &history_start,
+            &options.as_of,
+        );
+        if filings.len() > crate::store::MAX_FILINGS {
+            filings.sort_by(|a, b| {
+                b.filing_date
+                    .cmp(&a.filing_date)
+                    .then_with(|| b.accession.cmp(&a.accession))
+            });
+            filings.truncate(crate::store::MAX_FILINGS);
+            filings.sort();
+        }
+        work.issuer.filings = filings;
+        work.issuer.filing_history_complete = Some(true);
+
+        let Some(payload) = bulk_store.reconstruct_companyfacts_payload(
+            &cik,
+            &work.issuer.id,
+            &options.captured_at,
+        )?
+        else {
+            unhydrated.insert(key, work);
+            continue;
+        };
+        match companyfacts::map_companyfacts_annual_with_documents(
+            &payload,
+            &cik,
+            &work.issuer.filings,
+            &[],
+            &options.as_of,
+        ) {
+            Ok(mapped) => {
+                collector.record_preloaded(
+                    payload,
+                    "SEC Company Facts hydrated from local bulk SQLite store",
+                )?;
+                work.issuer.sec_annuals = mapped.sec_annuals;
+                companyfacts::record_mapping_gaps(
+                    &mut collector.gaps,
+                    &work.issuer.id,
+                    &mapped.gaps,
+                )?;
+                add_gap(
+                    &mut collector.gaps,
+                    Some(&work.issuer.id),
+                    Dataset::SecCompanyFacts,
+                    "sec_financials_not_independently_reconciled",
+                    "SEC-derived annual facts are the sole financial source in free/bulk mode; comparison against the same SEC payload is not an independent check",
+                )?;
+                issuer_work.insert(key, work);
+            }
+            Err(_) => {
+                unhydrated.insert(key, work);
+            }
+        }
+    }
+    Ok(unhydrated)
+}
+
+fn format_bulk_sic_industry(record: &sec_bulk::BulkIssuerRecord) -> Option<String> {
+    let sic = record.sic.as_deref()?.trim();
+    if sic.len() != 4 || !sic.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match record
+        .sic_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(desc) => Some(format!("SIC {sic} {desc}")),
+        None => Some(format!("SIC {sic}")),
+    }
+}
+
+fn filter_bulk_filings(
+    filings: Vec<crate::model::FilingEvidence>,
+    history_start: &str,
+    as_of: &str,
+) -> Vec<crate::model::FilingEvidence> {
+    let mut kept: Vec<crate::model::FilingEvidence> = filings
+        .into_iter()
+        .filter(|filing| {
+            filing.filing_date.as_str() >= history_start
+                && filing.filing_date.as_str() <= as_of
+                && !filing.primary_document.trim().is_empty()
+                && filing.form.len() <= 32
+                && !(matches!(
+                    filing.form.as_str(),
+                    "10-K"
+                        | "10-K/A"
+                        | "10-KT"
+                        | "10-KT/A"
+                        | "20-F"
+                        | "20-F/A"
+                        | "40-F"
+                        | "40-F/A"
+                        | "10-Q"
+                        | "10-Q/A"
+                ) && filing
+                    .report_date
+                    .as_deref()
+                    .is_some_and(|rd| rd > filing.filing_date.as_str()))
+        })
+        .collect();
+    kept.sort();
+    kept.dedup_by(|left, right| left.accession == right.accession);
+    kept
 }
 
 /// Alpaca accepts only `[A-Z0-9.-]` symbols of at most 20 bytes; anything else

@@ -266,8 +266,13 @@ pub(super) fn balance_date_current(period_end: &str, filing_date: &str, as_of: &
 }
 
 pub(super) fn parse_date(value: &str) -> Option<Date> {
-    let format = format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok()?;
-    Date::parse(value, &format).ok()
+    static FORMAT: std::sync::OnceLock<
+        Option<Vec<format_description::BorrowedFormatItem<'static>>>,
+    > = std::sync::OnceLock::new();
+    let format = FORMAT
+        .get_or_init(|| format_description::parse_borrowed::<2>("[year]-[month]-[day]").ok())
+        .as_deref()?;
+    Date::parse(value, format).ok()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
