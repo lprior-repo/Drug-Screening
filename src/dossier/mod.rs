@@ -4,4 +4,5 @@ pub mod build;
 pub mod capital;
 pub mod ixbrl;
 pub mod sections;
+pub mod select;
 pub mod types;

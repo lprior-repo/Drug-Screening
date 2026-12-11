@@ -11,6 +11,7 @@ use std::{
     process::ExitCode,
 };
 
+mod dossier_cmd;
 mod f4_publication;
 mod supplement;
 mod workflow;
@@ -377,6 +378,31 @@ enum Command {
         cape_source: Option<String>,
         #[arg(long)]
         context: Option<PathBuf>,
+    },
+    /// Fetch the latest 10-K/10-Q for Stage 1 survivors and write one evidence dossier per ticker.
+    F4Dossier {
+        /// `stage2-filing-plan.json` from `f4-stage1`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Stage 2 `f4.json`; supplies the as-of date and each survivor's sector group.
+        #[arg(long)]
+        f4: PathBuf,
+        /// Sector group to build dossiers for.
+        #[arg(long, default_value = "standard")]
+        sector_group: String,
+        /// Restrict to these tickers (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        ticker: Vec<String>,
+        /// Maximum survivors to process, in ticker order.
+        #[arg(long, default_value_t = 1_000)]
+        limit: usize,
+        /// Rebuild dossiers that already exist.
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "policy.toml")]
+        policy: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
     },
     /// Stream SEC bulk companyfacts.zip and/or submissions.zip into normalized SQLite.
     SecBulkIngest {
@@ -750,6 +776,25 @@ fn execute(cli: Cli) -> Result<()> {
                 context: context.as_ref(),
             })
         }
+        Command::F4Dossier {
+            plan,
+            f4,
+            sector_group,
+            ticker,
+            limit,
+            force,
+            policy,
+            output_dir,
+        } => dossier_cmd::run(&dossier_cmd::DossierRequest {
+            plan: &plan,
+            f4: &f4,
+            sector_group: &sector_group,
+            tickers: &ticker,
+            limit,
+            force,
+            policy_path: &policy,
+            output_dir: &output_dir,
+        }),
         Command::SecBulkIngest {
             as_of,
             submissions_zip,

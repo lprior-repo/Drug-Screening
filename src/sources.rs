@@ -4,6 +4,7 @@
 mod alpaca;
 mod collect;
 mod companyfacts;
+mod dossier_fetch;
 mod enrich;
 mod entities;
 mod eodhd;
@@ -70,6 +71,7 @@ pub use companyfacts::{
     XOM_PREDECESSOR_CIK, XOM_SUCCESSION_DATE, XOM_SUCCESSOR_CIK, XOM_SUCCESSOR_QUARTER_PATH,
     XomPredecessorEvidence, map_xom_successor_history,
 };
+pub use dossier_fetch::SecDocumentFetcher;
 pub(crate) use reconcile::reconcile_companyfacts_for_accession_period;
 pub use reconcile::{
     ReconciliationFinding, ReconciliationReport, ReconciliationStatus, reconcile_companyfacts,
