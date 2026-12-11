@@ -279,6 +279,33 @@ fn current_decision_keeps_all_simultaneous_blockers() -> TestResult {
 }
 
 #[test]
+fn replay_022_audit_selection_matches_current_while_blockers_differ() -> TestResult {
+    let current = fixture(false, true, Engine::Current, false, false)?;
+    let archived = fixture(false, true, Engine::Version022, false, false)?;
+    let prior = fixture(false, true, Engine::Previous, false, false)?;
+    let failed = current
+        .audit
+        .iter()
+        .find(|item| item.ticker == "FULL")
+        .ok_or("FULL audit item absent")?;
+    assert_eq!(failed.original_failures, vec![3]);
+    assert_eq!(archived.audit, current.audit);
+    assert_eq!(prior.audit, current.audit);
+    let archived_full = archived
+        .companies
+        .iter()
+        .find(|company| company.ticker == "FULL")
+        .ok_or("archived FULL absent")?;
+    assert!(
+        !archived_full
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("run-level framework answers incomplete"))
+    );
+    Ok(())
+}
+
+#[test]
 fn summary_names_selected_lens_and_simple_sector_value() -> TestResult {
     let mut run = fixture(true, false, Engine::Current, true, true)?;
     let full = run

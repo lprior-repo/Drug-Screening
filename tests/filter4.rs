@@ -574,6 +574,41 @@ fn weekly_report_lists_passes_questions_and_answers() -> Result<()> {
 }
 
 #[test]
+fn weekly_watchlist_orders_rows_by_absolute_distance_to_trigger() -> Result<()> {
+    use screener::weekly;
+    let snap = snapshot(&universe(quality(Decimal::from(9))));
+    let mut result = run_with_context(&snap, &complete_context())?;
+    for (ticker, status, price) in [
+        ("F00", F4Status::WatchTrend, 50_i64),
+        ("F01", F4Status::WatchTrend, 99),
+        ("F02", F4Status::WatchPrice, 110),
+        ("F03", F4Status::WatchPrice, 130),
+    ] {
+        let security = result
+            .securities
+            .iter_mut()
+            .find(|item| item.ticker == ticker)
+            .ok_or_else(|| screener::error::Error::Integrity(format!("{ticker} missing")))?;
+        security.status = status;
+        security.price = Some(Decimal::from(price));
+        security.valuation.trigger_price = Some(Decimal::from(100));
+    }
+    let report = weekly::render(&result, None, None)?;
+    let table = report
+        .split_once("## Watchlist")
+        .and_then(|(_, rest)| rest.split("\n\n").nth(1))
+        .ok_or_else(|| screener::error::Error::Integrity("watchlist table absent".into()))?;
+    let observed: Vec<&str> = table
+        .lines()
+        .filter_map(|line| line.strip_prefix("| "))
+        .filter_map(|row| row.split(" | ").next())
+        .filter(|cell| matches!(*cell, "F00" | "F01" | "F02" | "F03"))
+        .collect();
+    assert_eq!(observed, ["F01", "F02", "F03", "F00"]);
+    Ok(())
+}
+
+#[test]
 fn report_names_status_changes_since_last_week() -> Result<()> {
     let mut last_week = run_with_context(
         &snapshot(&universe(quality(Decimal::from(12)))),

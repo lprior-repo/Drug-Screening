@@ -200,7 +200,8 @@ pub fn build_run_previous(
 }
 
 /// Replays the 0.2.2 decision behavior with its price-currency guard, before
-/// the 0.2.3 blocker/audit output corrections.
+/// the 0.2.3 output-rule corrections to blockers, coverage, near misses, and
+/// median earnings yield. Audit selection is unaffected by those corrections.
 pub fn build_run_0_2_2(
     snapshot_id: &str,
     snapshot: &Snapshot,

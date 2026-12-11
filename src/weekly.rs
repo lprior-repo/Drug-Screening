@@ -515,7 +515,10 @@ pub fn render(
         })
         .collect();
     watch.sort_by(|(a, dist_a), (b, dist_b)| {
-        dist_a.cmp(dist_b).then_with(|| a.ticker.cmp(&b.ticker))
+        dist_a
+            .abs()
+            .cmp(&dist_b.abs())
+            .then_with(|| a.ticker.cmp(&b.ticker))
     });
     if !watch.is_empty() {
         w(

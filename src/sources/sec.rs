@@ -1110,3 +1110,45 @@ mod document_name_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod history_coverage_tests {
+    use super::{HistoryFile, history_coverage};
+    use crate::error::Result;
+
+    fn file(from: &str, to: &str) -> HistoryFile {
+        HistoryFile {
+            name: format!("{from}-{to}.json"),
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    #[test]
+    fn history_must_reach_the_day_before_recent_filings_without_gaps() -> Result<()> {
+        let short = [
+            file("2000-01-01", "2010-01-01"),
+            file("2010-01-02", "2020-06-01"),
+        ];
+        assert!(!history_coverage("2000-01-01", Some("2021-01-01"), &short)?);
+        let gapped = [
+            file("2000-01-01", "2010-01-01"),
+            file("2010-01-03", "2030-01-01"),
+        ];
+        assert!(!history_coverage(
+            "2000-01-01",
+            Some("2021-01-01"),
+            &gapped
+        )?);
+        let contiguous = [
+            file("2000-01-01", "2010-01-01"),
+            file("2010-01-02", "2030-01-01"),
+        ];
+        assert!(history_coverage(
+            "2000-01-01",
+            Some("2021-01-01"),
+            &contiguous
+        )?);
+        Ok(())
+    }
+}
