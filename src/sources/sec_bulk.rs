@@ -698,6 +698,7 @@ impl SecBulkStore {
     ) -> Result<BulkIngestStats> {
         validate_date(as_of)?;
         validate_timestamp(updated_at)?;
+        self.reject_watermark_regression(BulkFeed::Submissions, as_of)?;
         let mut reader =
             BufReader::with_capacity(ZIP_BUF_CAPACITY, HashingReader::new(File::open(zip_path)?));
         let mut stats = BulkIngestStats::default();
@@ -737,6 +738,7 @@ impl SecBulkStore {
     ) -> Result<BulkIngestStats> {
         validate_timestamp(updated_at)?;
         let last_date = date_from_timestamp(updated_at)?;
+        self.reject_watermark_regression(BulkFeed::CompanyFacts, &last_date)?;
         let mut reader =
             BufReader::with_capacity(ZIP_BUF_CAPACITY, HashingReader::new(File::open(zip_path)?));
         let mut stats = BulkIngestStats::default();
@@ -888,6 +890,19 @@ impl SecBulkStore {
         })
         .optional()
         .map_err(Error::from)
+    }
+
+    fn reject_watermark_regression(&self, feed: BulkFeed, last_date: &str) -> Result<()> {
+        match self.watermark(feed)? {
+            Some(existing) if last_date < existing.last_date.as_str() => {
+                Err(Error::Integrity(format!(
+                    "SEC bulk watermark regression for {}: {last_date} < {}",
+                    feed.as_str(),
+                    existing.last_date,
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn set_watermark(&mut self, update: &WatermarkUpdate<'_>) -> Result<()> {
@@ -1211,12 +1226,12 @@ fn ingest_companyfacts_member(
 }
 
 fn is_empty_json_object(bytes: &[u8]) -> bool {
-    let trimmed = bytes
-        .iter()
-        .copied()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect::<Vec<_>>();
-    trimmed.is_empty() || trimmed.as_slice() == b"{}"
+    let trimmed = bytes.trim_ascii();
+    trimmed.is_empty()
+        || trimmed
+            .strip_prefix(b"{")
+            .and_then(|rest| rest.strip_suffix(b"}"))
+            .is_some_and(|inner| inner.trim_ascii().is_empty())
 }
 
 enum SubmissionsEntry {
@@ -2723,6 +2738,56 @@ mod tests {
         );
         assert_eq!(BulkFeed::Submissions.as_str(), "submissions");
         assert_eq!(BulkFeed::CompanyFacts.as_str(), "companyfacts");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_submissions_archive_is_rejected_before_any_row_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = SecBulkStore::open(&dir.path().join("sec_bulk.sqlite3"))?;
+        let write_zip = |name: &str, entity: &str| -> Result<std::path::PathBuf> {
+            let json = serde_json::to_vec(&serde_json::json!({
+                "cik": "0000000001", "name": entity, "sic": "3571", "sicDescription": "ELECTRONIC COMPUTERS",
+                "filings": { "recent": {
+                    "form": ["10-K"], "accessionNumber": ["0000000001-26-000010"],
+                    "filingDate": ["2026-02-10"], "reportDate": ["2025-12-31"],
+                    "primaryDocument": ["k2025.htm"], "items": [""]
+                } }
+            }))?;
+            let path = dir.path().join(name);
+            fs::write(
+                &path,
+                build_synthetic_zip(&[ZipSpec::new(
+                    "CIK0000000001.json",
+                    &json,
+                    EntryMode::DeflateKnown,
+                )])?,
+            )?;
+            Ok(path)
+        };
+        let newer = write_zip("newer.zip", "Newer Name Corp.")?;
+        let older = write_zip("older.zip", "Older Name Corp.")?;
+        store.ingest_submissions_zip(
+            &newer,
+            "2026-12-09",
+            "2026-12-10T00:00:00Z",
+            SEC_BULK_SUBMISSIONS_URL,
+        )?;
+        let result = store.ingest_submissions_zip(
+            &older,
+            "2026-12-01",
+            "2026-12-10T01:00:00Z",
+            SEC_BULK_SUBMISSIONS_URL,
+        );
+        assert!(matches!(result, Err(Error::Integrity(_))));
+        assert_eq!(
+            store.issuer("1")?.map(|issuer| issuer.entity_name),
+            Some("Newer Name Corp.".into())
+        );
+        assert_eq!(
+            store.watermark(BulkFeed::Submissions)?.map(|w| w.last_date),
+            Some("2026-12-09".into())
+        );
         Ok(())
     }
 

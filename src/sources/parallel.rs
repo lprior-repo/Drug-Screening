@@ -117,6 +117,11 @@ pub(super) fn collect<T: Send, R: Send>(
                 }
                 next_index = next_index.saturating_add(1);
             }
+            failed_evidence.extend(
+                std::mem::take(&mut pending)
+                    .into_iter()
+                    .map(|(index, (evidence, _))| (index, evidence)),
+            );
             for (_, evidence) in failed_evidence {
                 if collector.merge(evidence).is_err() {
                     break;
@@ -240,6 +245,39 @@ mod tests {
         );
         assert!(failed.is_err());
         assert!(partial.gaps.iter().any(|g| g.detail == "job-2"));
+        Ok(())
+    }
+
+    #[test]
+    fn failure_keeps_evidence_from_successful_jobs_behind_a_slow_job() -> Result<()> {
+        let policy: Policy = toml::from_str(include_str!("../../policy.toml"))?;
+        let mut provider = Provider::live_free(&policy);
+        let mut collector = Collector::new(1, None);
+        let result = collect(
+            &mut provider,
+            &mut collector,
+            2,
+            1,
+            0_usize..3,
+            |job, _, evidence| {
+                if job == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+                evidence.gaps.push(Gap {
+                    subject: None,
+                    dataset: Dataset::Prices,
+                    code: "job".into(),
+                    detail: format!("job-{job}"),
+                });
+                if job == 2 {
+                    return Err(Error::Source("boom".into()));
+                }
+                Ok(job)
+            },
+        );
+        assert!(result.is_err());
+        let details: Vec<_> = collector.gaps.iter().map(|g| g.detail.as_str()).collect();
+        assert_eq!(details, vec!["job-0", "job-1", "job-2"]);
         Ok(())
     }
 }

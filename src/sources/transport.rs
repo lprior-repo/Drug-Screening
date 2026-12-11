@@ -893,11 +893,11 @@ impl LiveProvider {
                         });
                     let mut cooldown = if status == 429 || (status == 503 && retry_after.is_some())
                     {
-                        let cooldown =
+                        let (cooldown, persisted) =
                             self.register_cooldown(request.service, retry_after.as_deref())?;
                         if let Some(guard) = finish_guard.as_mut() {
                             let provider = guard.provider;
-                            persist_market_cooldown(guard.control_mut(), provider, cooldown)?;
+                            persist_market_cooldown(guard.control_mut(), provider, persisted)?;
                         }
                         Some(cooldown)
                     } else {
@@ -923,10 +923,11 @@ impl LiveProvider {
                         request.service == Service::Sec && sec_rate_limit_page(status, &read.bytes);
                     if (api_rate_limited || sec_rate_limited) && cooldown.is_none() {
                         let retry_after = retry_after.as_deref();
-                        let duration = self.register_cooldown(request.service, retry_after)?;
+                        let (duration, persisted) =
+                            self.register_cooldown(request.service, retry_after)?;
                         if let Some(guard) = finish_guard.as_mut() {
                             let provider = guard.provider;
-                            persist_market_cooldown(guard.control_mut(), provider, duration)?;
+                            persist_market_cooldown(guard.control_mut(), provider, persisted)?;
                         }
                         cooldown = Some(duration);
                     }
@@ -1006,13 +1007,15 @@ impl LiveProvider {
         &self,
         service: Service,
         retry_after: Option<&str>,
-    ) -> Result<Option<Duration>> {
-        let cooldown = cooldown_from_retry_after(retry_after, time::OffsetDateTime::now_utc());
+    ) -> Result<(Option<Duration>, Option<Duration>)> {
+        let now = time::OffsetDateTime::now_utc();
+        let cooldown = cooldown_from_retry_after(retry_after, now);
+        let persisted = persisted_hold(retry_after, now);
         let until = cooldown.and_then(|duration| Instant::now().checked_add(duration));
         if let Some(pacing) = self.pacing(service) {
             pacing.apply_cooldown(until)?;
         }
-        Ok(cooldown)
+        Ok((cooldown, persisted))
     }
 
     fn call(
@@ -1278,6 +1281,30 @@ fn classify_body(
     }
 }
 
+const MAX_PERSISTED_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn persisted_hold(retry_after: Option<&str>, now: time::OffsetDateTime) -> Option<Duration> {
+    let cooldown = cooldown_from_retry_after(retry_after, now);
+    if cooldown.is_some() {
+        return cooldown;
+    }
+    let value = retry_after?.trim();
+    let seconds = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse::<u64>().ok()?
+    } else {
+        let retry_at =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+                .ok()?;
+        u64::try_from(
+            retry_at
+                .unix_timestamp()
+                .checked_sub(now.unix_timestamp())?,
+        )
+        .ok()?
+    };
+    (seconds <= MAX_PERSISTED_HOLD.as_secs()).then(|| Duration::from_secs(seconds))
+}
+
 fn cooldown_from_retry_after(
     retry_after: Option<&str>,
     now: time::OffsetDateTime,
@@ -1318,7 +1345,7 @@ mod tests {
     use super::{
         Credentials, DEFAULT_429_COOLDOWN, Delivery, LiveProvider, ReadBody, ReadState, Request,
         Retry, Service, classify_body, cooldown_from_retry_after, demo_request_allowed,
-        persist_market_cooldown, provider_body_is_rate_limited,
+        persist_market_cooldown, persisted_hold, provider_body_is_rate_limited,
     };
     use crate::model::Dataset;
     use crate::sources::{DurableRequestControl, MarketProvider};
@@ -1380,6 +1407,29 @@ mod tests {
             }
             _ => return Err("429 response was not suppressed and stopped".into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_retry_after_persists_a_timed_hold_until_the_ceiling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now =
+            time::OffsetDateTime::parse(TIME, &time::format_description::well_known::Rfc3339)?;
+        assert_eq!(
+            persisted_hold(Some("1800"), now),
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(
+            persisted_hold(Some("86400"), now),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(persisted_hold(Some("86401"), now), None);
+        assert_eq!(persisted_hold(Some("99999999999999999999999"), now), None);
+        assert_eq!(
+            persisted_hold(Some("45"), now),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(persisted_hold(None, now), Some(DEFAULT_429_COOLDOWN));
         Ok(())
     }
 
@@ -1738,7 +1788,7 @@ mod tests {
         let provider = offline_live_provider();
         let mut worker = provider.clone();
         assert_eq!(
-            provider.register_cooldown(Service::Alpaca, Some("90"))?,
+            provider.register_cooldown(Service::Alpaca, Some("90"))?.0,
             Some(Duration::from_secs(90))
         );
         for (dataset, endpoint) in [
@@ -1766,7 +1816,7 @@ mod tests {
         let provider = offline_live_provider();
         let worker = provider.clone();
         assert_eq!(
-            provider.register_cooldown(Service::Fmp, Some("300"))?,
+            provider.register_cooldown(Service::Fmp, Some("300"))?.0,
             Some(Duration::from_secs(300))
         );
         let first_deadline = worker
@@ -1781,7 +1831,7 @@ mod tests {
         assert!(after_short >= first_deadline);
         // Oversized Retry-After produces indefinite hold (None), which must not be downgraded.
         assert_eq!(
-            provider.register_cooldown(Service::Fmp, Some("86400"))?,
+            provider.register_cooldown(Service::Fmp, Some("86400"))?.0,
             None
         );
         assert!(worker.fmp_pacing.has_indefinite_cooldown()?);

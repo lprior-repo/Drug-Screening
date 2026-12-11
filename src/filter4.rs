@@ -323,6 +323,8 @@ pub struct MarketContext {
     pub defensive: Option<bool>,
     pub defensive_reason: String,
     pub fcf_yield_hurdle: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpi_bridged_months: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -864,6 +866,7 @@ fn parse_year_month(date: &str) -> Option<(i32, u8)> {
 pub(super) struct CpiTable {
     latest_mean: Option<Decimal>,
     trailing_12m: BTreeMap<(i32, u8), Decimal>,
+    bridged_months: Vec<String>,
 }
 
 impl CpiTable {
@@ -871,6 +874,7 @@ impl CpiTable {
         let empty = Self {
             latest_mean: None,
             trailing_12m: BTreeMap::new(),
+            bridged_months: Vec::new(),
         };
         let Some(series) = snapshot
             .macro_series
@@ -908,13 +912,14 @@ impl CpiTable {
         if date_days(latest_date, &snapshot.as_of).is_none_or(|days| days > 90) {
             return empty;
         }
-        let entries: Vec<((i32, u8), i32, Decimal)> = monthly
+        let observed: Vec<((i32, u8), i32, Decimal)> = monthly
             .into_iter()
             .filter_map(|((y, m), (_, amount))| {
                 let ordinal = y.checked_mul(12)?.checked_add(i32::from(m))?;
                 Some(((y, m), ordinal, amount))
             })
             .collect();
+        let (entries, bridged_months) = bridge_single_missing_months(observed);
         let mut trailing_12m = BTreeMap::new();
         let twelve = Decimal::from(12);
         for window in entries.windows(12) {
@@ -938,7 +943,12 @@ impl CpiTable {
         Self {
             latest_mean,
             trailing_12m,
+            bridged_months,
         }
+    }
+
+    pub(super) fn bridged_months(&self) -> &[String] {
+        &self.bridged_months
     }
 
     pub(super) fn factor(&self, period_end: &str) -> Option<Decimal> {
@@ -947,6 +957,37 @@ impl CpiTable {
         let then = self.trailing_12m.get(&ym).copied()?;
         div(latest, then)
     }
+}
+
+type CpiMonth = ((i32, u8), i32, Decimal);
+
+/// BLS published no index for a month when collection was suspended, so the
+/// 12 consecutive months a trailing average needs do not exist. An isolated
+/// missing month is rebuilt as the mean of its two neighbours and reported;
+/// gaps of two or more months stay missing.
+fn bridge_single_missing_months(observed: Vec<CpiMonth>) -> (Vec<CpiMonth>, Vec<String>) {
+    let mut entries = Vec::with_capacity(observed.len());
+    let mut bridged = Vec::new();
+    let mut previous: Option<CpiMonth> = None;
+    for current in observed {
+        if let Some(before) = previous
+            && current.1.checked_sub(before.1) == Some(2)
+            && let Some(sum) = before.2.checked_add(current.2)
+            && let Some(mid) = div(sum, Decimal::from(2))
+            && let Some(ordinal) = before.1.checked_add(1)
+        {
+            let month = if before.0.1 == 12 {
+                (before.0.0.saturating_add(1), 1)
+            } else {
+                (before.0.0, before.0.1.saturating_add(1))
+            };
+            bridged.push(format!("{:04}-{:02}", month.0, month.1));
+            entries.push((month, ordinal, mid));
+        }
+        entries.push(current);
+        previous = Some(current);
+    }
+    (entries, bridged)
 }
 
 fn date_days(earlier: &str, later: &str) -> Option<i32> {
@@ -1064,7 +1105,8 @@ pub fn evaluate_weekly(
     }
     let cpi_table = CpiTable::build(snapshot, &policy.data.cpi_series);
     let mut work = measure_universe(snapshot, policy, reviews, &cpi_table)?;
-    let market = market_context(snapshot, policy, owner, context, &work);
+    let mut market = market_context(snapshot, policy, owner, context, &work);
+    market.cpi_bridged_months = cpi_table.bridged_months().to_vec();
     rank_universe(&mut work, policy);
     comparisons::peer_ev_ebit(&mut work);
     let mut review_items = Vec::new();
@@ -1282,6 +1324,7 @@ fn market_context(
         fcf_yield_hurdle: crate::sources::macro_valuation::compute_fcf_yield_hurdle(ig_yield, p)
             .ok()
             .flatten(),
+        cpi_bridged_months: Vec::new(),
     }
 }
 
@@ -1719,6 +1762,21 @@ fn use_continuing(years: &[Year]) -> bool {
     })
 }
 
+fn earnings_income(year: &Year) -> Option<Decimal> {
+    let discontinued = year.continuing_cash_scope_conflict
+        || year
+            .discontinued_net_income
+            .is_some_and(|amount| amount != Decimal::ZERO)
+        || year
+            .discontinued_operating_cash_flow
+            .is_some_and(|amount| amount != Decimal::ZERO);
+    if discontinued {
+        year.continuing_net_income
+    } else {
+        year.common_net_income.or(year.net_income)
+    }
+}
+
 fn scoped_fcf(year: &Year, continuing: bool) -> Option<Decimal> {
     if continuing {
         sub(
@@ -1931,19 +1989,10 @@ fn measure<'a>(
         .take_while(|&count| latest_consecutive(&work.years, count).is_some())
         .last()
         .unwrap_or(0);
-    let earnings_window = (earnings_len > 0)
-        .then(|| latest_consecutive(&work.years, earnings_len))
-        .flatten();
-    let continuing_earnings = earnings_window.is_some_and(use_continuing);
     let earnings: Vec<_> = (1..=earnings_len)
         .map_while(|count| {
             let year = latest_consecutive(&work.years, count)?.first()?;
-            let income = if continuing_earnings {
-                year.continuing_net_income
-            } else {
-                year.common_net_income.or(year.net_income)
-            };
-            mul(income?, cpi_table.factor(&year.period_end)?)
+            mul(earnings_income(year)?, cpi_table.factor(&year.period_end)?)
         })
         .collect();
     let real_earnings_avg = if earnings.len() >= p.earnings_min_years {
@@ -1954,11 +2003,7 @@ fn measure<'a>(
     let continuing_latest = use_continuing(std::slice::from_ref(&latest));
     work.real_net_income_avg = real_earnings_avg;
     work.real_net_income_years = earnings.len();
-    work.latest_net_income = if continuing_latest {
-        latest.continuing_net_income
-    } else {
-        latest.common_net_income.or(latest.net_income)
-    };
+    work.latest_net_income = earnings_income(&latest);
     if real_earnings_avg.is_none() {
         work.result.reasons.push(format!(
             "normalized earnings has {} of at least {} consecutive periods with income and fiscal-month CPI",
@@ -2648,6 +2693,40 @@ fn annual_rate(ratio: Decimal, years: u32) -> Option<Decimal> {
 mod tests {
     use super::*;
 
+    fn cpi_entry(year: i32, month: u8, amount: i64) -> CpiMonth {
+        (
+            (year, month),
+            year * 12 + i32::from(month),
+            Decimal::new(amount, 0),
+        )
+    }
+
+    #[test]
+    fn an_isolated_missing_cpi_month_is_bridged_and_reported() {
+        let (entries, bridged) = bridge_single_missing_months(vec![
+            cpi_entry(2025, 9, 324),
+            cpi_entry(2025, 11, 326),
+            cpi_entry(2025, 12, 327),
+        ]);
+        assert_eq!(bridged, vec!["2025-10".to_owned()]);
+        let months: Vec<_> = entries.iter().map(|entry| entry.0).collect();
+        assert_eq!(months, vec![(2025, 9), (2025, 10), (2025, 11), (2025, 12)]);
+        assert_eq!(
+            entries.get(1).map(|entry| entry.2),
+            Some(Decimal::new(325, 0))
+        );
+    }
+
+    #[test]
+    fn cpi_bridge_crosses_the_year_end_and_ignores_longer_gaps() {
+        let (entries, bridged) = bridge_single_missing_months(vec![
+            cpi_entry(2025, 12, 300),
+            cpi_entry(2026, 2, 302),
+            cpi_entry(2026, 5, 305),
+        ]);
+        assert_eq!(bridged, vec!["2026-01".to_owned()]);
+        assert_eq!(entries.len(), 4);
+    }
     #[test]
     fn annual_rate_matches_compound_growth() {
         // 1.1^5 = 1.61051 exactly.
@@ -2716,5 +2795,31 @@ mod tests {
         assert!(use_continuing(window));
         assert_eq!(scoped_fcf(&recast, true), None);
         assert_eq!(optimistic_fcf_ceiling(window, true), None);
+    }
+
+    #[test]
+    fn earnings_basis_is_chosen_per_year_not_from_unrelated_cash_flow_tags() {
+        let retagged_cash_flow = Year {
+            net_income: Some(Decimal::from(90)),
+            continuing_operating_cash_flow: Some(Decimal::from(40)),
+            ..Year::default()
+        };
+        assert!(use_continuing(std::slice::from_ref(&retagged_cash_flow)));
+        assert_eq!(
+            earnings_income(&retagged_cash_flow),
+            Some(Decimal::from(90))
+        );
+        let discontinued = Year {
+            net_income: Some(Decimal::from(90)),
+            continuing_net_income: Some(Decimal::from(70)),
+            discontinued_net_income: Some(Decimal::from(20)),
+            ..Year::default()
+        };
+        assert_eq!(earnings_income(&discontinued), Some(Decimal::from(70)));
+        let unsupported = Year {
+            continuing_net_income: None,
+            ..discontinued
+        };
+        assert_eq!(earnings_income(&unsupported), None);
     }
 }

@@ -565,7 +565,10 @@ fn fetch_split_pages(
                         None,
                         Dataset::Splits,
                         "market_action_identity_mismatch",
-                        "Alpaca split event symbol is outside the requested security batch",
+                        format!(
+                            "Alpaca split event symbol {} is outside the requested security batch",
+                            symbol.chars().take(16).collect::<String>()
+                        ),
                     )?;
                     continue;
                 };
@@ -581,9 +584,13 @@ fn fetch_split_pages(
                     start: batch.start,
                     end: batch.end,
                 };
+                if parse_failed.contains(&ticker) {
+                    continue;
+                }
                 if let Err(error) = parse_split_row(&ticker, &item, candidate, &mut collector.gaps)
                 {
                     collector.parse_gap(&request, &error)?;
+                    candidate.events.clear();
                     parse_failed.insert(ticker);
                 } else if candidate.events.len() > previous_count {
                     attributed_tickers.insert(ticker);
@@ -984,13 +991,6 @@ fn parse_split_row(
     candidates: &mut SplitCandidates,
     gaps: &mut Vec<Gap>,
 ) -> Result<()> {
-    candidates.counted = candidates
-        .counted
-        .checked_add(1)
-        .ok_or_else(|| Error::Limit("Alpaca split count overflow".into()))?;
-    if candidates.counted > MAX_ACTIONS_PER_SYMBOL {
-        return Err(Error::Limit("Alpaca split action count".into()));
-    }
     let date = item
         .row
         .get("ex_date")
@@ -999,6 +999,13 @@ fn parse_split_row(
     validate_date(date)?;
     if date < item.start || date > item.end {
         return Ok(());
+    }
+    candidates.counted = candidates
+        .counted
+        .checked_add(1)
+        .ok_or_else(|| Error::Limit("Alpaca split count overflow".into()))?;
+    if candidates.counted > MAX_ACTIONS_PER_SYMBOL {
+        return Err(Error::Limit("Alpaca split action count".into()));
     }
     let numerator = ratio_observation(
         item.row.get("new_rate"),
@@ -1023,16 +1030,14 @@ fn parse_split_row(
     };
     match candidates.events.get(date) {
         Some(existing)
-            if existing.numerator.amount().is_some()
-                && existing.numerator.amount() == split.numerator.amount()
-                && existing.denominator.amount().is_some()
-                && existing.denominator.amount() == split.denominator.amount() =>
+            if same_ratio(&existing.numerator, &split.numerator)
+                && same_ratio(&existing.denominator, &split.denominator) =>
         {
             Ok(())
         }
-        Some(_) => Err(Error::Source(
-            "duplicate Alpaca split event ex-date for symbol".into(),
-        )),
+        Some(_) => Err(Error::Source(format!(
+            "conflicting duplicate Alpaca split event ex-date {date} for symbol {ticker}"
+        ))),
         None => {
             candidates.events.insert(date.into(), split);
             Ok(())
@@ -1152,6 +1157,14 @@ pub(super) fn finish_splits(
         )?;
     }
     Ok(candidates.events.values().cloned().collect())
+}
+
+fn same_ratio(left: &Observation, right: &Observation) -> bool {
+    match (left.amount(), right.amount()) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => left == right,
+        _ => false,
+    }
 }
 
 fn ratio_observation(
@@ -1699,5 +1712,63 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    fn run_split_rows(rows: Vec<Value>) -> (Result<()>, SplitCandidates) {
+        let mut candidates = SplitCandidates::default();
+        let mut gaps = Vec::new();
+        let allowed: BTreeSet<String> = ["ABC".to_owned()].into_iter().collect();
+        let result = payload(
+            "alpaca:corporate_actions",
+            Dataset::Splits,
+            json!({"corporate_actions":{
+                "forward_splits":rows,
+                "reverse_splits":[],"unit_splits":[],"stock_dividends":[]
+            },"next_page_token":null}),
+        )
+        .and_then(|page| {
+            parse_split_page(
+                "ABC",
+                &allowed,
+                &page,
+                "2014-12-01",
+                "2026-12-10",
+                &mut candidates,
+                &mut gaps,
+            )
+        });
+        (result, candidates)
+    }
+
+    #[test]
+    fn identical_duplicate_split_rows_collapse_even_when_the_ratio_is_invalid() {
+        let valid = json!({"symbol":"ABC","ex_date":"2025-06-10","new_rate":4.0,"old_rate":1.0});
+        let invalid =
+            json!({"symbol":"ABC","ex_date":"2025-07-10","new_rate":"bad","old_rate":1.0});
+        let (result, candidates) =
+            run_split_rows(vec![valid.clone(), valid, invalid.clone(), invalid]);
+        assert!(result.is_ok());
+        assert_eq!(candidates.events.len(), 2);
+    }
+
+    #[test]
+    fn conflicting_duplicate_split_rows_fail_and_name_the_symbol() {
+        let (result, _) = run_split_rows(vec![
+            json!({"symbol":"ABC","ex_date":"2025-06-10","new_rate":4.0,"old_rate":1.0}),
+            json!({"symbol":"ABC","ex_date":"2025-06-10","new_rate":2.0,"old_rate":1.0}),
+        ]);
+        assert!(matches!(result, Err(Error::Source(ref detail)) if detail.contains("ABC")));
+    }
+
+    #[test]
+    fn out_of_window_split_rows_do_not_consume_the_per_symbol_cap() {
+        let mut rows = Vec::new();
+        for _ in 0..=MAX_ACTIONS_PER_SYMBOL {
+            rows.push(json!({"symbol":"ABC","ex_date":"2001-01-02","new_rate":2.0,"old_rate":1.0}));
+        }
+        rows.push(json!({"symbol":"ABC","ex_date":"2025-06-10","new_rate":4.0,"old_rate":1.0}));
+        let (result, candidates) = run_split_rows(rows);
+        assert!(result.is_ok());
+        assert_eq!(candidates.events.len(), 1);
     }
 }

@@ -125,7 +125,8 @@ pub(super) struct Documents {
     pub filings: Vec<FilingEvidence>,
     pub history_files: Vec<HistoryFile>,
     pub history_complete: bool,
-    unresolved_8k_items: bool,
+    unresolved_filing_rows: bool,
+    annual_missing_primary: bool,
     oldest_recent_date: Option<String>,
 }
 
@@ -244,7 +245,7 @@ pub(super) fn index(
     } else {
         history_coverage(history_start, oldest_recent_date.as_deref(), &history_files)?
     };
-    selected.history_complete = coverage_complete && !selected.unresolved_8k_items;
+    selected.history_complete = coverage_complete && !selected.unresolved_filing_rows;
     selected.history_files = history_files;
     selected.oldest_recent_date = oldest_recent_date;
     Ok(selected)
@@ -291,8 +292,9 @@ pub(super) fn merge(target: &mut Documents, newer: Documents) {
     }) {
         target.proxy = newer.proxy;
     }
-    target.unresolved_8k_items |= newer.unresolved_8k_items;
-    target.history_complete &= !newer.unresolved_8k_items;
+    target.unresolved_filing_rows |= newer.unresolved_filing_rows;
+    target.annual_missing_primary |= newer.annual_missing_primary;
+    target.history_complete &= !newer.unresolved_filing_rows;
     target.filings.extend(newer.filings);
     target.filings.sort();
     target
@@ -311,7 +313,12 @@ pub fn companyfacts_quarterly_filings(
     Ok(documents
         .filings
         .into_iter()
-        .filter(|filing| matches!(filing.form.as_str(), "10-Q" | "10-Q/A"))
+        .filter(|filing| {
+            matches!(
+                filing.form.as_str(),
+                "10-Q" | "10-Q/A" | "10-QT" | "10-QT/A"
+            )
+        })
         .collect())
 }
 
@@ -341,7 +348,8 @@ fn parse_filing_rows(
         filings: Vec::new(),
         history_files: Vec::new(),
         history_complete: false,
-        unresolved_8k_items: false,
+        unresolved_filing_rows: false,
+        annual_missing_primary: false,
         oldest_recent_date: None,
     };
     for (index, (((form, accession), date), document)) in forms
@@ -368,13 +376,13 @@ fn parse_filing_rows(
         let items = column_optional_items(rows, forms.len(), index)?;
         let annual = annual_form_base(form).is_some();
         let proxy = form == "DEF 14A";
-        let quarterly = matches!(form, "10-Q" | "10-Q/A");
+        let quarterly = matches!(form, "10-Q" | "10-Q/A" | "10-QT" | "10-QT/A");
         let current_report = matches!(form, "8-K" | "8-K/A");
         if current_report
             && notice_start.is_none_or(|cutoff| filing_date >= cutoff)
             && items.as_deref().is_none_or(str::is_empty)
         {
-            selected.unresolved_8k_items = true;
+            selected.unresolved_filing_rows = true;
         }
         let non_reliance = current_report
             && items
@@ -401,6 +409,12 @@ fn parse_filing_rows(
         let accession = text(accession)?;
         let primary = text(document)?;
         if primary.is_empty() {
+            if annual {
+                selected.annual_missing_primary = true;
+            }
+            if annual || quarterly || proxy {
+                selected.unresolved_filing_rows = true;
+            }
             continue;
         }
         validate_document(accession, primary)?;
@@ -411,7 +425,7 @@ fn parse_filing_rows(
             report_date: report_date.filter(|value| !value.is_empty()),
             primary_document: primary.into(),
             items: items.filter(|value| !value.is_empty()),
-            amended_annual: matches!(form, "10-K/A" | "20-F/A" | "40-F/A"),
+            amended_annual: matches!(form, "10-K/A" | "10-KT/A" | "20-F/A" | "40-F/A"),
             non_reliance,
         });
         if proxy
@@ -435,6 +449,7 @@ fn parse_filing_rows(
 fn annual_form_base(form: &str) -> Option<&str> {
     match form {
         "10-K" | "10-K/A" => Some("10-K"),
+        "10-KT" | "10-KT/A" => Some("10-KT"),
         "20-F" | "20-F/A" => Some("20-F"),
         "40-F" | "40-F/A" => Some("40-F"),
         _ => None,
@@ -445,6 +460,11 @@ fn select_annual(documents: &mut Documents) {
     documents.annual = None;
     documents.annual_amendments.clear();
     documents.annual_selection_issue = None;
+    if documents.annual_missing_primary {
+        documents.annual_selection_issue =
+            Some("an annual filing row has no indexed primary document".into());
+        return;
+    }
     let annuals: Vec<&FilingEvidence> = documents
         .filings
         .iter()
@@ -921,7 +941,8 @@ mod annual_selection_tests {
             filings,
             history_files: Vec::new(),
             history_complete: false,
-            unresolved_8k_items: false,
+            unresolved_filing_rows: false,
+            annual_missing_primary: false,
             oldest_recent_date: None,
         }
     }
@@ -967,6 +988,34 @@ mod annual_selection_tests {
             Some("issuer-1")
         );
         assert!(indexed.annual_amendments.is_empty());
+        assert!(indexed.annual_selection_issue.is_none());
+    }
+
+    #[test]
+    fn annual_row_without_primary_document_fails_closed_instead_of_selecting_a_prior_year() {
+        let mut indexed = documents(vec![filing(
+            "10-K",
+            "issuer-1",
+            "2025-02-01",
+            Some("2024-12-31"),
+        )]);
+        indexed.annual_missing_primary = true;
+        select_annual(&mut indexed);
+        assert!(indexed.annual.is_none());
+        assert!(indexed.annual_selection_issue.is_some());
+    }
+
+    #[test]
+    fn transition_report_is_the_latest_annual_period() {
+        let mut indexed = documents(vec![
+            filing("10-K", "issuer-1", "2025-02-01", Some("2024-12-31")),
+            filing("10-KT", "issuer-2", "2025-09-01", Some("2025-06-30")),
+        ]);
+        select_annual(&mut indexed);
+        assert_eq!(
+            indexed.annual.as_ref().map(|doc| doc.accession.as_str()),
+            Some("issuer-2")
+        );
         assert!(indexed.annual_selection_issue.is_none());
     }
 

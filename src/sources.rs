@@ -1097,6 +1097,22 @@ pub fn acquire_full_us_live_staged(
             };
             discovery.excluded.push(exclusion.clone());
             discovery.universe.non_equity_positions.push(exclusion);
+            for sibling in security_work.iter().filter(|candidate| {
+                candidate.security.issuer_id == *issuer_id
+                    && candidate.security.ticker != work.representative
+            }) {
+                let sibling_exclusion = crate::model::ExcludedSponsorPosition {
+                    row_id: format!("sec_post:{issuer_id}:{}", sibling.security.ticker),
+                    ticker: Some(sibling.security.ticker.clone()),
+                    name: work.issuer.name.clone(),
+                    reason: reason.into(),
+                };
+                discovery.excluded.push(sibling_exclusion.clone());
+                discovery
+                    .universe
+                    .non_equity_positions
+                    .push(sibling_exclusion);
+            }
         }
     }
     issuer_work.retain(|id, _| !excluded_issuer_ids.contains(id));
@@ -1270,7 +1286,8 @@ fn hydrate_from_sec_bulk(
             &history_start,
             &options.as_of,
         );
-        if filings.len() > crate::store::MAX_FILINGS {
+        let history_complete = filings.len() <= crate::store::MAX_FILINGS;
+        if !history_complete {
             filings.sort_by(|a, b| {
                 b.filing_date
                     .cmp(&a.filing_date)
@@ -1280,7 +1297,19 @@ fn hydrate_from_sec_bulk(
             filings.sort();
         }
         work.issuer.filings = filings;
-        work.issuer.filing_history_complete = Some(true);
+        work.issuer.filing_history_complete = Some(history_complete);
+        if !history_complete {
+            add_gap(
+                &mut collector.gaps,
+                Some(&work.issuer.id),
+                Dataset::SecSubmissions,
+                "sec_filing_history_incomplete",
+                format!(
+                    "SEC bulk submissions hold more than {} filings in the history window; the oldest were dropped, so continuous coverage from {history_start} through as_of is not established",
+                    crate::store::MAX_FILINGS
+                ),
+            )?;
+        }
 
         let Some(payload) = bulk_store.reconstruct_companyfacts_payload(
             &cik,
@@ -1304,10 +1333,10 @@ fn hydrate_from_sec_bulk(
                     "SEC Company Facts hydrated from local bulk SQLite store",
                 )?;
                 work.issuer.sec_annuals = mapped.sec_annuals;
-                companyfacts::record_mapping_gaps(
+                enrich::record_critical_mapping_gaps(
                     &mut collector.gaps,
                     &work.issuer.id,
-                    &mapped.gaps,
+                    mapped.gaps,
                 )?;
                 add_gap(
                     &mut collector.gaps,
@@ -1316,6 +1345,7 @@ fn hydrate_from_sec_bulk(
                     "sec_financials_not_independently_reconciled",
                     "SEC-derived annual facts are the sole financial source in free/bulk mode; comparison against the same SEC payload is not an independent check",
                 )?;
+                enrich::annual_history_gaps(&work.issuer, policy, &mut collector.gaps)?;
                 issuer_work.insert(key, work);
             }
             Err(_) => {

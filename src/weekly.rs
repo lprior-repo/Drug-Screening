@@ -470,6 +470,16 @@ pub fn render(
     ] {
         w(&mut out, format!("| {label} | {} |\n", cell(&value)))?;
     }
+    if !m.cpi_bridged_months.is_empty() {
+        let months = m.cpi_bridged_months.join(", ");
+        w(
+            &mut out,
+            format!(
+                "| CPI months bridged | {} (no index published; each rebuilt as the mean of its neighbours) |\n",
+                cell(&months)
+            ),
+        )?;
+    }
     w(&mut out, "\n".into())?;
 
     if !passes.is_empty() {

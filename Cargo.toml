@@ -62,5 +62,4 @@ await_holding_lock = "deny"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = "symbols"

@@ -117,39 +117,7 @@ fn free_issuer(
         match result {
             Ok(mapped) => {
                 issuer.sec_annuals = mapped.sec_annuals;
-                let mut critical_gaps: BTreeMap<String, (usize, String)> = BTreeMap::new();
-                for mapping_gap in mapped.gaps {
-                    if !is_critical_mapping_gap(&mapping_gap.code) {
-                        continue;
-                    }
-                    let entry = critical_gaps.entry(mapping_gap.code).or_insert_with(|| {
-                        (
-                            0_usize,
-                            format!(
-                                "{} field {}: {}",
-                                mapping_gap.period_end, mapping_gap.field, mapping_gap.reason,
-                            ),
-                        )
-                    });
-                    entry.0 = entry.0.saturating_add(1);
-                }
-                for (code, (count, first_detail)) in critical_gaps {
-                    let detail = if count > 1 {
-                        format!(
-                            "{first_detail} (+{} additional occurrences)",
-                            count.saturating_sub(1)
-                        )
-                    } else {
-                        first_detail
-                    };
-                    add_gap(
-                        &mut collector.gaps,
-                        Some(&issuer.id),
-                        Dataset::SecCompanyFacts,
-                        &code,
-                        detail,
-                    )?;
-                }
+                record_critical_mapping_gaps(&mut collector.gaps, &issuer.id, mapped.gaps)?;
                 add_gap(
                     &mut collector.gaps,
                     Some(&issuer.id),
@@ -157,46 +125,7 @@ fn free_issuer(
                     "sec_financials_not_independently_reconciled",
                     "SEC-derived annual facts are the sole financial source in free mode; comparison against the same SEC payload is not an independent check",
                 )?;
-                let usable_years = issuer
-                    .sec_annuals
-                    .iter()
-                    .filter(|record| {
-                        record.as_annual_record().is_some_and(|annual| {
-                            ["revenue", "operatingIncome", "netIncome"]
-                                .iter()
-                                .all(|field| {
-                                    annual
-                                        .fields
-                                        .get(*field)
-                                        .and_then(crate::model::Observation::amount)
-                                        .is_some()
-                                })
-                        })
-                    })
-                    .count();
-                if usable_years < policy.data.minimum_annual_years {
-                    add_gap(
-                        &mut collector.gaps,
-                        Some(&issuer.id),
-                        Dataset::SecCompanyFacts,
-                        "sec_insufficient_annual_history",
-                        format!(
-                            "{usable_years} SEC annual periods have revenue, operating income and net income; minimum {} required",
-                            policy.data.minimum_annual_years
-                        ),
-                    )?;
-                } else if usable_years < policy.data.target_annual_years {
-                    add_gap(
-                        &mut collector.gaps,
-                        Some(&issuer.id),
-                        Dataset::SecCompanyFacts,
-                        "sec_partial_annual_history",
-                        format!(
-                            "{usable_years} SEC annual periods have the required income fields; target {} not met",
-                            policy.data.target_annual_years
-                        ),
-                    )?;
-                }
+                annual_history_gaps(issuer, policy, &mut collector.gaps)?;
             }
             Err(error) => {
                 let request = Request {
@@ -209,6 +138,95 @@ fn free_issuer(
                 collector.parse_gap(&request, &error)?;
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn record_critical_mapping_gaps(
+    gaps: &mut Vec<crate::model::Gap>,
+    issuer_id: &str,
+    mapping_gaps: Vec<companyfacts::CompanyFactsMappingGap>,
+) -> Result<()> {
+    let mut critical_gaps: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for mapping_gap in mapping_gaps {
+        if !is_critical_mapping_gap(&mapping_gap.code) {
+            continue;
+        }
+        let entry = critical_gaps.entry(mapping_gap.code).or_insert_with(|| {
+            (
+                0_usize,
+                format!(
+                    "{} field {}: {}",
+                    mapping_gap.period_end, mapping_gap.field, mapping_gap.reason,
+                ),
+            )
+        });
+        entry.0 = entry.0.saturating_add(1);
+    }
+    for (code, (count, first_detail)) in critical_gaps {
+        let detail = if count > 1 {
+            format!(
+                "{first_detail} (+{} additional occurrences)",
+                count.saturating_sub(1)
+            )
+        } else {
+            first_detail
+        };
+        add_gap(
+            gaps,
+            Some(issuer_id),
+            Dataset::SecCompanyFacts,
+            &code,
+            detail,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn annual_history_gaps(
+    issuer: &Issuer,
+    policy: &Policy,
+    gaps: &mut Vec<crate::model::Gap>,
+) -> Result<()> {
+    let usable_years = issuer
+        .sec_annuals
+        .iter()
+        .filter(|record| {
+            record.as_annual_record().is_some_and(|annual| {
+                ["revenue", "operatingIncome", "netIncome"]
+                    .iter()
+                    .all(|field| {
+                        annual
+                            .fields
+                            .get(*field)
+                            .and_then(crate::model::Observation::amount)
+                            .is_some()
+                    })
+            })
+        })
+        .count();
+    if usable_years < policy.data.minimum_annual_years {
+        add_gap(
+            gaps,
+            Some(&issuer.id),
+            Dataset::SecCompanyFacts,
+            "sec_insufficient_annual_history",
+            format!(
+                "{usable_years} SEC annual periods have revenue, operating income and net income; minimum {} required",
+                policy.data.minimum_annual_years
+            ),
+        )?;
+    } else if usable_years < policy.data.target_annual_years {
+        add_gap(
+            gaps,
+            Some(&issuer.id),
+            Dataset::SecCompanyFacts,
+            "sec_partial_annual_history",
+            format!(
+                "{usable_years} SEC annual periods have the required income fields; target {} not met",
+                policy.data.target_annual_years
+            ),
+        )?;
     }
     Ok(())
 }
