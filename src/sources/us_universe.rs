@@ -818,6 +818,9 @@ fn exclusion_reason(
     if sic_code == Some(6770) || is_spac_name(&listing.name) {
         return Some("excluded_spac: SIC 6770 or blank-check acquisition vehicle");
     }
+    if sic_code.is_some_and(is_real_estate_sic) {
+        return Some("excluded_real_estate: SIC 65xx real estate or 6798 REIT");
+    }
     if let Some(reason) = non_common_instrument_reason(listing) {
         return Some(reason);
     }
@@ -830,6 +833,12 @@ fn exclusion_reason(
         return Some("excluded_missing_cik: no unambiguous SEC CIK match");
     }
     None
+}
+
+/// SIC 6500-6599 (real estate operators, lessors, agents, developers) and
+/// 6798 (real estate investment trusts) are outside the screen's scope.
+fn is_real_estate_sic(code: u32) -> bool {
+    matches!(code, 6500..=6599 | 6798)
 }
 
 fn non_common_instrument_reason(listing: &NasdaqTraderListing) -> Option<&'static str> {
@@ -1260,6 +1269,9 @@ pub(super) fn post_enrichment_exclusion_reason(
     if sic == Some(6770) {
         return Some("spac_or_shell_sic_6770");
     }
+    if sic.is_some_and(is_real_estate_sic) {
+        return Some("real_estate_or_reit_sic");
+    }
     if config.foreign_issuers == ForeignIssuerPolicy::Exclude {
         let filer_type = classify_filer_type_from_filings(&issuer.filings);
         if matches!(
@@ -1682,6 +1694,56 @@ mod tests {
         assert_eq!(
             foreign_tickers,
             vec!["AAPL", "BABA", "BFAM", "RXT", "SHOP", "UNH"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn excludes_real_estate_and_reit_sics_before_any_fetch() -> Result<()> {
+        let listings = vec![
+            nasdaq_row("OFCE", "Office Operator Inc."),
+            nasdaq_row("REIT", "Equity Trust Inc."),
+            nasdaq_row("BRKR", "Realty Brokerage Inc."),
+            nasdaq_row("TECH", "Software Inc."),
+        ];
+        let sec_entries = vec![
+            sec_entry("0000000101", "Office Operator Inc.", "OFCE", "Nasdaq"),
+            sec_entry("0000000102", "Equity Trust Inc.", "REIT", "Nasdaq"),
+            sec_entry("0000000103", "Realty Brokerage Inc.", "BRKR", "Nasdaq"),
+            sec_entry("0000000104", "Software Inc.", "TECH", "Nasdaq"),
+        ];
+        let mut metadata = BTreeMap::new();
+        for (cik, sic) in [
+            ("0000000101", 6512),
+            ("0000000102", 6798),
+            ("0000000103", 6531),
+            ("0000000104", 7372),
+        ] {
+            metadata.insert(
+                cik.into(),
+                CikMetadata {
+                    sic_code: Some(sic),
+                    filer_type: SecFilerType::Domestic10K,
+                },
+            );
+        }
+        let result = filter_us_operating_equities(
+            &listings,
+            &sec_entries,
+            &metadata,
+            &UsUniverseFilterConfig::default(),
+        )?;
+        let kept: Vec<&str> = result.listings.iter().map(|l| l.ticker.as_str()).collect();
+        assert_eq!(kept, vec!["TECH"]);
+        assert_eq!(result.excluded.len(), 3);
+        assert!(
+            result
+                .excluded
+                .iter()
+                .all(|e| e.reason.starts_with("excluded_real_estate"))
+        );
+        assert!(
+            !is_real_estate_sic(6499) && !is_real_estate_sic(6600) && !is_real_estate_sic(6799)
         );
         Ok(())
     }
