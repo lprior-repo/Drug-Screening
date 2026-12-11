@@ -5,6 +5,7 @@ pub mod archive;
 pub mod calendar;
 pub mod calendar_source;
 pub mod decision;
+pub mod dossier;
 pub mod error;
 pub mod filter4;
 pub mod funnel;

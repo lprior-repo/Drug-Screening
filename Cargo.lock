@@ -1185,6 +1185,7 @@ dependencies = [
  "csv",
  "flate2",
  "proptest",
+ "quick-xml",
  "rusqlite",
  "rust_decimal",
  "rustix",
