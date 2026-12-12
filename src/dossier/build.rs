@@ -22,6 +22,12 @@ pub fn build_filing(meta: FilingMeta, bytes: &[u8], cik: &str) -> DossierFiling 
     });
     let (fact_count, context_count, capital) = match parse_ixbrl(bytes) {
         Ok(document) => {
+            if document.facts.is_empty() {
+                parse_notes.push(
+                    "ixbrl: document carries no inline XBRL facts; capital items need another source"
+                        .into(),
+                );
+            }
             if document.truncated {
                 parse_notes.push("ixbrl: parsing stopped at a safety bound".into());
             }
@@ -201,5 +207,23 @@ mod tests {
         assert_eq!(forms, vec!["10-K", "10-Q"]);
         assert_eq!(render_json(&left)?, render_json(&right)?);
         Ok(())
+    }
+
+    #[test]
+    fn well_formed_document_without_inline_xbrl_says_so() {
+        let filing = build_filing(
+            meta("10-K", "2026-02-20", "0000001234-26-000003"),
+            b"<html><body><p>Item 1. Business<br>text</p></body></html>",
+            CIK,
+        );
+        assert_eq!(filing.fact_count, 0);
+        assert!(
+            filing
+                .parse_notes
+                .iter()
+                .any(|note| note.contains("no inline XBRL")),
+            "{:?}",
+            filing.parse_notes
+        );
     }
 }

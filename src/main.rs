@@ -404,6 +404,17 @@ enum Command {
         #[arg(long)]
         output_dir: PathBuf,
     },
+    /// Propose reviewer `current_claims` evidence from dossiers (never approves anything).
+    F4Claims {
+        /// Directory of `*.dossier.json` from `f4-dossier`.
+        #[arg(long)]
+        dossier_dir: PathBuf,
+        /// Stage 2 `f4.json`; its as-of date decides which balance sheets are current.
+        #[arg(long)]
+        f4: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
     /// Stream SEC bulk companyfacts.zip and/or submissions.zip into normalized SQLite.
     SecBulkIngest {
         #[arg(long)]
@@ -795,6 +806,11 @@ fn execute(cli: Cli) -> Result<()> {
             policy_path: &policy,
             output_dir: &output_dir,
         }),
+        Command::F4Claims {
+            dossier_dir,
+            f4,
+            output_dir,
+        } => dossier_cmd::run_claims(&dossier_dir, &f4, &output_dir),
         Command::SecBulkIngest {
             as_of,
             submissions_zip,

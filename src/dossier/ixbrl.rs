@@ -85,7 +85,9 @@ const VOID_ELEMENTS: &[&[u8]] = &[
 
 /// Whether a local element name is an HTML void element (case-insensitive).
 pub(super) fn is_void_element(local: &[u8]) -> bool {
-    VOID_ELEMENTS.iter().any(|tag| local.eq_ignore_ascii_case(tag))
+    VOID_ELEMENTS
+        .iter()
+        .any(|tag| local.eq_ignore_ascii_case(tag))
 }
 
 /// Accumulates text with whitespace collapsed and a character cap.

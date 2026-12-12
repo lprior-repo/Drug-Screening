@@ -218,7 +218,7 @@ pub struct CurrentClaims {
 }
 
 impl CurrentClaims {
-    pub(super) fn net_claims(&self, as_of: &str) -> Option<Decimal> {
+    pub fn net_claims(&self, as_of: &str) -> Option<Decimal> {
         let amounts = [
             self.debt,
             self.finance_leases_outside_debt,

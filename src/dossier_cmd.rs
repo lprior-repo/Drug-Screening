@@ -8,9 +8,12 @@ use std::{
 use screener::{
     dossier::{
         build::{assemble, build_filing, render_json},
+        claims::propose_claims,
         select::select_filings,
+        types::Dossier,
     },
     error::{Error, Result},
+    filter4::{CurrentClaims, Verified},
     funnel::Stage2FilingTarget,
     model, policy,
     sources::SecDocumentFetcher,
@@ -136,4 +139,53 @@ fn build_one(
     let count = filings.len();
     let dossier = assemble(ticker, &target.cik, &target.issuer_id, filings);
     Ok((render_json(&dossier)?, count))
+}
+
+/// `screener f4-claims`: derive reviewer-facing `current_claims` proposals from
+/// every dossier in a directory.
+pub(super) fn run_claims(dossier_dir: &Path, f4: &Path, output_dir: &Path) -> Result<()> {
+    let as_of = super::read_f4(f4)?.as_of;
+    let as_of = as_of.as_str();
+    let mut paths: Vec<_> = std::fs::read_dir(dossier_dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".dossier.json"))
+        })
+        .collect();
+    paths.sort();
+    let mut proposals = Vec::new();
+    for path in &paths {
+        let dossier: Dossier = serde_json::from_slice(&super::read_bounded(path)?)?;
+        proposals.push(propose_claims(&dossier, as_of));
+    }
+    let fragment: BTreeMap<&str, Verified<CurrentClaims>> = proposals
+        .iter()
+        .filter_map(|proposal| {
+            Some((
+                proposal.ticker.as_str(),
+                Verified {
+                    value: proposal.value.clone()?,
+                    reference: proposal.reference.clone()?,
+                },
+            ))
+        })
+        .collect();
+    std::fs::create_dir_all(output_dir)?;
+    super::write_atomic(
+        &output_dir.join("claims-proposals.json"),
+        &serde_json::to_vec_pretty(&proposals)?,
+    )?;
+    super::write_atomic(
+        &output_dir.join("claims-context-fragment.json"),
+        &serde_json::to_vec_pretty(&fragment)?,
+    )?;
+    super::emit(&format!(
+        "Claims proposals: {} ready, {} need review of {} dossier(s).\n",
+        fragment.len(),
+        proposals.len().saturating_sub(fragment.len()),
+        proposals.len(),
+    ))
 }
