@@ -1,7 +1,7 @@
-//! Proposes Filter 4 `current_claims` owner evidence from a dossier's capital
-//! findings. The output is a proposal for the reviewer: nothing here confers
-//! approval, and every assumption (an absent tag read as zero, possible overlap
-//! between debt and finance leases) is spelled out in `notes`.
+//! Proposes Filter 4 `current_claims` candidates from a dossier's capital findings.
+//! Output is an unreviewed candidate report, never loadable evidence: it has no
+//! `Verified` wrapper, an absent tag is listed in `assumed_zero` rather than treated
+//! as proof of zero, and the debt/finance-lease overlap is left as a note.
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -9,13 +9,14 @@ use super::types::{Dossier, DossierFiling, SourcedAmount};
 use crate::filter4::CurrentClaims;
 
 const USD: &str = "iso4217:USD";
+const ZERO_MARK: &str = ", read as zero";
 const MAX_REFERENCE_CHARS: usize = 900;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimsStatus {
-    /// Every input resolved; the reviewer still confirms the notes.
-    Ready,
+    /// Every input resolved from tags or listed in `assumed_zero`; still unreviewed.
+    Complete,
     /// Some input is missing, ambiguous, or in a non-USD unit.
     NeedsReview,
 }
@@ -24,9 +25,20 @@ pub enum ClaimsStatus {
 pub struct ClaimsProposal {
     pub ticker: String,
     pub status: ClaimsStatus,
-    pub value: Option<CurrentClaims>,
-    pub reference: Option<String>,
+    pub candidate: Option<CurrentClaims>,
+    pub evidence: Option<String>,
     pub notes: Vec<String>,
+    /// Fields the filing did not tag at the balance date; the candidate carries 0 there.
+    pub assumed_zero: Vec<String>,
+}
+
+/// Report wrapper that `F4Context` cannot deserialize (`deny_unknown_fields`, no
+/// `snapshot_id`), so candidates are never mistaken for owner evidence.
+#[derive(Serialize)]
+pub struct ClaimsReport<'a> {
+    pub kind: &'static str,
+    pub as_of: &'a str,
+    pub candidates: &'a [ClaimsProposal],
 }
 
 #[must_use]
@@ -36,7 +48,7 @@ pub fn propose_claims(dossier: &Dossier, as_of: &str) -> ClaimsProposal {
     let mut first_blocked: Option<ClaimsProposal> = None;
     for filing in balance_sheets_newest_first(dossier) {
         let mut proposal = propose_from(&ticker, filing, as_of);
-        if proposal.status == ClaimsStatus::Ready {
+        if proposal.status == ClaimsStatus::Complete {
             proposal.notes.extend(skipped);
             return proposal;
         }
@@ -139,9 +151,10 @@ fn propose_from(ticker: &str, filing: &DossierFiling, as_of: &str) -> ClaimsProp
     }
     ClaimsProposal {
         ticker,
-        status: ClaimsStatus::Ready,
-        value: Some(value),
-        reference: Some(reference),
+        status: ClaimsStatus::Complete,
+        candidate: Some(value),
+        evidence: Some(reference),
+        assumed_zero: assumed_zero(&notes),
         notes,
     }
 }
@@ -150,10 +163,20 @@ fn review(ticker: String, notes: Vec<String>) -> ClaimsProposal {
     ClaimsProposal {
         ticker,
         status: ClaimsStatus::NeedsReview,
-        value: None,
-        reference: None,
+        candidate: None,
+        evidence: None,
+        assumed_zero: Vec::new(),
         notes,
     }
+}
+
+/// Labels whose absent tag was read as zero, taken from the notes that say so.
+fn assumed_zero(notes: &[String]) -> Vec<String> {
+    notes
+        .iter()
+        .filter(|note| note.ends_with(ZERO_MARK))
+        .filter_map(|note| note.split(':').next().map(str::to_owned))
+        .collect()
 }
 
 /// Filings with a balance date, newest balance date first, then newest filing.
@@ -206,7 +229,7 @@ fn optional(
     match item {
         Some(item) => usd_amount(item, label, blockers).unwrap_or(Decimal::ZERO),
         None => {
-            notes.push(format!("{label}: no tag at the balance date, read as zero"));
+            notes.push(format!("{label}: no tag at the balance date{ZERO_MARK}"));
             Decimal::ZERO
         }
     }
@@ -219,7 +242,7 @@ fn sum_optional(
     blockers: &mut Vec<String>,
 ) -> Option<Decimal> {
     if items.iter().all(|item| item.is_none()) {
-        notes.push(format!("{label}: no tag at the balance date, read as zero"));
+        notes.push(format!("{label}: no tag at the balance date{ZERO_MARK}"));
         return Some(Decimal::ZERO);
     }
     let mut total = Decimal::ZERO;
@@ -255,9 +278,9 @@ fn finance_leases(
                 .into(),
         );
     } else {
-        notes.push(
-            "finance leases: no finance-lease tags anywhere in the filing, read as zero".into(),
-        );
+        notes.push(format!(
+            "finance leases: no finance-lease tags anywhere in the filing{ZERO_MARK}"
+        ));
     }
     Decimal::ZERO
 }
@@ -285,7 +308,7 @@ fn reference_text(
     })
     .collect();
     let text = format!(
-        "PROPOSED by f4-claims, reviewer must confirm: SEC {} accession {} filed {} balance date {}; {}",
+        "Unreviewed machine extraction: SEC {} accession {} filed {} balance date {}; {}",
         filing.meta.form,
         filing.meta.accession,
         filing.meta.filing_date,
@@ -362,8 +385,8 @@ mod tests {
             ]),
             "2025-09-15",
         );
-        assert_eq!(proposal.status, ClaimsStatus::Ready);
-        let value = proposal.value.expect("ready proposal has a value");
+        assert_eq!(proposal.status, ClaimsStatus::Complete);
+        let value = proposal.candidate.expect("ready proposal has a value");
         assert_eq!(value.period_end, "2025-06-30");
         assert_eq!(value.filed_at, "2025-08-01");
         assert_eq!(value.debt, Decimal::from(500));
@@ -376,7 +399,7 @@ mod tests {
         );
         assert!(
             proposal
-                .reference
+                .evidence
                 .is_some_and(|text| text.contains("acc-2025-08-01"))
         );
     }
@@ -390,7 +413,7 @@ mod tests {
             "2025-09-15",
         );
         assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
-        assert!(proposal.value.is_none());
+        assert!(proposal.candidate.is_none());
     }
 
     #[test]
@@ -419,7 +442,7 @@ mod tests {
             &dossier(vec![filing("10-K", "2025-08-01", findings)]),
             "2025-09-15",
         );
-        let value = proposal.value.expect("ready");
+        let value = proposal.candidate.expect("ready");
         assert_eq!(value.finance_leases_outside_debt, Decimal::from(117));
         assert!(
             proposal
@@ -441,10 +464,10 @@ mod tests {
             ]),
             "2025-11-15",
         );
-        assert_eq!(proposal.status, ClaimsStatus::Ready);
+        assert_eq!(proposal.status, ClaimsStatus::Complete);
         assert_eq!(
             proposal
-                .value
+                .candidate
                 .as_ref()
                 .map(|value| value.period_end.as_str()),
             Some("2025-06-30")
@@ -458,13 +481,35 @@ mod tests {
     }
 
     #[test]
+    fn candidate_report_is_not_loadable_as_f4_context() {
+        let proposals = vec![propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", capital())]),
+            "2025-09-15",
+        )];
+        let report = ClaimsReport {
+            kind: "unreviewed_machine_candidates_not_loadable_as_f4_context",
+            as_of: "2025-09-15",
+            candidates: &proposals,
+        };
+        let json = serde_json::to_value(&report).expect("serializes");
+        assert!(serde_json::from_value::<crate::filter4::F4Context>(json).is_err());
+        let only_candidates = serde_json::to_value(&proposals).expect("serializes");
+        assert!(
+            serde_json::from_value::<crate::filter4::Verified<CurrentClaims>>(
+                only_candidates.get(0).cloned().unwrap_or_default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn stale_balance_sheet_is_not_proposed_because_the_evaluator_would_reject_it() {
         let proposal = propose_claims(
             &dossier(vec![filing("10-K", "2025-08-01", capital())]),
             "2026-06-30",
         );
         assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
-        assert!(proposal.value.is_none());
+        assert!(proposal.candidate.is_none());
         assert!(
             proposal
                 .notes

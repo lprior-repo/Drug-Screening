@@ -8,12 +8,11 @@ use std::{
 use screener::{
     dossier::{
         build::{assemble, build_filing, render_json},
-        claims::propose_claims,
+        claims::{ClaimsReport, ClaimsStatus, propose_claims},
         select::select_filings,
         types::Dossier,
     },
     error::{Error, Result},
-    filter4::{CurrentClaims, Verified},
     funnel::Stage2FilingTarget,
     model, policy,
     sources::SecDocumentFetcher,
@@ -161,31 +160,23 @@ pub(super) fn run_claims(dossier_dir: &Path, f4: &Path, output_dir: &Path) -> Re
         let dossier: Dossier = serde_json::from_slice(&super::read_bounded(path)?)?;
         proposals.push(propose_claims(&dossier, as_of));
     }
-    let fragment: BTreeMap<&str, Verified<CurrentClaims>> = proposals
-        .iter()
-        .filter_map(|proposal| {
-            Some((
-                proposal.ticker.as_str(),
-                Verified {
-                    value: proposal.value.clone()?,
-                    reference: proposal.reference.clone()?,
-                },
-            ))
-        })
-        .collect();
     std::fs::create_dir_all(output_dir)?;
+    let report = ClaimsReport {
+        kind: "unreviewed_machine_candidates_not_loadable_as_f4_context",
+        as_of,
+        candidates: &proposals,
+    };
     super::write_atomic(
-        &output_dir.join("claims-proposals.json"),
-        &serde_json::to_vec_pretty(&proposals)?,
+        &output_dir.join("claims-candidates.json"),
+        &serde_json::to_vec_pretty(&report)?,
     )?;
-    super::write_atomic(
-        &output_dir.join("claims-context-fragment.json"),
-        &serde_json::to_vec_pretty(&fragment)?,
-    )?;
+    let ready = proposals
+        .iter()
+        .filter(|proposal| proposal.status == ClaimsStatus::Complete)
+        .count();
     super::emit(&format!(
-        "Claims proposals: {} ready, {} need review of {} dossier(s).\n",
-        fragment.len(),
-        proposals.len().saturating_sub(fragment.len()),
+        "Claims candidates (unreviewed, not loadable as context): {ready} complete, {} need review of {} dossier(s).\n",
+        proposals.len().saturating_sub(ready),
         proposals.len(),
     ))
 }
