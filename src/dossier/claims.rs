@@ -229,9 +229,10 @@ fn unreviewed_facts(filing: &DossierFiling) -> Vec<String> {
             .map(|dimension| format!("{}={}", dimension.axis, dimension.member))
             .collect();
         format!(
-            "dimensioned {}={} [{}]",
+            "dimensioned {}={} (context {}) [{}]",
             item.concept,
             item.amount,
+            item.context_id,
             slices.join(", ")
         )
     }))
@@ -773,6 +774,7 @@ mod tests {
         findings.finance_lease_dimensioned = vec![crate::dossier::types::DimensionedAmount {
             amount: Decimal::from(7),
             concept: "us-gaap:FinanceLeaseLiability".into(),
+            context_id: "c-136".into(),
             dimensions: vec![crate::dossier::types::XbrlDimension {
                 axis: "srt:InvesteeNameAxis".into(),
                 member: "x:JointVentureMember".into(),
@@ -783,13 +785,11 @@ mod tests {
             "2025-09-15",
         );
         assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
-        assert!(
-            proposal
-                .unreviewed_alternatives
-                .iter()
-                .any(|line| line.contains("FinanceLeaseLiability=7")
-                    && line.contains("JointVentureMember"))
-        );
+        assert!(proposal.unreviewed_alternatives.iter().any(|line| {
+            line.contains("FinanceLeaseLiability=7")
+                && line.contains("context c-136")
+                && line.contains("JointVentureMember")
+        }));
     }
 
     #[test]

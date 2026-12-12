@@ -104,6 +104,7 @@ pub struct SourcedAmount {
 pub struct DimensionedAmount {
     pub amount: Decimal,
     pub concept: String,
+    pub context_id: String,
     pub dimensions: Vec<XbrlDimension>,
 }
 
@@ -181,4 +182,4 @@ pub struct Dossier {
     pub filings: Vec<DossierFiling>,
 }
 
-pub const DOSSIER_SCHEMA_VERSION: u32 = 3;
+pub const DOSSIER_SCHEMA_VERSION: u32 = 4;

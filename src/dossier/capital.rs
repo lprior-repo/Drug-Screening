@@ -179,6 +179,7 @@ fn dimensioned_finance_leases(
             (is_filer(context, key) && dimensioned && at_date).then(|| DimensionedAmount {
                 amount,
                 concept: fact.concept.clone(),
+                context_id: fact.context_ref.clone(),
                 dimensions: context.dimensions.clone(),
             })
         })
@@ -643,6 +644,13 @@ mod tests {
         assert_eq!(
             findings.finance_lease_dimensioned.first().map(|d| d.amount),
             Some(Decimal::from(7_000))
+        );
+        assert_eq!(
+            findings
+                .finance_lease_dimensioned
+                .first()
+                .map(|d| d.context_id.as_str()),
+            Some("jv")
         );
     }
 
