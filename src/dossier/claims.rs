@@ -24,14 +24,25 @@ pub enum ClaimsStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ClaimsProposal {
     pub ticker: String,
+    /// The filing every number and alternative below was read from.
+    pub source: Option<FilingSource>,
     pub status: ClaimsStatus,
     pub candidate: Option<CurrentClaims>,
     pub evidence: Option<String>,
     pub notes: Vec<String>,
     /// Fields the filing did not tag at the balance date; the candidate carries 0 there.
     pub assumed_zero: Vec<String>,
-    /// Raw cash-like facts for the reviewer, listed for review-needed tickers only.
+    /// Raw cash, debt, mezzanine, investment and dimensioned-lease facts, unreviewed, with context ids.
     pub unreviewed_alternatives: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FilingSource {
+    pub form: String,
+    pub accession: String,
+    pub filing_date: String,
+    pub balance_date: Option<String>,
+    pub url: String,
 }
 
 /// Report wrapper that `F4Context` cannot deserialize (`deny_unknown_fields`, no
@@ -50,9 +61,17 @@ pub fn propose_claims(dossier: &Dossier, as_of: &str) -> ClaimsProposal {
     let mut first_blocked: Option<ClaimsProposal> = None;
     for filing in balance_sheets_newest_first(dossier) {
         let mut proposal = propose_from(&ticker, filing, as_of);
-        if proposal.status == ClaimsStatus::NeedsReview {
-            proposal.unreviewed_alternatives = unreviewed_facts(filing);
-        }
+        proposal.source = Some(FilingSource {
+            form: filing.meta.form.clone(),
+            accession: filing.meta.accession.clone(),
+            filing_date: filing.meta.filing_date.clone(),
+            balance_date: filing
+                .capital
+                .as_ref()
+                .and_then(|capital| capital.balance_date.clone()),
+            url: filing.meta.url.clone(),
+        });
+        proposal.unreviewed_alternatives = unreviewed_facts(filing);
         if proposal.status == ClaimsStatus::Complete {
             proposal.notes.extend(skipped);
             return proposal;
@@ -161,6 +180,7 @@ fn propose_from(ticker: &str, filing: &DossierFiling, as_of: &str) -> ClaimsProp
         candidate: Some(value),
         evidence: Some(reference),
         assumed_zero: assumed_zero(&notes),
+        source: None,
         unreviewed_alternatives: Vec::new(),
         notes,
     }
@@ -174,6 +194,10 @@ fn unreviewed_facts(filing: &DossierFiling) -> Vec<String> {
     [
         ("cash", &findings.cash),
         ("cash_incl_restricted", &findings.cash_with_restricted),
+        (
+            "cash_incl_restricted_and_disposal_groups",
+            &findings.cash_with_restricted_incl_disposal,
+        ),
         ("restricted_cash", &findings.restricted_cash),
         ("restricted_cash_current", &findings.restricted_cash_current),
         ("debt_total", &findings.debt_total),
@@ -187,11 +211,17 @@ fn unreviewed_facts(filing: &DossierFiling) -> Vec<String> {
     .filter_map(|(label, item)| {
         item.as_ref().map(|item| {
             format!(
-                "{label}={} {} at {} ({})",
-                item.amount, item.unit, item.period_end, item.concept
+                "{label}={} {} at {} ({}, context {})",
+                item.amount, item.unit, item.period_end, item.concept, item.context_id
             )
         })
     })
+    .chain(findings.other_cash_and_investment_facts.iter().map(|item| {
+        format!(
+            "other {}={} {} at {} (context {}); not included in any candidate figure",
+            item.concept, item.amount, item.unit, item.period_end, item.context_id
+        )
+    }))
     .chain(findings.finance_lease_dimensioned.iter().map(|item| {
         let slices: Vec<String> = item
             .dimensions
@@ -215,6 +245,7 @@ fn review(ticker: String, notes: Vec<String>) -> ClaimsProposal {
         candidate: None,
         evidence: None,
         assumed_zero: Vec::new(),
+        source: None,
         unreviewed_alternatives: Vec::new(),
         notes,
     }
@@ -350,6 +381,11 @@ fn sum_optional(
     if items.iter().all(|item| item.is_none()) {
         notes.push(format!("{label}: no tag at the balance date{ZERO_MARK}"));
         return Some(Decimal::ZERO);
+    }
+    if items.iter().any(|item| item.is_none()) {
+        notes.push(format!(
+            "{label} (missing component): only one of current and noncurrent is tagged{ZERO_MARK}"
+        ));
     }
     let mut total = Decimal::ZERO;
     for item in items.into_iter().flatten() {
@@ -753,6 +789,54 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("FinanceLeaseLiability=7")
                     && line.contains("JointVentureMember"))
+        );
+    }
+
+    #[test]
+    fn partial_debt_split_is_listed_as_a_missing_component() {
+        let mut findings = capital();
+        findings.debt_noncurrent = None;
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::Complete);
+        assert_eq!(
+            proposal.candidate.map(|value| value.debt),
+            Some(Decimal::from(100))
+        );
+        assert!(
+            proposal
+                .assumed_zero
+                .iter()
+                .any(|item| item.starts_with("debt (missing component)"))
+        );
+    }
+
+    #[test]
+    fn disposal_group_cash_total_never_derives_cash_and_every_proposal_names_its_filing() {
+        let mut findings = capital();
+        findings.cash = None;
+        findings.cash_with_restricted_incl_disposal = amount(
+            1_000,
+            "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+        );
+        findings.restricted_cash = amount(10, "us-gaap:RestrictedCash");
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-Q", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
+        let source = proposal.source.expect("source");
+        assert_eq!(
+            (source.form.as_str(), source.accession.as_str()),
+            ("10-Q", "acc-2025-08-01")
+        );
+        assert!(
+            proposal
+                .unreviewed_alternatives
+                .iter()
+                .any(|line| line.contains("IncludingDisposalGroup") && line.contains("context c1"))
         );
     }
 

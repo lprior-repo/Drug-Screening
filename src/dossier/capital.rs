@@ -35,9 +35,16 @@ const FILER_SCHEME: &str = "sec.gov/CIK";
 const USD: &str = "iso4217:USD";
 const BALANCE_ANCHORS: &[&str] = &["us-gaap:Assets", "us-gaap:LiabilitiesAndStockholdersEquity"];
 const CASH: &[&str] = &["us-gaap:CashAndCashEquivalentsAtCarryingValue"];
-const CASH_WITH_RESTRICTED: &[&str] = &[
-    "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+const CASH_WITH_RESTRICTED: &[&str] =
+    &["us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"];
+const CASH_WITH_RESTRICTED_INCL_DISPOSAL: &[&str] = &[
     "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+];
+const INVESTMENT_LINES: &[&str] = &[
+    "Investments",
+    "LongTermInvestments",
+    "MarketableSecuritiesNoncurrent",
+    "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
 ];
 const RESTRICTED_CASH: &[&str] = &[
     "us-gaap:RestrictedCashAndCashEquivalentsAtCarryingValue",
@@ -76,6 +83,13 @@ pub fn capital_findings(doc: &IxbrlDocument, cik: &str) -> CapitalFindings {
     CapitalFindings {
         cash: resolve(doc, key, date, CASH),
         cash_with_restricted: resolve(doc, key, date, CASH_WITH_RESTRICTED),
+        cash_with_restricted_incl_disposal: resolve(
+            doc,
+            key,
+            date,
+            CASH_WITH_RESTRICTED_INCL_DISPOSAL,
+        ),
+        other_cash_and_investment_facts: other_cash_facts(doc, key, date),
         restricted_cash: resolve(doc, key, date, RESTRICTED_CASH),
         restricted_cash_current: resolve(doc, key, date, RESTRICTED_CASH_CURRENT),
         restricted_cash_noncurrent: resolve(doc, key, date, RESTRICTED_CASH_NONCURRENT),
@@ -94,6 +108,49 @@ pub fn capital_findings(doc: &IxbrlDocument, cik: &str) -> CapitalFindings {
         operating_lease_tags_present: has_local_prefix(doc, "OperatingLease"),
         balance_date,
     }
+}
+
+/// Undimensioned `Cash*` and non-current investment USD facts at the balance date that no
+/// dedicated field already carries, deduplicated by concept, context and amount.
+fn other_cash_facts(doc: &IxbrlDocument, key: &str, date: Option<&str>) -> Vec<SourcedAmount> {
+    let Some(date) = date else {
+        return Vec::new();
+    };
+    let handled: Vec<&str> = [
+        CASH,
+        CASH_WITH_RESTRICTED,
+        CASH_WITH_RESTRICTED_INCL_DISPOSAL,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+    .collect();
+    let mut found: Vec<SourcedAmount> = Vec::new();
+    for fact in &doc.facts {
+        let local = local_name(&fact.concept);
+        if !(local.starts_with("Cash") || INVESTMENT_LINES.contains(&local))
+            || handled.contains(&fact.concept.as_str())
+        {
+            continue;
+        }
+        let Some(amount) = candidate_amount(doc, key, date, fact) else {
+            continue;
+        };
+        let item = SourcedAmount {
+            amount,
+            unit: USD.to_owned(),
+            concept: fact.concept.clone(),
+            period_end: date.to_owned(),
+            context_id: fact.context_ref.clone(),
+        };
+        if !found.contains(&item) {
+            found.push(item);
+        }
+        if found.len() >= MAX_DIMENSIONED {
+            break;
+        }
+    }
+    found
 }
 
 /// `FinanceLease*` USD facts in dimensioned filer instant contexts at the balance date.
@@ -586,6 +643,42 @@ mod tests {
         assert_eq!(
             findings.finance_lease_dimensioned.first().map(|d| d.amount),
             Some(Decimal::from(7_000))
+        );
+    }
+
+    #[test]
+    fn disposal_group_cash_total_is_kept_apart_and_bare_cash_is_listed_for_review() {
+        let doc = document(
+            vec![
+                filer("fy24", "2024-12-31"),
+                segment(filer("seg", "2024-12-31")),
+            ],
+            vec![
+                assets("fy24", 100),
+                usd(
+                    "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+                    "fy24",
+                    500,
+                ),
+                usd("us-gaap:Cash", "fy24", 629_000),
+                usd("us-gaap:Cash", "seg", 1_000),
+                usd("us-gaap:Investments", "fy24", 167_000),
+            ],
+        );
+        let findings = capital_findings(&doc, FILER);
+        assert!(findings.cash_with_restricted.is_none());
+        assert!(findings.cash_with_restricted_incl_disposal.is_some());
+        let others: Vec<(&str, Decimal)> = findings
+            .other_cash_and_investment_facts
+            .iter()
+            .map(|fact| (fact.concept.as_str(), fact.amount))
+            .collect();
+        assert_eq!(
+            others,
+            vec![
+                ("us-gaap:Cash", Decimal::from(629_000)),
+                ("us-gaap:Investments", Decimal::from(167_000)),
+            ]
         );
     }
 

@@ -116,6 +116,8 @@ pub struct CapitalFindings {
     pub cash: Option<SourcedAmount>,
     /// Cash, cash equivalents and restricted cash (the cash-flow-statement total concept).
     pub cash_with_restricted: Option<SourcedAmount>,
+    /// The same total including disposal groups and discontinued operations; never used to derive cash.
+    pub cash_with_restricted_incl_disposal: Option<SourcedAmount>,
     pub restricted_cash: Option<SourcedAmount>,
     pub restricted_cash_current: Option<SourcedAmount>,
     pub restricted_cash_noncurrent: Option<SourcedAmount>,
@@ -134,6 +136,10 @@ pub struct CapitalFindings {
     /// `FinanceLease*` USD facts at `balance_date` in dimensioned filer contexts (at most 20).
     #[serde(default)]
     pub finance_lease_dimensioned: Vec<DimensionedAmount>,
+    /// Other undimensioned USD facts at `balance_date` named `Cash*` or a non-current investment
+    /// line (for example bare `us-gaap:Cash`), for the reviewer only; at most 20.
+    #[serde(default)]
+    pub other_cash_and_investment_facts: Vec<SourcedAmount>,
     /// Any concept whose local name starts with `FinanceLease`, in any context.
     pub finance_lease_tags_present: bool,
     /// Any concept whose local name starts with `OperatingLease`, in any context.
@@ -175,4 +181,4 @@ pub struct Dossier {
     pub filings: Vec<DossierFiling>,
 }
 
-pub const DOSSIER_SCHEMA_VERSION: u32 = 2;
+pub const DOSSIER_SCHEMA_VERSION: u32 = 3;
