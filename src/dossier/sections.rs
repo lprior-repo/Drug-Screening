@@ -9,6 +9,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use sha2::{Digest, Sha256};
 
+use super::ixbrl::is_void_element;
 use super::types::FilingSection;
 use crate::error::{Error, Result};
 
@@ -71,8 +72,10 @@ fn render_lines(bytes: &[u8]) -> Result<Vec<String>> {
             .map_err(|e| malformed(reader.error_position(), e))?;
         match event {
             Event::Eof => break,
-            Event::Start(e) => renderer.open(&e, false)?,
+            Event::Start(e) => renderer.open(&e, is_void_element(e.local_name().as_ref()))?,
             Event::Empty(e) => renderer.open(&e, true)?,
+            // Void elements never open, so their end tags are stray and ignored.
+            Event::End(e) if is_void_element(e.local_name().as_ref()) => {}
             Event::End(e) => renderer.close(&e)?,
             Event::Text(t) => {
                 let s = t
@@ -635,6 +638,23 @@ mod tests {
     #[test]
     fn empty_document_yields_no_sections() -> Result<()> {
         assert_eq!(sections("", SectionForm::TenK)?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn void_tags_leave_headings_and_hidden_subtrees_intact() -> Result<()> {
+        let xml = "<html><body>\
+            <p>Item 1. Business<br></p>\
+            <div><span style=\"display:none\">HIDDEN<br>HIDDEN_TOO</span>Visible operating paragraph with plenty of characters for the body.</div>\
+            <p>Item 2. Properties<br></p>\
+            <p>We lease our headquarters and one warehouse facility for operations.</p>\
+            </body></html>";
+        let secs = sections(xml, SectionForm::TenK)?;
+        assert_eq!(labels(&secs), ["1", "2"]);
+        assert_eq!(
+            secs.first().map(|s| s.text.as_str()),
+            Some("Visible operating paragraph with plenty of characters for the body.")
+        );
         Ok(())
     }
 }

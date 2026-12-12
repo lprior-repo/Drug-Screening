@@ -2,13 +2,15 @@
 //! collecting contexts, units and facts without building a DOM.
 //!
 //! Elements are matched by their literal prefixed names (`ix:nonFraction`,
-//! `xbrli:context`, ...). Exceeding a bound stops parsing and sets `truncated`;
-//! malformed XML is an error.
+//! `xbrli:context`, ...). Exceeding a bound stops parsing and sets `truncated`.
+//! HTML void tags (`<br>`, `<hr>`, ...) never open an element, and an end tag closes
+//! the nearest open element with its name; stray end tags are ignored. Truncated or
+//! otherwise broken XML is an error.
 use std::str::FromStr;
 
 use quick_xml::Decoder;
 use quick_xml::Reader;
-use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use rust_decimal::Decimal;
 
 use super::types::{
@@ -40,6 +42,9 @@ fn parse_with_limits(bytes: &[u8], limits: Limits) -> Result<IxbrlDocument> {
         Error::Invalid(format!("iXBRL is not UTF-8 after byte {}", e.valid_up_to()))
     })?;
     let mut reader = Reader::from_str(text);
+    // End-tag matching is done by `Parser`, which tolerates HTML-style mismatches.
+    reader.config_mut().check_end_names = false;
+    reader.config_mut().allow_unmatched_ends = true;
     let mut parser = Parser::new(limits, reader.decoder());
     loop {
         let event = reader.read_event().map_err(|e| {
@@ -71,6 +76,16 @@ fn predefined_entity(name: &str) -> Option<&'static str> {
         "apos" => Some("'"),
         _ => None,
     }
+}
+
+/// HTML void elements take no content and no end tag, even when written without a slash.
+const VOID_ELEMENTS: &[&[u8]] = &[
+    b"area", b"base", b"br", b"col", b"hr", b"img", b"input", b"link", b"meta", b"wbr",
+];
+
+/// Whether a local element name is an HTML void element (case-insensitive).
+pub(super) fn is_void_element(local: &[u8]) -> bool {
+    VOID_ELEMENTS.iter().any(|tag| local.eq_ignore_ascii_case(tag))
 }
 
 /// Accumulates text with whitespace collapsed and a character cap.
@@ -150,8 +165,10 @@ enum Kind {
     Fact(Box<FactMeta>),
 }
 
-/// One open element. `text` is present only for elements whose text is retained.
+/// One open element. `name` is matched by end tags; `text` is present only for
+/// elements whose text is retained.
 struct El {
+    name: Box<[u8]>,
     kind: Kind,
     text: Option<Collector>,
 }
@@ -238,9 +255,15 @@ impl Parser {
 
     fn handle(&mut self, event: Event<'_>, at: u64) -> Result<Flow> {
         match event {
-            Event::Start(e) => self.open(&e, false),
+            Event::Start(e) => {
+                let void = is_void_element(e.local_name().as_ref());
+                self.open(&e, void)
+            }
             Event::Empty(e) => self.open(&e, true),
-            Event::End(_) => self.close(),
+            Event::End(e) => {
+                self.close(&e);
+                Ok(Flow::Continue)
+            }
             Event::Text(t) => {
                 let s = t
                     .decode()
@@ -297,27 +320,27 @@ impl Parser {
             return Ok(self.stop());
         }
         self.saw_root = true;
-        let Some(el) = self.classify(e)? else {
+        let Some((kind, text)) = self.classify(e)? else {
             return Ok(self.stop());
         };
         if empty {
-            return self.finish_el(el);
+            self.finish_el(kind, text);
+        } else {
+            self.stack.push(El {
+                name: e.name().as_ref().into(),
+                kind,
+                text,
+            });
         }
-        self.stack.push(el);
         Ok(Flow::Continue)
     }
 
     /// Decides what an opened element means. `Ok(None)` means a bound was hit.
-    fn classify(&mut self, e: &BytesStart<'_>) -> Result<Option<El>> {
+    fn classify(&mut self, e: &BytesStart<'_>) -> Result<Option<(Kind, Option<Collector>)>> {
         let decoder = self.decoder;
         let name = e.name();
-        let plain = |kind: Kind| Ok(Some(El { kind, text: None }));
-        let texted = |kind: Kind| {
-            Ok(Some(El {
-                kind,
-                text: Some(Collector::default()),
-            }))
-        };
+        let plain = |kind: Kind| Ok(Some((kind, None)));
+        let texted = |kind: Kind| Ok(Some((kind, Some(Collector::default()))));
         match name.as_ref() {
             b"xbrli:context" => {
                 if self.doc.contexts.len() >= self.limits.max_contexts {
@@ -415,17 +438,31 @@ impl Parser {
         }
     }
 
-    fn close(&mut self) -> Result<Flow> {
-        let Some(el) = self.stack.pop() else {
-            return Err(Error::Invalid("unbalanced closing tag".to_owned()));
+    /// Closes the nearest open element named like `e` and every element opened inside it.
+    /// Void elements' end tags and end tags with no open match are ignored.
+    fn close(&mut self, e: &BytesEnd<'_>) {
+        if is_void_element(e.local_name().as_ref()) {
+            return;
+        }
+        let name = e.name();
+        let Some(pos) = self
+            .stack
+            .iter()
+            .rposition(|el| el.name.eq_ignore_ascii_case(name.as_ref()))
+        else {
+            return;
         };
-        self.finish_el(el)
+        while self.stack.len() > pos {
+            if let Some(el) = self.stack.pop() {
+                self.finish_el(el.kind, el.text);
+            }
+        }
     }
 
-    /// Applies a completed element to the document. Always `Continue` unless stopped.
-    fn finish_el(&mut self, el: El) -> Result<Flow> {
-        let text = el.text.map(Collector::finish);
-        match el.kind {
+    /// Applies a completed element to the document.
+    fn finish_el(&mut self, kind: Kind, text: Option<Collector>) {
+        let text = text.map(Collector::finish);
+        match kind {
             Kind::Other => {}
             Kind::Context => self.finish_context(),
             Kind::Unit => self.finish_unit(),
@@ -438,7 +475,6 @@ impl Parser {
                 self.finish_fact(*meta, rendered, overflow);
             }
         }
-        Ok(Flow::Continue)
     }
 
     fn apply_leaf(&mut self, leaf: Leaf, value: String) {
@@ -986,7 +1022,7 @@ mod tests {
     fn malformed_documents_return_invalid_with_position() {
         for bytes in [
             b"<html><body><ix:nonFraction name=\"a:B\">12".as_slice(),
-            b"<a><b></a>".as_slice(),
+            b"<a><b>".as_slice(),
             b"".as_slice(),
             b"<a>\xff</a>".as_slice(),
             b"<a>&#xZZ;</a>".as_slice(),
@@ -996,6 +1032,50 @@ mod tests {
                 matches!(&err, Err(Error::Invalid(msg)) if msg.contains("byte") || msg.contains("unclosed") || msg.contains("root")),
                 "{err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn html_void_tags_without_a_slash_do_not_open_elements() {
+        let doc = ok(
+            r#"<p>text<br>more <ix:nonFraction name="us-gaap:Rev" contextRef="c_FY24" unitRef="usd" scale="3">1,000</ix:nonFraction></p>
+<hr><img src="x.png"><META charset="utf-8"><p>after</p>"#,
+        );
+        let f = fact(&doc, "us-gaap:Rev");
+        assert_eq!(f.and_then(|f| f.amount), dec("1000000"));
+        assert_eq!(f.map(|f| f.text.as_str()), Some("1,000"));
+    }
+
+    #[test]
+    fn stray_void_end_tags_are_ignored_inside_a_fact() {
+        let doc = ok(
+            r#"<ix:nonFraction name="us-gaap:Cash" contextRef="c_FY24" unitRef="usd" scale="0">5</br>,000</ix:nonFraction>"#,
+        );
+        let f = fact(&doc, "us-gaap:Cash");
+        assert_eq!(f.map(|f| f.text.as_str()), Some("5,000"));
+        assert_eq!(f.and_then(|f| f.amount), dec("5000"));
+    }
+
+    #[test]
+    fn mismatched_end_tag_closes_the_nearest_open_element_and_its_facts() {
+        let doc = ok(
+            r#"<div><ix:nonFraction name="us-gaap:Cash" contextRef="c_FY24" unitRef="usd" scale="0">1,<span>234</div>567<ix:nonFraction name="us-gaap:Debt" contextRef="c_FY24" unitRef="usd" scale="0">9</ix:nonFraction>"#,
+        );
+        let f = fact(&doc, "us-gaap:Cash");
+        assert_eq!(f.map(|f| f.text.as_str()), Some("1,234"));
+        assert_eq!(f.and_then(|f| f.amount), dec("1234"));
+        assert_eq!(fact(&doc, "us-gaap:Debt").and_then(|f| f.amount), dec("9"));
+    }
+
+    #[test]
+    fn truncated_documents_are_invalid_errors() {
+        for body in [
+            r#"<p>Revenue <ix:nonFraction name="us-gaap:Rev" contextRef="c_FY24" unitRef="usd" scale="3">1,0"#,
+            r#"<p>Revenue</p><p><ix:nonFraction name="us-gaap:Rev" contextRef="c_FY24""#,
+            "<p>Revenue</p><p>open <span>",
+        ] {
+            let result = parse_ixbrl(format!("{HEAD}{body}").as_bytes());
+            assert!(matches!(&result, Err(Error::Invalid(_))), "{result:?}");
         }
     }
 }
