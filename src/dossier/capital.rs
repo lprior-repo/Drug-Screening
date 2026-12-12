@@ -12,7 +12,8 @@
 //! 4. Amount candidate: a `NonFraction`, non-nil fact with a value whose unit resolves via
 //!    the document units to exactly `iso4217:USD`, in an undimensioned filer instant context
 //!    dated `balance_date`. For each field the concepts are tried in priority order:
-//!    - candidates that all agree yield the first candidate as the `SourcedAmount`;
+//!    - candidates that all agree (equal, or within half a unit of the coarser declared `decimals`, as
+//!      when one figure is shown in thousands and in millions) yield the most precise one;
 //!    - candidates that disagree make the concept ambiguous and the field `None`, without
 //!      falling through to lower-priority concepts;
 //!    - a concept with no candidates falls through to the next concept.
@@ -26,13 +27,24 @@
 use rust_decimal::Decimal;
 
 use super::types::{
-    CapitalFindings, FactKind, IxbrlDocument, IxbrlFact, SourcedAmount, XbrlContext, XbrlPeriod,
+    CapitalFindings, DimensionedAmount, FactKind, IxbrlDocument, IxbrlFact, SourcedAmount,
+    XbrlContext, XbrlPeriod,
 };
 
 const FILER_SCHEME: &str = "sec.gov/CIK";
 const USD: &str = "iso4217:USD";
 const BALANCE_ANCHORS: &[&str] = &["us-gaap:Assets", "us-gaap:LiabilitiesAndStockholdersEquity"];
 const CASH: &[&str] = &["us-gaap:CashAndCashEquivalentsAtCarryingValue"];
+const CASH_WITH_RESTRICTED: &[&str] = &[
+    "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+    "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsIncludingDisposalGroupAndDiscontinuedOperations",
+];
+const RESTRICTED_CASH: &[&str] = &[
+    "us-gaap:RestrictedCashAndCashEquivalentsAtCarryingValue",
+    "us-gaap:RestrictedCash",
+];
+const RESTRICTED_CASH_CURRENT: &[&str] = &["us-gaap:RestrictedCashCurrent"];
+const RESTRICTED_CASH_NONCURRENT: &[&str] = &["us-gaap:RestrictedCashNoncurrent"];
 const SHORT_TERM_INVESTMENTS: &[&str] = &[
     "us-gaap:ShortTermInvestments",
     "us-gaap:MarketableSecuritiesCurrent",
@@ -48,6 +60,12 @@ const PREFERRED_STOCK: &[&str] = &[
     "us-gaap:PreferredStockValueOutstanding",
 ];
 const NONCONTROLLING_INTEREST: &[&str] = &["us-gaap:MinorityInterest"];
+const DEBT_TOTAL: &[&str] = &["us-gaap:LongTermDebt"];
+const TEMPORARY_EQUITY: &[&str] = &[
+    "us-gaap:TemporaryEquityCarryingAmountAttributableToParent",
+    "us-gaap:TemporaryEquityCarryingAmount",
+];
+const MAX_DIMENSIONED: usize = 20;
 
 /// Derives capital-bridge findings for the filer identified by `cik`. Pure and infallible.
 #[must_use]
@@ -57,6 +75,10 @@ pub fn capital_findings(doc: &IxbrlDocument, cik: &str) -> CapitalFindings {
     let date = balance_date.as_deref();
     CapitalFindings {
         cash: resolve(doc, key, date, CASH),
+        cash_with_restricted: resolve(doc, key, date, CASH_WITH_RESTRICTED),
+        restricted_cash: resolve(doc, key, date, RESTRICTED_CASH),
+        restricted_cash_current: resolve(doc, key, date, RESTRICTED_CASH_CURRENT),
+        restricted_cash_noncurrent: resolve(doc, key, date, RESTRICTED_CASH_NONCURRENT),
         short_term_investments: resolve(doc, key, date, SHORT_TERM_INVESTMENTS),
         debt_current: resolve(doc, key, date, DEBT_CURRENT),
         debt_noncurrent: resolve(doc, key, date, DEBT_NONCURRENT),
@@ -65,10 +87,46 @@ pub fn capital_findings(doc: &IxbrlDocument, cik: &str) -> CapitalFindings {
         finance_lease_total: resolve(doc, key, date, FINANCE_LEASE_TOTAL),
         preferred_stock: resolve(doc, key, date, PREFERRED_STOCK),
         noncontrolling_interest: resolve(doc, key, date, NONCONTROLLING_INTEREST),
+        debt_total: resolve(doc, key, date, DEBT_TOTAL),
+        temporary_equity: resolve(doc, key, date, TEMPORARY_EQUITY),
+        finance_lease_dimensioned: dimensioned_finance_leases(doc, key, date),
         finance_lease_tags_present: has_local_prefix(doc, "FinanceLease"),
         operating_lease_tags_present: has_local_prefix(doc, "OperatingLease"),
         balance_date,
     }
+}
+
+/// `FinanceLease*` USD facts in dimensioned filer instant contexts at the balance date.
+fn dimensioned_finance_leases(
+    doc: &IxbrlDocument,
+    key: &str,
+    date: Option<&str>,
+) -> Vec<DimensionedAmount> {
+    let Some(date) = date else {
+        return Vec::new();
+    };
+    doc.facts
+        .iter()
+        .filter(|fact| local_name(&fact.concept).starts_with("FinanceLease"))
+        .filter_map(|fact| {
+            if fact.kind != FactKind::NonFraction || fact.nil {
+                return None;
+            }
+            let amount = fact.amount?;
+            if doc.units.get(fact.unit_ref.as_deref()?)? != USD {
+                return None;
+            }
+            let context = doc.contexts.get(fact.context_ref.as_str())?;
+            let dimensioned = !context.dimensions.is_empty() || context.has_typed_dimension;
+            let at_date = matches!(&context.period, XbrlPeriod::Instant { date: d } if d == date);
+            (is_filer(context, key) && dimensioned && at_date).then(|| DimensionedAmount {
+                amount,
+                concept: fact.concept.clone(),
+                dimensions: context.dimensions.clone(),
+            })
+        })
+        .take(MAX_DIMENSIONED)
+        .collect()
 }
 
 enum Lookup {
@@ -95,20 +153,27 @@ fn resolve(
 }
 
 fn lookup(doc: &IxbrlDocument, key: &str, date: &str, concept: &str) -> Lookup {
-    let mut first: Option<(Decimal, &IxbrlFact)> = None;
+    let mut best: Option<(Decimal, Option<i32>, &IxbrlFact)> = None;
     for fact in doc.facts.iter().filter(|f| f.concept == concept) {
         let Some(amount) = candidate_amount(doc, key, date, fact) else {
             continue;
         };
-        match first {
-            None => first = Some((amount, fact)),
-            Some((seen, _)) if seen != amount => return Lookup::Ambiguous,
-            Some(_) => {}
+        let precision = decimals_of(fact);
+        match best {
+            None => best = Some((amount, precision, fact)),
+            Some((seen, seen_precision, _)) => {
+                if !agree(seen, seen_precision, amount, precision) {
+                    return Lookup::Ambiguous;
+                }
+                if more_precise(precision, seen_precision) {
+                    best = Some((amount, precision, fact));
+                }
+            }
         }
     }
-    match first {
+    match best {
         None => Lookup::Absent,
-        Some((amount, fact)) => Lookup::Found(SourcedAmount {
+        Some((amount, _, fact)) => Lookup::Found(SourcedAmount {
             amount,
             unit: USD.to_owned(),
             concept: concept.to_owned(),
@@ -116,6 +181,59 @@ fn lookup(doc: &IxbrlDocument, key: &str, date: &str, concept: &str) -> Lookup {
             context_id: fact.context_ref.clone(),
         }),
     }
+}
+
+/// Declared rounding of a fact: `None` means exact (`INF` or absent).
+fn decimals_of(fact: &IxbrlFact) -> Option<i32> {
+    fact.decimals.as_deref()?.trim().parse().ok()
+}
+
+fn more_precise(candidate: Option<i32>, current: Option<i32>) -> bool {
+    match (candidate, current) {
+        (None, Some(_)) => true,
+        (Some(left), Some(right)) => left > right,
+        _ => false,
+    }
+}
+
+/// Two reported values of one fact agree when equal, or when they differ by no more than half
+/// a unit of the coarser declared rounding (the same figure shown in thousands and millions).
+fn agree(
+    left: Decimal,
+    left_precision: Option<i32>,
+    right: Decimal,
+    right_precision: Option<i32>,
+) -> bool {
+    if left == right {
+        return true;
+    }
+    let coarser = match (left_precision, right_precision) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return false,
+    };
+    let (Some(tolerance), Some(gap)) = (half_unit(coarser), left.checked_sub(right)) else {
+        return false;
+    };
+    gap.abs() <= tolerance
+}
+
+/// Half of `10^(-decimals)`; `None` for roundings outside a sane range.
+fn half_unit(decimals: i32) -> Option<Decimal> {
+    if !(-18..=18).contains(&decimals) {
+        return None;
+    }
+    if decimals >= 0 {
+        return Some(Decimal::new(
+            5,
+            u32::try_from(decimals.checked_add(1)?).ok()?,
+        ));
+    }
+    let mut value = Decimal::from(5);
+    for _ in 0..decimals.checked_neg()?.checked_sub(1)? {
+        value = value.checked_mul(Decimal::TEN)?;
+    }
+    Some(value)
 }
 
 fn candidate_amount(
@@ -336,12 +454,139 @@ mod tests {
             vec![filer("fy24", "2024-12-31")],
             vec![
                 assets("fy24", 100),
-                usd("us-gaap:DebtCurrent", "fy24", 10),
-                usd("us-gaap:DebtCurrent", "fy24", 20),
-                usd("us-gaap:LongTermDebtCurrent", "fy24", 30),
+                usd("us-gaap:DebtCurrent", "fy24", 10_000_000),
+                usd("us-gaap:DebtCurrent", "fy24", 20_000_000),
+                usd("us-gaap:LongTermDebtCurrent", "fy24", 30_000_000),
             ],
         );
         assert!(capital_findings(&doc, FILER).debt_current.is_none());
+    }
+
+    fn with_decimals(mut fact: IxbrlFact, decimals: &str) -> IxbrlFact {
+        fact.decimals = Some(decimals.to_owned());
+        fact
+    }
+
+    #[test]
+    fn same_figure_in_thousands_and_millions_agrees_and_keeps_the_precise_value() {
+        let doc = document(
+            vec![filer("fy24", "2024-12-31")],
+            vec![
+                assets("fy24", 100),
+                with_decimals(
+                    usd(
+                        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+                        "fy24",
+                        13_300_000,
+                    ),
+                    "-5",
+                ),
+                with_decimals(
+                    usd(
+                        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+                        "fy24",
+                        13_287_000,
+                    ),
+                    "-3",
+                ),
+            ],
+        );
+        let findings = capital_findings(&doc, FILER);
+        assert_eq!(
+            findings.cash.map(|cash| cash.amount),
+            Some(Decimal::from(13_287_000))
+        );
+    }
+
+    #[test]
+    fn values_further_apart_than_the_coarser_rounding_stay_ambiguous() {
+        let doc = document(
+            vec![filer("fy24", "2024-12-31")],
+            vec![
+                assets("fy24", 100),
+                with_decimals(
+                    usd(
+                        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+                        "fy24",
+                        13_300_000,
+                    ),
+                    "-5",
+                ),
+                with_decimals(
+                    usd(
+                        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+                        "fy24",
+                        13_400_000,
+                    ),
+                    "-3",
+                ),
+            ],
+        );
+        assert!(capital_findings(&doc, FILER).cash.is_none());
+    }
+
+    #[test]
+    fn restricted_inclusive_cash_total_and_restricted_cash_are_read_separately() {
+        let doc = document(
+            vec![filer("fy24", "2024-12-31")],
+            vec![
+                assets("fy24", 100),
+                usd(
+                    "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+                    "fy24",
+                    1_000_000,
+                ),
+                usd("us-gaap:RestrictedCashCurrent", "fy24", 200_000),
+            ],
+        );
+        let findings = capital_findings(&doc, FILER);
+        assert!(findings.cash.is_none());
+        assert_eq!(
+            findings.cash_with_restricted.map(|cash| cash.amount),
+            Some(Decimal::from(1_000_000))
+        );
+        assert_eq!(
+            findings.restricted_cash_current.map(|cash| cash.amount),
+            Some(Decimal::from(200_000))
+        );
+        assert!(findings.restricted_cash_noncurrent.is_none());
+    }
+
+    #[test]
+    fn dimensioned_finance_leases_and_debt_total_and_mezzanine_equity_are_collected() {
+        let doc = document(
+            vec![
+                filer("fy24", "2024-12-31"),
+                segment(filer("jv", "2024-12-31")),
+                segment(filer("old", "2023-12-31")),
+            ],
+            vec![
+                assets("fy24", 100),
+                usd("us-gaap:LongTermDebt", "fy24", 2_000_000),
+                usd(
+                    "us-gaap:TemporaryEquityCarryingAmountAttributableToParent",
+                    "fy24",
+                    98_000,
+                ),
+                usd("us-gaap:FinanceLeaseLiability", "jv", 7_000),
+                usd("us-gaap:FinanceLeaseLiability", "old", 9_000),
+                usd("us-gaap:FinanceLeaseLiability", "fy24", 1_000),
+            ],
+        );
+        let findings = capital_findings(&doc, FILER);
+        assert_eq!(
+            findings.debt_total.map(|d| d.amount),
+            Some(Decimal::from(2_000_000))
+        );
+        assert_eq!(
+            findings.temporary_equity.map(|d| d.amount),
+            Some(Decimal::from(98_000))
+        );
+        assert_eq!(findings.finance_lease_dimensioned.len(), 1);
+        assert_eq!(
+            findings.finance_lease_dimensioned.first().map(|d| d.amount),
+            Some(Decimal::from(7_000))
+        );
     }
 
     #[test]

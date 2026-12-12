@@ -99,6 +99,14 @@ pub struct SourcedAmount {
     pub context_id: String,
 }
 
+/// A reported amount that belongs to a dimensional slice, not the filer as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DimensionedAmount {
+    pub amount: Decimal,
+    pub concept: String,
+    pub dimensions: Vec<XbrlDimension>,
+}
+
 /// Capital-bridge items read from one filing's undimensioned balance-sheet facts
 /// at `balance_date`, plus presence flags that scan every context (dimensioned too).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +114,11 @@ pub struct CapitalFindings {
     /// Latest instant date of an undimensioned `us-gaap` balance-sheet fact for the filer.
     pub balance_date: Option<String>,
     pub cash: Option<SourcedAmount>,
+    /// Cash, cash equivalents and restricted cash (the cash-flow-statement total concept).
+    pub cash_with_restricted: Option<SourcedAmount>,
+    pub restricted_cash: Option<SourcedAmount>,
+    pub restricted_cash_current: Option<SourcedAmount>,
+    pub restricted_cash_noncurrent: Option<SourcedAmount>,
     pub short_term_investments: Option<SourcedAmount>,
     pub debt_current: Option<SourcedAmount>,
     pub debt_noncurrent: Option<SourcedAmount>,
@@ -114,6 +127,13 @@ pub struct CapitalFindings {
     pub finance_lease_total: Option<SourcedAmount>,
     pub preferred_stock: Option<SourcedAmount>,
     pub noncontrolling_interest: Option<SourcedAmount>,
+    /// Balance-sheet debt total when the filing does not split current and noncurrent debt.
+    pub debt_total: Option<SourcedAmount>,
+    /// Parent-attributable mezzanine (temporary) equity, which may hold redeemable preferred stock.
+    pub temporary_equity: Option<SourcedAmount>,
+    /// `FinanceLease*` USD facts at `balance_date` in dimensioned filer contexts (at most 20).
+    #[serde(default)]
+    pub finance_lease_dimensioned: Vec<DimensionedAmount>,
     /// Any concept whose local name starts with `FinanceLease`, in any context.
     pub finance_lease_tags_present: bool,
     /// Any concept whose local name starts with `OperatingLease`, in any context.
@@ -155,4 +175,4 @@ pub struct Dossier {
     pub filings: Vec<DossierFiling>,
 }
 
-pub const DOSSIER_SCHEMA_VERSION: u32 = 1;
+pub const DOSSIER_SCHEMA_VERSION: u32 = 2;

@@ -30,6 +30,8 @@ pub struct ClaimsProposal {
     pub notes: Vec<String>,
     /// Fields the filing did not tag at the balance date; the candidate carries 0 there.
     pub assumed_zero: Vec<String>,
+    /// Raw cash-like facts for the reviewer, listed for review-needed tickers only.
+    pub unreviewed_alternatives: Vec<String>,
 }
 
 /// Report wrapper that `F4Context` cannot deserialize (`deny_unknown_fields`, no
@@ -48,6 +50,9 @@ pub fn propose_claims(dossier: &Dossier, as_of: &str) -> ClaimsProposal {
     let mut first_blocked: Option<ClaimsProposal> = None;
     for filing in balance_sheets_newest_first(dossier) {
         let mut proposal = propose_from(&ticker, filing, as_of);
+        if proposal.status == ClaimsStatus::NeedsReview {
+            proposal.unreviewed_alternatives = unreviewed_facts(filing);
+        }
         if proposal.status == ClaimsStatus::Complete {
             proposal.notes.extend(skipped);
             return proposal;
@@ -82,25 +87,26 @@ fn propose_from(ticker: &str, filing: &DossierFiling, as_of: &str) -> ClaimsProp
     let mut notes = Vec::new();
     let mut blockers = Vec::new();
 
-    let cash = required(&findings.cash, "cash and equivalents", &mut blockers);
+    let cash = cash_equivalents(findings, &mut notes, &mut blockers);
     let investments = optional(
         &findings.short_term_investments,
         "short-term investments",
         &mut notes,
         &mut blockers,
     );
-    let debt = sum_optional(
-        [&findings.debt_current, &findings.debt_noncurrent],
-        "debt",
-        &mut notes,
-        &mut blockers,
-    );
+    let debt = debt_amount(findings, &mut notes, &mut blockers);
     let preferred = optional(
         &findings.preferred_stock,
         "preferred equity",
         &mut notes,
         &mut blockers,
     );
+    if let (None, Some(mezzanine)) = (&findings.preferred_stock, &findings.temporary_equity) {
+        blockers.push(format!(
+            "{} of {} is mezzanine equity with no PreferredStockValue; owner must decide whether it is preferred equity",
+            mezzanine.concept, mezzanine.amount
+        ));
+    }
     let minority = optional(
         &findings.noncontrolling_interest,
         "noncontrolling interest",
@@ -155,8 +161,51 @@ fn propose_from(ticker: &str, filing: &DossierFiling, as_of: &str) -> ClaimsProp
         candidate: Some(value),
         evidence: Some(reference),
         assumed_zero: assumed_zero(&notes),
+        unreviewed_alternatives: Vec::new(),
         notes,
     }
+}
+
+/// Raw cash, debt, mezzanine and dimensioned finance-lease facts at the balance date, unreviewed.
+fn unreviewed_facts(filing: &DossierFiling) -> Vec<String> {
+    let Some(findings) = filing.capital.as_ref() else {
+        return Vec::new();
+    };
+    [
+        ("cash", &findings.cash),
+        ("cash_incl_restricted", &findings.cash_with_restricted),
+        ("restricted_cash", &findings.restricted_cash),
+        ("restricted_cash_current", &findings.restricted_cash_current),
+        ("debt_total", &findings.debt_total),
+        ("temporary_equity", &findings.temporary_equity),
+        (
+            "restricted_cash_noncurrent",
+            &findings.restricted_cash_noncurrent,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, item)| {
+        item.as_ref().map(|item| {
+            format!(
+                "{label}={} {} at {} ({})",
+                item.amount, item.unit, item.period_end, item.concept
+            )
+        })
+    })
+    .chain(findings.finance_lease_dimensioned.iter().map(|item| {
+        let slices: Vec<String> = item
+            .dimensions
+            .iter()
+            .map(|dimension| format!("{}={}", dimension.axis, dimension.member))
+            .collect();
+        format!(
+            "dimensioned {}={} [{}]",
+            item.concept,
+            item.amount,
+            slices.join(", ")
+        )
+    }))
+    .collect()
 }
 
 fn review(ticker: String, notes: Vec<String>) -> ClaimsProposal {
@@ -166,6 +215,7 @@ fn review(ticker: String, notes: Vec<String>) -> ClaimsProposal {
         candidate: None,
         evidence: None,
         assumed_zero: Vec::new(),
+        unreviewed_alternatives: Vec::new(),
         notes,
     }
 }
@@ -205,21 +255,77 @@ fn usd_amount(item: &SourcedAmount, label: &str, blockers: &mut Vec<String>) -> 
     Some(item.amount)
 }
 
-fn required(
-    item: &Option<SourcedAmount>,
-    label: &str,
+/// An absent tag reads as zero, loudly.
+/// Debt from the split current and noncurrent tags; an unclassified balance sheet falls back to
+/// the tagged `LongTermDebt` total. No tag at all reads as zero, loudly.
+fn debt_amount(
+    findings: &super::types::CapitalFindings,
+    notes: &mut Vec<String>,
     blockers: &mut Vec<String>,
 ) -> Option<Decimal> {
-    match item {
-        Some(item) => usd_amount(item, label, blockers),
-        None => {
-            blockers.push(format!("no undimensioned {label} fact at the balance date"));
-            None
-        }
+    if findings.debt_current.is_none()
+        && findings.debt_noncurrent.is_none()
+        && let Some(total) = &findings.debt_total
+    {
+        notes.push(format!(
+            "debt taken from the unclassified total {}; confirm it is carrying value as intended",
+            total.concept
+        ));
+        return usd_amount(total, "debt", blockers);
     }
+    sum_optional(
+        [&findings.debt_current, &findings.debt_noncurrent],
+        "debt",
+        notes,
+        blockers,
+    )
 }
 
-/// An absent tag reads as zero, loudly.
+/// Cash and equivalents: the tagged balance-sheet concept, else the restricted-inclusive total
+/// less same-date tagged restricted cash. Unknown restricted cash blocks; it is never read as zero.
+fn cash_equivalents(
+    findings: &super::types::CapitalFindings,
+    notes: &mut Vec<String>,
+    blockers: &mut Vec<String>,
+) -> Option<Decimal> {
+    if let Some(cash) = &findings.cash {
+        return usd_amount(cash, "cash and equivalents", blockers);
+    }
+    let Some(total) = &findings.cash_with_restricted else {
+        blockers.push("no undimensioned cash and equivalents fact at the balance date".into());
+        return None;
+    };
+    let total_amount = usd_amount(total, "cash and equivalents", blockers)?;
+    let restricted = if let Some(restricted) = &findings.restricted_cash {
+        usd_amount(restricted, "restricted cash", blockers)?
+    } else if let (Some(current), Some(noncurrent)) = (
+        &findings.restricted_cash_current,
+        &findings.restricted_cash_noncurrent,
+    ) {
+        let current = usd_amount(current, "restricted cash", blockers)?;
+        let noncurrent = usd_amount(noncurrent, "restricted cash", blockers)?;
+        current.checked_add(noncurrent)?
+    } else {
+        blockers.push(format!(
+            "{} includes restricted cash and the restricted amount is not tagged at the balance date; unrestricted cash is unknown",
+            total.concept
+        ));
+        return None;
+    };
+    let Some(cash) = total_amount
+        .checked_sub(restricted)
+        .filter(|cash| *cash >= Decimal::ZERO)
+    else {
+        blockers.push("restricted cash exceeds the restricted-inclusive cash total".into());
+        return None;
+    };
+    notes.push(format!(
+        "cash and equivalents derived from {} less restricted cash; no CashAndCashEquivalentsAtCarryingValue fact",
+        total.concept
+    ));
+    Some(cash)
+}
+
 fn optional(
     item: &Option<SourcedAmount>,
     label: &str,
@@ -292,6 +398,10 @@ fn reference_text(
 ) -> String {
     let concepts: Vec<String> = [
         ("cash", &findings.cash),
+        ("cash_incl_restricted", &findings.cash_with_restricted),
+        ("restricted", &findings.restricted_cash),
+        ("restricted_cur", &findings.restricted_cash_current),
+        ("restricted_nc", &findings.restricted_cash_noncurrent),
         ("sti", &findings.short_term_investments),
         ("debt_cur", &findings.debt_current),
         ("debt_nc", &findings.debt_noncurrent),
@@ -499,6 +609,150 @@ mod tests {
                 only_candidates.get(0).cloned().unwrap_or_default()
             )
             .is_err()
+        );
+    }
+
+    fn without_plain_cash() -> CapitalFindings {
+        let mut findings = capital();
+        findings.cash = None;
+        findings.cash_with_restricted = amount(
+            1_000,
+            "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        );
+        findings
+    }
+
+    #[test]
+    fn unrestricted_cash_is_derived_only_when_restricted_cash_is_tagged() {
+        let mut findings = without_plain_cash();
+        findings.restricted_cash_current = amount(60, "us-gaap:RestrictedCashCurrent");
+        findings.restricted_cash_noncurrent = amount(15, "us-gaap:RestrictedCashNoncurrent");
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::Complete);
+        assert_eq!(
+            proposal.candidate.map(|value| value.cash_equivalents),
+            Some(Decimal::from(925))
+        );
+        assert!(
+            proposal
+                .notes
+                .iter()
+                .any(|note| note.contains("derived from"))
+        );
+    }
+
+    #[test]
+    fn untagged_restricted_cash_is_never_read_as_zero_and_raw_facts_are_listed() {
+        let mut findings = without_plain_cash();
+        findings.restricted_cash_current = amount(60, "us-gaap:RestrictedCashCurrent");
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
+        assert!(proposal.candidate.is_none());
+        assert!(proposal.assumed_zero.is_empty());
+        assert!(
+            proposal
+                .notes
+                .iter()
+                .any(|note| note.contains("unrestricted cash is unknown"))
+        );
+        assert!(
+            proposal
+                .unreviewed_alternatives
+                .iter()
+                .any(|line| line.starts_with("cash_incl_restricted=1000"))
+        );
+        assert!(
+            proposal
+                .unreviewed_alternatives
+                .iter()
+                .any(|line| line.starts_with("restricted_cash_current=60"))
+        );
+    }
+
+    #[test]
+    fn restricted_cash_larger_than_the_total_blocks() {
+        let mut findings = without_plain_cash();
+        findings.restricted_cash = amount(2_000, "us-gaap:RestrictedCash");
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
+    }
+
+    #[test]
+    fn unclassified_balance_sheet_uses_the_long_term_debt_total_with_a_note() {
+        let mut findings = capital();
+        findings.debt_current = None;
+        findings.debt_noncurrent = None;
+        findings.debt_total = amount(2_500, "us-gaap:LongTermDebt");
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::Complete);
+        assert_eq!(
+            proposal.candidate.map(|value| value.debt),
+            Some(Decimal::from(2_500))
+        );
+        assert!(
+            proposal
+                .notes
+                .iter()
+                .any(|note| note.contains("unclassified total"))
+        );
+    }
+
+    #[test]
+    fn mezzanine_equity_without_preferred_value_needs_an_owner_decision() {
+        let mut findings = capital();
+        findings.temporary_equity = amount(
+            98,
+            "us-gaap:TemporaryEquityCarryingAmountAttributableToParent",
+        );
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
+        assert!(proposal.notes.iter().any(|note| note.contains("mezzanine")));
+        assert!(
+            proposal
+                .unreviewed_alternatives
+                .iter()
+                .any(|line| line.starts_with("temporary_equity=98"))
+        );
+    }
+
+    #[test]
+    fn dimensioned_finance_leases_are_shown_with_their_slice() {
+        let mut findings = capital();
+        findings.finance_lease_tags_present = true;
+        findings.finance_lease_dimensioned = vec![crate::dossier::types::DimensionedAmount {
+            amount: Decimal::from(7),
+            concept: "us-gaap:FinanceLeaseLiability".into(),
+            dimensions: vec![crate::dossier::types::XbrlDimension {
+                axis: "srt:InvesteeNameAxis".into(),
+                member: "x:JointVentureMember".into(),
+            }],
+        }];
+        let proposal = propose_claims(
+            &dossier(vec![filing("10-K", "2025-08-01", findings)]),
+            "2025-09-15",
+        );
+        assert_eq!(proposal.status, ClaimsStatus::NeedsReview);
+        assert!(
+            proposal
+                .unreviewed_alternatives
+                .iter()
+                .any(|line| line.contains("FinanceLeaseLiability=7")
+                    && line.contains("JointVentureMember"))
         );
     }
 

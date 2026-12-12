@@ -10,7 +10,7 @@ use screener::{
         build::{assemble, build_filing, render_json},
         claims::{ClaimsReport, ClaimsStatus, propose_claims},
         select::select_filings,
-        types::Dossier,
+        types::{DOSSIER_SCHEMA_VERSION, Dossier},
     },
     error::{Error, Result},
     funnel::Stage2FilingTarget,
@@ -158,6 +158,13 @@ pub(super) fn run_claims(dossier_dir: &Path, f4: &Path, output_dir: &Path) -> Re
     let mut proposals = Vec::new();
     for path in &paths {
         let dossier: Dossier = serde_json::from_slice(&super::read_bounded(path)?)?;
+        if dossier.schema_version != DOSSIER_SCHEMA_VERSION {
+            return Err(Error::Invalid(format!(
+                "{} has dossier schema {}, expected {DOSSIER_SCHEMA_VERSION}; rerun f4-dossier with --force",
+                path.display(),
+                dossier.schema_version
+            )));
+        }
         proposals.push(propose_claims(&dossier, as_of));
     }
     std::fs::create_dir_all(output_dir)?;
